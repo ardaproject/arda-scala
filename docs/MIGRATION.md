@@ -12,7 +12,7 @@ The source repositories under the old `hakimjonas/` organization are:
 - `hakimjonas/vaire`
 - `hakimjonas/melian`
 
-These repositories are frozen. `eru` is imported under `eru/` in this increment. The remaining import order is:
+These repositories are frozen. `eru` is imported under `eru/`. The remaining import order is:
 
 ```text
 sarati, valar → rumil, eru-http → vaire, melian
@@ -33,7 +33,7 @@ sarati, valar → rumil, eru-http → vaire, melian
 
 - Remove `net.ghoula:sbt-ghoula`.
 - Remove GitHub Packages resolvers and credentials.
-- Use `org.ardaproject:arda-sbt:0.1.5`, resolved from Maven Central.
+- Use `org.ardaproject:arda-sbt:0.1.7`, resolved from Maven Central.
 - Map old settings and override files as applicable:
   - `ghoulaScalacOptionsExtra` → `ardaScalacOptionsExtra`
   - `ghoulaScalafixStrict` → `ardaScalafixStrict`
@@ -43,6 +43,14 @@ sarati, valar → rumil, eru-http → vaire, melian
 - The Eru import uses the plugin-generated configuration and does not copy the old override files.
 - Use `ardaCheckVersions` for toolchain checks and `ardaConfigs` for generated files under `target/arda/`.
 - Keep root `.scalafmt.conf` and `.scalafix.conf` absent because the plugin guard rejects them. Put overrides in `project/arda.*` files.
+
+Remaining imports keep Scala 3.9.0 LTS and use the latest stable direct dependencies. Pending dependency updates:
+
+- `valar`: scala-java-time and scala-java-time-tzdb 2.11.0; munit 1.3.7.
+- `vaire`: Spark 4.3.0, ujson 4.4.3; munit 1.3.7.
+- `sarati`, `rumil`, and `melian`: munit 1.3.7.
+
+Other remaining libraries already have the current dependency baseline.
 
 ## Imported Eru modules
 
