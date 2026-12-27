@@ -4,7 +4,7 @@
 
 ## Status
 
-This increment contains the root build, CI check, and migration documentation. Library sources and module builds are outside this increment.
+`eru` is imported under `eru/`. Its published modules are `eru-core`, `eru-runtime`, and `eru-testkit`. Integration tests, documentation, and examples are included in the build without publishing.
 
 ## Toolchain and build
 
@@ -26,11 +26,16 @@ sbt -batch "ardaCheckVersions; compile"
 
 Run `sbt -batch ardaConfigs` to write the generated configuration under `target/arda/`.
 
+## Imported library
+
+| Library | Location | Modules |
+| --- | --- | --- |
+| `eru` | `eru/` | `eru-core`, `eru-runtime`, `eru-testkit` |
+
 ## Planned libraries
 
 | Library | Import stage |
 | --- | --- |
-| `eru` | 1 |
 | `sarati` | 1 |
 | `valar` | 1 |
 | `rumil` | 2 |
@@ -38,7 +43,18 @@ Run `sbt -batch ardaConfigs` to write the generated configuration under `target/
 | `vaire` | 3 |
 | `melian` | 3 |
 
-Import order: `eru`, `sarati`, `valar`; then `rumil`, `eru-http`; then `vaire`, `melian`.
+Remaining import order: `sarati`, `valar`; then `rumil`, `eru-http`; then `vaire`, `melian`.
+
+## Eru build and test commands
+
+```sh
+sbt -batch "ardaCheckVersions; compile"
+sbt -batch "ardaCheckVersions; scalafixAll --check; scalafmtCheckAll; scalafmtSbtCheck"
+sbt -batch "eruCore/Test/test; eruTestkit/Test/test"
+sbt -batch "eruIntegrationTest/Test/test"
+sbt -batch "eruExamples/compile"
+sbt -batch "eruDocs/mdoc"
+```
 
 See [the migration guide](docs/MIGRATION.md) for source repositories, coordinate changes, and per-library checks.
 
