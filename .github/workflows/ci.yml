@@ -32,3 +32,18 @@ jobs:
 
       - name: Check versions and compile
         run: sbt -batch "ardaCheckVersions; compile"
+
+      - name: Check formatting and lint
+        run: sbt -batch "ardaCheckVersions; scalafixAll --check; scalafmtCheckAll; scalafmtSbtCheck"
+
+      - name: Test Eru core and testkit
+        run: sbt -batch "eruCore/Test/test; eruTestkit/Test/test"
+
+      - name: Test Eru integration tests
+        run: sbt -batch "eruIntegrationTest/Test/test"
+
+      - name: Compile Eru examples
+        run: sbt -batch "eruExamples/compile"
+
+      - name: Validate Eru documentation
+        run: sbt -batch "eruDocs/mdoc"
