@@ -15,7 +15,7 @@ val program = Eru.effect {
   42
 }
 // program: Eru[Throwable, Int] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@8bc841a
+//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@3e488d83
 // )
 
 println("Program created, but effect hasn't run")
@@ -77,7 +77,7 @@ val effectful: Eru[Throwable, String] = Eru.effect {
   "Hello from a side effect!"
 }
 // effectful: Eru[Throwable, String] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@6cdde77f
+//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@5a29c812
 // )
 ```
 
@@ -132,18 +132,18 @@ val suspended = Eru.effect {
   Random.nextInt(100)
 }
 // suspended: Eru[Throwable, Int] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@63e7c7a
+//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@387644ab
 // )
 
 // Each execution gets a fresh random number
 val first = suspended.unsafeRunSync()
 // Random number generation
-// first: Int = 81
+// first: Int = 16
 val second = suspended.unsafeRunSync()
 // Random number generation
-// second: Int = 89
+// second: Int = 91
 println(s"First: $first, Second: $second")
-// First: 81, Second: 89
+// First: 16, Second: 91
 ```
 
 ### From other types
@@ -154,13 +154,13 @@ import scala.util.Try
 // From Try
 val fromTry: Eru[Throwable, Int] = Eru.fromTry(Try(10 / 2))
 // fromTry: Eru[Throwable, Int] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@57d3cd4c
+//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@66cd27a5
 // )
 
 // From Option  
 val fromOption: Eru[String, Int] = Eru.fromOption(Some(42), "Not found")
 // fromOption: Eru[String, Int] = Suspend(
-//   org.ardaproject.eru.Eru$$$Lambda/0x00000000329b0880@538e098a
+//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e9a9880@3b7ac22b
 // )
 
 // From Either

@@ -31,13 +31,13 @@ val fiberProgram = for {
 //   source = MapChain(
 //     source = Attempt(
 //       EffectTotal(
-//         org.ardaproject.eru.RuntimeBackend$$$Lambda/0x0000000032a8f120@17fa675f
+//         org.ardaproject.eru.RuntimeBackend$$$Lambda/0x000000000e9b90d8@e319d21
 //       )
 //     ),
-//     f = org.ardaproject.eru.RuntimeBackend$$$Lambda/0x0000000032a8f610@1d9b69f5
+//     f = org.ardaproject.eru.RuntimeBackend$$$Lambda/0x000000000e9b95c8@4929031b
 //   ),
 //   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x0000000032a89000@4712d42e,
+//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000e9b23d0@68a6e559,
 //     next = End()
 //   )
 // )
@@ -420,6 +420,7 @@ val fireForgetResult = fireAndForget().unsafeRunSync()
 // fireForgetResult: String = "Main work completed"
 println(fireForgetResult)
 // Main work completed
+// LOG: User action performed
 ```
 
 ### Timeout pattern
@@ -440,7 +441,6 @@ def slowOperation(): Eru[String, String] = {
 
 // A quick operation completes before the deadline; the timeout never fires.
 val timeoutResult = timeoutOperation(slowOperation()).attempt.unsafeRunSync()
-// LOG: User action performed
 // timeoutResult: Result[String | Throwable, String] = Success(
 //   "Slow operation completed"
 // )

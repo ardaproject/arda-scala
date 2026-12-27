@@ -288,16 +288,16 @@ val poolResults = for {
 // poolResults: Eru[String, List[String]] = Chain(
 //   source = MapError(
 //     source = Effect(
-//       org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@7a301269
+//       org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@21324309
 //     ),
-//     f = repl.MdocSession$MdocApp$ConnectionPool$$Lambda/0x0000000032a7ae18@476b8ba1
+//     f = repl.MdocSession$MdocApp$ConnectionPool$$Lambda/0x000000000ea7ae18@357eaafc
 //   ),
 //   cont = Compose(
 //     first = Step(
-//       f = repl.MdocSession$MdocApp$$Lambda/0x0000000032a7b1e8@3f5553b7,
+//       f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea7b1e8@193d0b5d,
 //       next = End()
 //     ),
-//     g = repl.MdocSession$MdocApp$$Lambda/0x0000000032a7b5c0@3360580b
+//     g = repl.MdocSession$MdocApp$$Lambda/0x000000000ea7b5c0@7a4b885c
 //   )
 // )
 

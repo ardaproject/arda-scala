@@ -47,11 +47,11 @@ import org.ardaproject.eru.prelude.*
 
 // EruRuntime.create() picks up the registered backend automatically:
 val runtime = EruRuntime.create()
-// runtime: EruRuntime = org.ardaproject.eru.EruRuntime@40080eda
+// runtime: EruRuntime = org.ardaproject.eru.EruRuntime@6e953f97
 
 // And the shared runtime does the same at first use.
 val shared = EruRuntime.shared
-// shared: EruRuntime = org.ardaproject.eru.EruRuntime@22150397
+// shared: EruRuntime = org.ardaproject.eru.EruRuntime@7ffd3e97
 ```
 
 If no provider is registered, the sequential fallback is used. This fail-safe design means `EruRuntime.create()` always returns a working runtime.
