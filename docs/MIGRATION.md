@@ -12,10 +12,10 @@ The source repositories under the old `hakimjonas/` organization are:
 - `hakimjonas/vaire`
 - `hakimjonas/melian`
 
-These repositories are frozen. `eru` and `sarati` are imported under `eru/` and `sarati/`. The remaining import order is:
+These repositories are frozen. `eru`, `sarati`, and `valar` are imported under `eru/`, `sarati/`, and `valar/`. The remaining import order is:
 
 ```text
-valar → rumil, eru-http → vaire, melian
+rumil, eru-http → vaire, melian
 ```
 
 ## Coordinates and packages
@@ -33,7 +33,7 @@ valar → rumil, eru-http → vaire, melian
 
 - Remove `net.ghoula:sbt-ghoula`.
 - Remove GitHub Packages resolvers and credentials.
-- Use `org.ardaproject:arda-sbt:0.1.7`, resolved from Maven Central.
+- Use `org.ardaproject:arda-sbt:0.1.8`, resolved from Maven Central.
 - Map old settings and override files as applicable:
   - `ghoulaScalacOptionsExtra` → `ardaScalacOptionsExtra`
   - `ghoulaScalafixStrict` → `ardaScalafixStrict`
@@ -46,7 +46,6 @@ valar → rumil, eru-http → vaire, melian
 
 Remaining imports keep Scala 3.9.0 LTS and use the latest stable direct dependencies. Pending dependency updates:
 
-- `valar`: scala-java-time and scala-java-time-tzdb 2.11.0; munit 1.3.7.
 - `vaire`: Spark 4.3.0, ujson 4.4.3; munit 1.3.7.
 - `rumil` and `melian`: munit 1.3.7.
 
@@ -78,13 +77,25 @@ sbt -batch "sarati/Test/test"
 sbt -batch "saratiBenchmarks/Compile/compile; saratiBenchmarks/Jmh/compile; saratiBenchmarks/assembly"
 ```
 
+## Imported Valar modules
+
+The `valar` import defines `valarCore`, `valarMunit`, `valarTranslator`, and `valarBenchmarks` under `valar/`. The published artifact names are `valar-core`, `valar-munit`, and `valar-translator`; benchmarks have `publish / skip := true`.
+
+The Valar license changes from MIT to LGPL-3.0-or-later. Its direct dependencies use scala-java-time and scala-java-time-tzdb 2.11.0, the shared munit 1.3.7, and JMH 1.37. There is no previous `org.ardaproject` artifact baseline for MiMa.
+
+```sh
+sbt -batch "valarCore/Test/test; valarMunit/Test/test; valarTranslator/Test/test"
+sbt -batch "valarCore/mdoc --check; valarMunit/mdoc --check; valarTranslator/mdoc --check"
+sbt -batch "valarBenchmarks/Jmh/compile"
+```
+
 ## Per-library checklist
 
 For each remaining library, in the import order above:
 
 1. Rename packages, imports, configuration strings, reflection strings, and documentation to `org.ardaproject.*`, including `org.ardaproject.sbt.*` where relevant.
 2. Update dependency coordinates to `org.ardaproject`, keep artifact names stable, and use version `1.1.0-alpha.2`.
-3. Change the `valar` license from MIT to LGPL-3.0-or-later.
+3. Keep the imported library licensed under LGPL-3.0-or-later.
 4. Run tests, formatting checks, refactoring checks, and the version check:
 
    ```sh
