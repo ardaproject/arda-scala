@@ -93,7 +93,13 @@ lazy val root = (project in file("."))
     rumilCore,
     rumilParsers,
     rumilInterop,
-    rumilBenchmarks
+    rumilBenchmarks,
+    eruHttpCore,
+    eruHttpClient,
+    eruHttpServer,
+    eruHttpAcme,
+    eruHttpExamples,
+    eruHttpDocs
   )
   .settings(commonSettings)
   .settings(
@@ -387,6 +393,142 @@ lazy val rumilBenchmarks = (project in file("rumil/benchmarks"))
       case "module-info.class" => MergeStrategy.discard
       case x if x.endsWith(".class") => MergeStrategy.first
       case _ => MergeStrategy.first
+    }
+  )
+
+lazy val eruHttpJvmOptions = {
+  val heapSize = sys.env.getOrElse("HEAP_SIZE", sys.props.getOrElse("heap.size", "2g"))
+  Seq(
+    "-server",
+    s"-Xms$heapSize",
+    s"-Xmx$heapSize",
+    "-XX:MaxDirectMemorySize=4g"
+  )
+}
+
+lazy val eruHttpCommonSettings = Seq(
+  ardaScalacOptionsExtra := Seq(
+    "-encoding",
+    "UTF-8",
+    "-Wvalue-discard",
+    "-Wrecurse-with-default",
+    "-Yexplicit-nulls",
+    "-new-syntax",
+    "-source:future",
+    "-release:25"
+  ),
+  Test / scalacOptions ++= Seq("-Wunused:imports"),
+  libraryDependencies += Dependencies.munit % Test,
+  testFrameworks += new TestFramework("munit.Framework"),
+  Test / testOptions += Tests.Argument(TestFrameworks.MUnit, "+l"),
+  Test / parallelExecution := false,
+  Test / fork := true,
+  run / javaOptions ++= eruHttpJvmOptions,
+  Test / javaOptions ++= eruHttpJvmOptions,
+  /* sbt 2 forks test JVMs with a clean environment, so HOSTILE=true on the command line never
+   * reaches HostileTestBase. Forward both opt-in spellings (env var and system property).
+   */
+  Test / envVars :=
+    Option(System.getenv("HOSTILE")).map(v => Map("HOSTILE" -> v)).getOrElse(Map.empty),
+  Test / javaOptions ++=
+    Option(System.getProperty("hostile")).map(v => s"-Dhostile=$v").toList
+)
+
+lazy val eruHttpCore = (project in file("eru-http/eru-http-core/jvm"))
+  .settings(eruHttpCommonSettings)
+  .settings(
+    name := "eru-http-core",
+    description := "Core HTTP types and standards for Eru-based applications",
+    Compile / unmanagedSourceDirectories +=
+      baseDirectory.value / ".." / "shared" / "src" / "main" / "scala",
+    Test / unmanagedSourceDirectories +=
+      baseDirectory.value / ".." / "shared" / "src" / "test" / "scala",
+    libraryDependencies ++= Seq(
+      "com.aayushatharva.brotli4j" % "brotli4j" % "1.24.0"
+    )
+  )
+  .dependsOn(eruCore, eruRuntime)
+
+lazy val eruHttpClient = (project in file("eru-http/eru-http-client"))
+  .settings(eruHttpCommonSettings)
+  .settings(
+    name := "eru-http-client",
+    description := "Standards-compliant HTTP client built on Eru"
+  )
+  .dependsOn(eruHttpCore % "compile->compile;test->test", eruHttpServer % "test->compile")
+
+lazy val eruHttpServer = (project in file("eru-http/eru-http-server"))
+  .settings(eruHttpCommonSettings)
+  .settings(
+    name := "eru-http-server",
+    description := "Standards-compliant HTTP server built on Eru",
+    libraryDependencies ++= Seq(
+      "com.github.ben-manes.caffeine" % "caffeine" % "3.3.1"
+    )
+  )
+  .dependsOn(eruHttpCore % "compile->compile;test->test")
+
+lazy val eruHttpAcme = (project in file("eru-http/eru-http-acme"))
+  .settings(eruHttpCommonSettings)
+  .settings(
+    name := "eru-http-acme",
+    description := "ACME (RFC 8555) certificate provisioning producing TlsConfig for Eru servers"
+  )
+  .dependsOn(eruHttpCore % "compile->compile;test->test", eruHttpServer, eruHttpClient)
+
+lazy val eruHttpExamples = (project in file("eru-http/examples"))
+  .settings(eruHttpCommonSettings)
+  .settings(
+    name := "eru-http-examples",
+    description := "Examples for eru-http",
+    publish / skip := true
+  )
+  .dependsOn(eruHttpCore % "compile->compile;test->test", eruHttpClient, eruHttpServer)
+
+/* Copy the generated documentation from mdocOut to eru-http/. Kept separate from
+ * eruHttpDocs/mdoc so the copy runs after the mdoc process has finished writing.
+ */
+lazy val docsCopyRoot = taskKey[Unit]("Copy generated docs from mdocOut to eru-http/.")
+
+lazy val eruHttpDocs = project
+  .in(file("eru-http/eru-http-docs"))
+  .enablePlugins(MdocPlugin)
+  .dependsOn(eruHttpCore, eruHttpClient, eruHttpServer)
+  .settings(
+    name := "eru-http-docs",
+    publish / skip := true,
+    /* Run mdoc server-side so a chained copy does not read stale files. */
+    Compile / runMain / clientSide := false,
+    /* mdoc depends on Undertow for its unused --watch browser preview. */
+    excludeDependencies += ExclusionRule("io.undertow", "*"),
+    mdocIn := (ThisBuild / baseDirectory).value / "eru-http" / "docs-src",
+    mdocOut := (ThisBuild / baseDirectory).value / "eru-http" / "eru-http-docs" / "target" / "mdoc",
+    mdocVariables := Map(
+      "VERSION" -> version.value.takeWhile(_ != '+'),
+      "SCALA_VERSION" -> scalaVersion.value
+    ),
+    docsCopyRoot := Def.uncached {
+      val baseDir = (ThisBuild / baseDirectory).value / "eru-http"
+      val mdocOutputDir = mdocOut.value
+      val rootFiles = Seq(
+        "README.md",
+        "QUICKSTART.md",
+        "MANIFESTO.md",
+        "API.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "HOSTILE_TESTING.md",
+        "CHANGELOG.md"
+      )
+      rootFiles.foreach { fileName =>
+        val source = mdocOutputDir / fileName
+        val target = baseDir / fileName
+        if (!source.exists()) {
+          sys.error(s"Missing generated documentation: $source. Run eruHttpDocs/mdoc before eruHttpDocs/docsCopyRoot.")
+        }
+        IO.copyFile(source, target)
+        streams.value.log.info(s"Copied $fileName to eru-http/")
+      }
     }
   )
 

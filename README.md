@@ -4,7 +4,7 @@
 
 ## Status
 
-`eru`, `sarati`, `valar`, and `rumil` are imported under `eru/`, `sarati/`, `valar/`, and `rumil/`. Eru's published modules are `eru-core`, `eru-runtime`, and `eru-testkit`; Sarati's published module is `sarati`. Valar's published modules are `valar-core`, `valar-munit`, and `valar-translator`; Valar benchmarks are included without publishing. Rumil's published modules are `rumil-core`, `rumil-parsers`, and `rumil-interop`; Rumil benchmarks are included without publishing. Integration tests, documentation, benchmarks, and examples are included in the build without publishing.
+`eru`, `sarati`, `valar`, `rumil`, and `eru-http` are imported under `eru/`, `sarati/`, `valar/`, `rumil/`, and `eru-http/`. Eru's published modules are `eru-core`, `eru-runtime`, and `eru-testkit`; Sarati's published module is `sarati`. Valar's published modules are `valar-core`, `valar-munit`, and `valar-translator`; Valar benchmarks are included without publishing. Rumil's published modules are `rumil-core`, `rumil-parsers`, and `rumil-interop`; Rumil benchmarks are included without publishing. Eru-http's published modules are `eru-http-core`, `eru-http-client`, `eru-http-server`, and `eru-http-acme`; `eru-http-examples` and `eru-http-docs` are included without publishing. Integration tests, documentation, benchmarks, and examples are included in the build without publishing.
 
 ## Toolchain and build
 
@@ -34,16 +34,18 @@ Run `sbt -batch ardaConfigs` to write the generated configuration under `target/
 | `sarati` | `sarati/` | `sarati` |
 | `valar` | `valar/` | `valar-core`, `valar-munit`, `valar-translator` |
 | `rumil` | `rumil/` | `rumil-core`, `rumil-parsers`, `rumil-interop` |
+| `eru-http` | `eru-http/` | `eru-http-core`, `eru-http-client`, `eru-http-server`, `eru-http-acme` |
+
+Eru-http `eru-http-examples` and `eru-http-docs` are non-publishing.
 
 ## Planned libraries
 
 | Library | Import stage |
 | --- | --- |
-| `eru-http` | 1 |
 | `vaire` | 2 |
 | `melian` | 2 |
 
-Remaining import order: `eru-http` → `vaire`, `melian`.
+Remaining import order: `vaire`, `melian`.
 
 ## Eru build and test commands
 
@@ -84,6 +86,15 @@ XDG_CACHE_HOME=$(mktemp -d) sbt -batch \
 ```sh
 sbt -batch "rumilCore/Test/testFull; rumilParsers/Test/testFull; rumilInterop/Test/testFull"
 sbt -batch "rumilBenchmarks/Compile/compile; rumilBenchmarks/Jmh/compile; rumilBenchmarks/assembly"
+```
+
+## Eru-http build and test commands
+
+```sh
+sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull; eruHttpAcme/Test/testFull; eruHttpExamples/Test/testFull"
+HOSTILE=true sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull"
+sbt -batch "eruHttpExamples/compile"
+sbt -batch "eruHttpDocs/mdoc; eruHttpDocs/docsCopyRoot"
 ```
 
 See [the migration guide](docs/MIGRATION.md) for source repositories, coordinate changes, and per-library checks.

@@ -12,10 +12,10 @@ The source repositories under the old `hakimjonas/` organization are:
 - `hakimjonas/vaire`
 - `hakimjonas/melian`
 
-These repositories are frozen. `eru`, `sarati`, `valar`, and `rumil` are imported under `eru/`, `sarati/`, `valar/`, and `rumil/`. The remaining import order is:
+These repositories are frozen. `eru`, `sarati`, `valar`, `rumil`, and `eru-http` are imported under `eru/`, `sarati/`, `valar/`, `rumil/`, and `eru-http/`. The remaining import order is:
 
 ```text
-eru-http → vaire, melian
+vaire, melian
 ```
 
 ## Release status
@@ -91,6 +91,21 @@ The Valar license changes from MIT to LGPL-3.0-or-later. Its direct dependencies
 sbt -batch "valarCore/Test/test; valarMunit/Test/test; valarTranslator/Test/test"
 sbt -batch "valarCore/mdoc --check; valarMunit/mdoc --check; valarTranslator/mdoc --check"
 sbt -batch "valarBenchmarks/Jmh/compile"
+```
+
+## Imported eru-http modules
+
+The `eru-http` import defines `eruHttpCore`, `eruHttpClient`, `eruHttpServer`, `eruHttpAcme`, `eruHttpExamples`, and `eruHttpDocs` under `eru-http/`. The published artifact names are `eru-http-core`, `eru-http-client`, `eru-http-server`, and `eru-http-acme`; `eru-http-examples` and `eru-http-docs` have `publish / skip := true`.
+
+The packages `net.ghoula.eru.http` and `net.ghoula.eru` map to `org.ardaproject.eru.http` and `org.ardaproject.eru`, with standalone examples under `org.ardaproject.eru.http.examples`. Coordinates move from `net.ghoula` to `org.ardaproject`. The monorepo `eruCore` and `eruRuntime` projects replace the old external Eru dependency. The direct dependencies are brotli4j 1.24.0 in core, caffeine 3.3.1 in server, and the shared munit 1.3.7 in tests. eru-http uses LGPL-3.0-or-later. There is no previous `org.ardaproject` artifact baseline for MiMa.
+
+Documentation is compiled by mdoc from `eru-http/docs-src` into `eru-http/eru-http-docs/target/mdoc`, then copied to `eru-http/` by `eruHttpDocs/docsCopyRoot`. The hostile suites are opt-in through `HOSTILE=true`. The retained scripts are `scripts/run-h2spec.sh`, `scripts/run-hpack-vectors.sh`, `scripts/run-h2-compliance.sh`, and `autobahn/run-autobahn-tests.sh`, all run from the monorepo root; the old documentation-consistency scripts and old CI workflows are excluded.
+
+```sh
+sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull; eruHttpAcme/Test/testFull; eruHttpExamples/Test/testFull"
+HOSTILE=true sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull"
+sbt -batch "eruHttpExamples/compile"
+sbt -batch "eruHttpDocs/mdoc; eruHttpDocs/docsCopyRoot"
 ```
 
 ## Imported Rumil modules

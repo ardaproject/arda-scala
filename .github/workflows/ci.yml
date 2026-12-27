@@ -75,6 +75,20 @@ jobs:
       - name: Reset coverage for Rumil tests
         run: sbt -batch "set ThisBuild / coverageEnabled := false"
 
+      - name: Test eru-http
+        run: sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull; eruHttpAcme/Test/testFull; eruHttpExamples/Test/testFull"
+        timeout-minutes: 15
+
+      - name: Test eru-http hostile suites
+        run: HOSTILE=true sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull"
+        timeout-minutes: 15
+
+      - name: Validate eru-http documentation
+        run: |
+          sbt -batch "eruHttpDocs/mdoc; eruHttpDocs/docsCopyRoot"
+          git diff --exit-code -- eru-http/SECURITY.md eru-http/CHANGELOG.md eru-http/MANIFESTO.md eru-http/HOSTILE_TESTING.md
+        timeout-minutes: 15
+
       - name: Test Rumil
         run: sbt -batch "rumilCore/Test/testFull; rumilParsers/Test/testFull; rumilInterop/Test/testFull"
         timeout-minutes: 15
