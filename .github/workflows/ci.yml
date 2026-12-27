@@ -31,4 +31,4 @@ jobs:
           sbt-runner-version: 2.1.2
 
       - name: Check versions and compile
-        run: sbt -batch ardaCheckVersions compile
+        run: sbt -batch "ardaCheckVersions; compile"

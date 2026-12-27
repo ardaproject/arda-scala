@@ -57,7 +57,7 @@ For each library, in the import order above:
    ```sh
    sbt -batch test
    sbt -batch scalafmtCheckAll
-   sbt -batch scalafixAll --check
+   sbt -batch "scalafixAll --check"
    sbt -batch ardaCheckVersions
    ```
 

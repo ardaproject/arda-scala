@@ -21,7 +21,7 @@ addSbtPlugin("org.ardaproject" % "arda-sbt" % "0.1.5")
 Run the version check and compile with:
 
 ```sh
-sbt -batch ardaCheckVersions compile
+sbt -batch "ardaCheckVersions; compile"
 ```
 
 Run `sbt -batch ardaConfigs` to write the generated configuration under `target/arda/`.
