@@ -18,6 +18,10 @@ These repositories are frozen. `eru`, `sarati`, `valar`, and `rumil` are importe
 eru-http → vaire, melian
 ```
 
+## Release status
+
+The monorepo has no release workflow yet. No `org.ardaproject` library artifacts are published at `1.1.0-alpha.2`; old `net.ghoula` artifacts remain the published releases until the first monorepo publication. Old repositories stay frozen and unarchived until then.
+
 ## Coordinates and packages
 
 - Group: `org.ardaproject`.
@@ -116,7 +120,7 @@ For each remaining library, in the import order above:
    sbt -batch ardaCheckVersions
    ```
 
-5. Archive the old repository after the import and checks pass.
+5. Publish the imported modules to Maven Central under `org.ardaproject`, verify that the published POMs and artifacts resolve, and only then archive the old repository.
 
 ## Repository format
 
