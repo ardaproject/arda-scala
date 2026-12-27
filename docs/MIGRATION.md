@@ -12,11 +12,15 @@ The source repositories under the old `hakimjonas/` organization are:
 - `hakimjonas/vaire`
 - `hakimjonas/melian`
 
-These repositories are frozen. `eru`, `sarati`, and `valar` are imported under `eru/`, `sarati/`, and `valar/`. The remaining import order is:
+These repositories are frozen. `eru`, `sarati`, `valar`, and `rumil` are imported under `eru/`, `sarati/`, `valar/`, and `rumil/`. The remaining import order is:
 
 ```text
-rumil, eru-http → vaire, melian
+eru-http → vaire, melian
 ```
+
+## Release status
+
+The monorepo has no release workflow yet. No `org.ardaproject` library artifacts are published at `1.1.0-alpha.2`; old `net.ghoula` artifacts remain the published releases until the first monorepo publication. Old repositories stay frozen and unarchived until then.
 
 ## Coordinates and packages
 
@@ -47,7 +51,7 @@ rumil, eru-http → vaire, melian
 Remaining imports keep Scala 3.9.0 LTS and use the latest stable direct dependencies. Pending dependency updates:
 
 - `vaire`: Spark 4.3.0, ujson 4.4.3; munit 1.3.7.
-- `rumil` and `melian`: munit 1.3.7.
+- `melian`: munit 1.3.7.
 
 Sarati uses the shared root `Dependencies.scala` munit version 1.3.7. The root `project/plugins.sbt` includes sbt-assembly 2.5.0 for Sarati benchmarks.
 
@@ -89,6 +93,17 @@ sbt -batch "valarCore/mdoc --check; valarMunit/mdoc --check; valarTranslator/mdo
 sbt -batch "valarBenchmarks/Jmh/compile"
 ```
 
+## Imported Rumil modules
+
+The `rumil` import defines `rumilCore`, `rumilParsers`, `rumilInterop`, and `rumilBenchmarks` under `rumil/`. The published artifact names are `rumil-core`, `rumil-parsers`, and `rumil-interop`; benchmarks have `publish / skip := true`.
+
+The `parser` and `parsers` packages map to `org.ardaproject.rumil` and `org.ardaproject.rumil.parsers`, with standalone examples under `org.ardaproject.rumil.examples`. Rumil uses LGPL-3.0-or-later. Shared munit 1.3.7 and the monorepo `sarati` project replace the old external Sarati dependency. The cats-parse, zio-parser, ScalaCheck, and JMH dependencies are retained. There is no previous `org.ardaproject` artifact baseline for MiMa and no Rumil coverage or mdoc gate.
+
+```sh
+sbt -batch "rumilCore/Test/testFull; rumilParsers/Test/testFull; rumilInterop/Test/testFull"
+sbt -batch "rumilBenchmarks/Compile/compile; rumilBenchmarks/Jmh/compile; rumilBenchmarks/assembly"
+```
+
 ## Per-library checklist
 
 For each remaining library, in the import order above:
@@ -105,7 +120,7 @@ For each remaining library, in the import order above:
    sbt -batch ardaCheckVersions
    ```
 
-5. Archive the old repository after the import and checks pass.
+5. Publish the imported modules to Maven Central under `org.ardaproject`, verify that the published POMs and artifacts resolve, and only then archive the old repository.
 
 ## Repository format
 
