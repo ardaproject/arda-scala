@@ -74,6 +74,18 @@ lazy val rumilCommonSettings = Seq(
   Test / fork := true
 )
 
+lazy val vaireCommonSettings = Seq(
+  ardaScalacOptionsExtra := Seq(
+    "-Wrecurse-with-default",
+    "-language:strictEquality",
+    "-Yexplicit-nulls"
+  ),
+  scalafixConfig := Some(
+    (ThisBuild / baseDirectory).value / "target" / "arda" / ".scalafix-strict.conf"
+  ),
+  Test / scalacOptions += "-Xcheck-macros"
+)
+
 lazy val eruDescription =
   "Eru: a pragmatic and ergonomic effect system for Scala 3 on Java virtual threads."
 
@@ -99,7 +111,10 @@ lazy val root = (project in file("."))
     eruHttpServer,
     eruHttpAcme,
     eruHttpExamples,
-    eruHttpDocs
+    eruHttpDocs,
+    vaireCore,
+    vaireSpark,
+    vaireDocTool
   )
   .settings(commonSettings)
   .settings(
@@ -117,7 +132,28 @@ lazy val root = (project in file("."))
     addCommandAlias("testAll", "eruCore/Test/test; eruTestkit/Test/test"),
     addCommandAlias("docs", "eruDocs/mdoc"),
     addCommandAlias("docsWatch", "eruDocs/mdoc --watch"),
-    addCommandAlias("checkExamples", "eruExamples/compile")
+    addCommandAlias("checkExamples", "eruExamples/compile"),
+    addCommandAlias(
+      "vaireTestAll",
+      "vaireCore/Test/testFull; vaireSpark/Test/testFull; vaireDocTool/Test/testFull"
+    ),
+    addCommandAlias("vaireTestSlow", "vaireSpark/Test/testOnly * -- -n org.ardaproject.vaire.Slow"),
+    addCommandAlias(
+      "vaireDocCoverage",
+      "vaireDocTool/runMain org.ardaproject.vaire.doctool.DocCoverageMain check doc-coverage.json vaire-core/src/main/scala vaire-spark/src/main/scala"
+    ),
+    addCommandAlias(
+      "vaireDocCoverageSnapshot",
+      "vaireDocTool/runMain org.ardaproject.vaire.doctool.DocCoverageMain snapshot doc-coverage.json vaire-core/src/main/scala vaire-spark/src/main/scala"
+    ),
+    addCommandAlias(
+      "vaireReferenceCheck",
+      "vaireDocTool/runMain org.ardaproject.vaire.doctool.ReferenceCheckMain"
+    ),
+    addCommandAlias(
+      "vaireClaimLedger",
+      "vaireDocTool/runMain org.ardaproject.vaire.doctool.ClaimLedgerMain"
+    )
   )
 
 lazy val eruCore = (project in file("eru/eru-core"))
@@ -530,6 +566,120 @@ lazy val eruHttpDocs = project
         streams.value.log.info(s"Copied $fileName to eru-http/")
       }
     }
+  )
+
+lazy val vaireCore = (project in file("vaire/vaire-core"))
+  .settings(vaireCommonSettings)
+  .settings(
+    name := "vaire-core",
+    libraryDependencies ++= Seq(
+      "org.scalatest" %% "scalatest" % "3.2.20" % Test,
+      "org.scalacheck" %% "scalacheck" % "1.20.0" % Test
+    )
+  )
+  .dependsOn(rumilParsers, sarati)
+
+lazy val vaireSpark = (project in file("vaire/vaire-spark"))
+  .settings(vaireCommonSettings)
+  .settings(
+    name := "vaire-spark",
+    ardaScalacOptionsExtra := Seq("-Wrecurse-with-default", "-Yexplicit-nulls"),
+    Test / scalacOptions ~= (_.map {
+      case "-Wunused:all" => "-Wunused:imports"
+      case other => other
+    }),
+    javacOptions := Seq("--release", "21"),
+    libraryDependencies ++= Seq(
+      ("org.apache.spark" %% "spark-sql" % "4.3.0" % Provided)
+        .cross(CrossVersion.for3Use2_13)
+        .exclude("org.scala-lang.modules", "scala-xml_2.13"),
+      ("org.apache.spark" %% "spark-sql" % "4.3.0" % Test)
+        .cross(CrossVersion.for3Use2_13)
+        .exclude("org.scala-lang.modules", "scala-xml_2.13"),
+      "org.scala-lang.modules" %% "scala-xml" % "2.5.0" % Test,
+      "org.scalatest" %% "scalatest" % "3.2.20" % Test
+    ),
+    Test / fork := true,
+    Test / parallelExecution := false,
+    Test / testOptions += Tests.Argument("-l", "org.ardaproject.vaire.Benchmark"),
+    Test / testOptions ++= {
+      if (sys.env.contains("FAST_TESTS"))
+        Seq(Tests.Argument("-l", "org.ardaproject.vaire.Slow"))
+      else Seq.empty
+    },
+    // Scala 3.8's unified scala-library uses TASTY metadata instead of ScalaSig annotations.
+    // scala-reflect 2.13 (used by Spark internals) reads ScalaSig to resolve types like
+    // Array.apply. Without ScalaSig, it fails: "class Array does not have a member apply".
+    // Fix: prepend scala-library 2.13 to the forked test classpath so scala-reflect finds
+    // ScalaSig metadata. The 2.13 classes are binary-compatible with 3.8; this only affects
+    // the annotation format that scala-reflect reads.
+    Test / fullClasspath := {
+      val cp = (Test / fullClasspath).value
+      val converter = fileConverter.value
+      val scalaReflectJar = cp
+        .find(_.data.name.startsWith("scala-reflect-"))
+        .getOrElse(
+          sys.error("scala-reflect jar not found on test classpath")
+        )
+      // Derive the 2.13.x version from the scala-reflect jar already on the classpath.
+      // Coursier cache: .../org/scala-lang/scala-reflect/<ver>/ → .../org/scala-lang/scala-library/<ver>/
+      val reflectVersion = scalaReflectJar.data.name.stripPrefix("scala-reflect-").stripSuffix(".jar")
+      val scalaLangDir = converter.toPath(scalaReflectJar.data).getParent.getParent.getParent
+      val scalaLib213 = Attributed.blank[xsbti.HashedVirtualFileRef](
+        converter.toVirtualFile(
+          scalaLangDir.resolve("scala-library").resolve(reflectVersion).resolve(s"scala-library-$reflectVersion.jar")
+        )
+      )
+      scalaLib213 +: cp
+    },
+    assembly / assemblyJarName := "vaire-spark-bench.jar",
+    assembly / mainClass := Some("org.ardaproject.vaire.spark.BenchRunner"),
+    assembly / fullClasspath := (Test / fullClasspath).value,
+    assembly / assemblyMergeStrategy := {
+      case PathList("META-INF", "MANIFEST.MF") => MergeStrategy.discard
+      case PathList("META-INF", x, _*) if x.endsWith(".SF") || x.endsWith(".DSA") || x.endsWith(".RSA") =>
+        MergeStrategy.discard
+      case PathList("META-INF", "services", _*) => MergeStrategy.concat
+      case PathList("META-INF", _*) => MergeStrategy.first
+      case "module-info.class" => MergeStrategy.discard
+      case x if x.endsWith(".class") => MergeStrategy.first
+      case _ => MergeStrategy.first
+    },
+    Test / javaOptions ++= Seq(
+      "-Xmx4G",
+      "-Xss4M",
+      "--add-opens=java.base/java.lang=ALL-UNNAMED",
+      "--add-opens=java.base/java.lang.invoke=ALL-UNNAMED",
+      "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED",
+      "--add-opens=java.base/java.io=ALL-UNNAMED",
+      "--add-opens=java.base/java.net=ALL-UNNAMED",
+      "--add-opens=java.base/java.nio=ALL-UNNAMED",
+      "--add-opens=java.base/java.util=ALL-UNNAMED",
+      "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED",
+      "--add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED",
+      "--add-opens=java.base/jdk.internal.ref=ALL-UNNAMED",
+      "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
+      "--add-opens=java.base/sun.util.calendar=ALL-UNNAMED"
+    ),
+    Test / javaOptions ++= {
+      sys.props.get("spark.test.master").map(v => s"-Dspark.test.master=$v").toSeq
+    }
+  )
+  .dependsOn(vaireCore)
+
+lazy val vaireDocTool = (project in file("vaire/docTool"))
+  .settings(vaireCommonSettings)
+  .settings(
+    name := "vaire-doc-tool",
+    publish / skip := true,
+    libraryDependencies ++= Seq(
+      "org.scalameta" %% "scalameta" % "4.17.4",
+      "com.lihaoyi" %% "ujson" % "4.4.3",
+      "org.scalatest" %% "scalatest" % "3.2.20" % Test
+    ),
+    Compile / run / mainClass := Some("org.ardaproject.vaire.doctool.DocCoverageMain"),
+    Compile / run / fork := true,
+    Compile / run / baseDirectory := (ThisBuild / baseDirectory).value / "vaire"
   )
 
 Global / onChangedBuildSource := ReloadOnSourceChanges
