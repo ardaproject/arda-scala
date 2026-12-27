@@ -80,7 +80,10 @@ jobs:
         timeout-minutes: 15
 
       - name: Test eru-http hostile suites
-        run: HOSTILE=true sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull"
+        run: |
+          sbt shutdown
+          HOSTILE=true sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull"
+          sbt shutdown
         timeout-minutes: 15
 
       - name: Validate eru-http documentation
