@@ -415,9 +415,9 @@ val safeFileRead: Eru[Throwable, String] =
     Eru.effect(reader.readLine()) // safe usage
   }
 // safeFileRead: Eru[Throwable, String] = Chain(
-//   source = Effect(org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@54243115),
+//   source = Effect(org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@54243115),
 //   cont = Step(
-//     f = org.ardaproject.eru.Eru$$Lambda/0x000000000e86bb50@d3c8c4e,
+//     f = org.ardaproject.eru.Eru$$Lambda/0x000000003286bb50@d3c8c4e,
 //     next = End()
 //   )
 // )

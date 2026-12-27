@@ -423,9 +423,9 @@ object CommunityPatterns {
 val communityResult = CommunityPatterns.communityPatternExample().unsafeRunSync()
 // Service initialized
 // Service shutdown complete
-// communityResult: String = "Community patterns: user=true, events=1, health=[Service healthy at 1798377153868]"
+// communityResult: String = "Community patterns: user=true, events=1, health=[Service healthy at 1798389386006]"
 println(s"Community patterns: $communityResult")
-// Community patterns: Community patterns: user=true, events=1, health=[Service healthy at 1798377153868]
+// Community patterns: Community patterns: user=true, events=1, health=[Service healthy at 1798389386006]
 ```
 
 ## Testing strategies

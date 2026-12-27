@@ -23,20 +23,20 @@ val effect = Eru.effect {
   scala.util.Random.nextInt(100)
 }
 // effect: Eru[Throwable, Int] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@684c1e94
+//   org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@1d12cf4c
 // )
 
 // From Option
 val fromOption = Eru.fromOption(Some(42), "Value missing")
 // fromOption: Eru[String, Int] = Suspend(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e9a9880@590bdaf5
+//   org.ardaproject.eru.Eru$$$Lambda/0x00000000329b0880@17fcdcbe
 // )
 
 // From Try
 import scala.util.Try
 val fromTry = Eru.fromTry(Try(10 / 2))
 // fromTry: Eru[Throwable, Int] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@bec4f9f
+//   org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@64466a65
 // )
 
 // From Either
@@ -77,7 +77,7 @@ val handled = riskyOperation.attempt.map(_.fold(
 ))
 // handled: Eru[Nothing, String] = MapChain(
 //   source = Attempt(Fail("Database error")),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea3ce30@360fd6d5
+//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000032a40e30@f77fd7c
 // )
 
 val result = handled.unsafeRunSync()
@@ -170,7 +170,7 @@ val businessCall = networkCall.mapError {
 }
 // businessCall: Eru[BusinessError, String] = MapError(
 //   source = Fail(Timeout),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea40b68@78e83ffe
+//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000032a44b68@71320733
 // )
 
 val transformedResult = businessCall.attempt.unsafeRunSync()
@@ -230,7 +230,7 @@ val appInfo = config.zip(version).zip(features).map {
 //     left = Zip(left = Succeed("production"), right = Succeed("1.0.0")),
 //     right = Succeed(List("auth", "api"))
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea42a58@797d4066
+//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000032a46a58@5c2ccc55
 // )
 
 val appResult = appInfo.unsafeRunSync()
@@ -244,7 +244,7 @@ val customZip = config.zip(version).map { (env, ver) =>
 }
 // customZip: Eru[Nothing, String] = MapChain(
 //   source = Zip(left = Succeed("production"), right = Succeed("1.0.0")),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea434a8@63315dfb
+//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000032a474a8@7831fb9e
 // )
 
 val customResult = customZip.unsafeRunSync()
@@ -322,7 +322,7 @@ val computation = Eru.effect {
   "Work complete"
 }
 // computation: Eru[Throwable, String] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@5f4cbf15
+//   org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@22418823
 // )
 
 // Guaranteed cleanup regardless of success/failure
@@ -330,8 +330,8 @@ val withCleanup = computation.ensure(Eru.effect {
   println("Cleanup performed")
 })
 // withCleanup: Eru[Throwable, String] = Ensure(
-//   source = Effect(org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@5f4cbf15),
-//   finalizer = org.ardaproject.eru.Eru$$Lambda/0x000000000ea37150@702c6250
+//   source = Effect(org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@22418823),
+//   finalizer = org.ardaproject.eru.Eru$$Lambda/0x0000000032a3c9d8@667d3942
 // )
 
 val ensureResult = withCleanup.unsafeRunSync()
@@ -352,12 +352,12 @@ val debuggedProgram = Eru.succeed(42)
 // debuggedProgram: Eru[Throwable, Int] = Chain(
 //   source = MapChain(
 //     source = Effect(
-//       org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@571bee92
+//       org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@58cb1436
 //     ),
-//     f = scala.Function1$$Lambda/0x000000000e9a07e0@661d4b3d
+//     f = scala.Function1$$Lambda/0x00000000329c2000@3dad684a
 //   ),
 //   cont = Step(
-//     f = org.ardaproject.eru.Eru$$Lambda/0x000000000ea377e8@488ebaac,
+//     f = org.ardaproject.eru.Eru$$Lambda/0x0000000032a3d070@40cedd,
 //     next = End()
 //   )
 // )
@@ -385,9 +385,9 @@ val timedOperation = for {
   end    <- Eru.effect(System.currentTimeMillis())
 } yield s"Operation took ${end - start}ms: $result"
 // timedOperation: Eru[Throwable, String] = Chain(
-//   source = Effect(org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@4e1420b),
+//   source = Effect(org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@130f56af),
 //   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea4ab70@760fd3ed,
+//     f = repl.MdocSession$MdocApp$$Lambda/0x0000000032a4ec70@2d57c9e6,
 //     next = End()
 //   )
 // )
@@ -600,7 +600,7 @@ val mockDb = MockDatabaseService(Map(
   1 -> Right("Alice"),
   2 -> Left("Database error")
 ))
-// mockDb: MockDatabaseService = repl.MdocSession$MdocApp$MockDatabaseService@64567a8a
+// mockDb: MockDatabaseService = repl.MdocSession$MdocApp$MockDatabaseService@436d5f6f
 
 val mockResult1 = mockDb.findUser(1).unsafeRunSync()
 // mockResult1: String = "Alice"

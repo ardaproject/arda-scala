@@ -190,7 +190,7 @@ val businessOperation = networkCall().mapError {
 }
 // businessOperation: Eru[BusinessError, String] = MapError(
 //   source = Fail(Timeout),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea08450@7d5ce2de
+//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000032a07a48@16653b8c
 // )
 
 val transformedError = businessOperation.attempt.unsafeRunSync()
@@ -247,7 +247,7 @@ val failFast = for {
 // failFast: Eru[String, Tuple3[String, Int, String]] = Chain(
 //   source = Fail("Invalid email"),
 //   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea09b18@7e673525,
+//     f = repl.MdocSession$MdocApp$$Lambda/0x0000000032a08a50@2c210f4c,
 //     next = End()
 //   )
 // )
@@ -270,7 +270,7 @@ val bothGood = Eru.succeed(1).accumulateErrors(Eru.succeed(2))
 // bothGood: Eru[ErrorAccumulator[Nothing], Tuple2[Int, Int]] = Chain(
 //   source = Attempt(Succeed(1)),
 //   cont = Step(
-//     f = org.ardaproject.eru.internal.Extensions$$$Lambda/0x000000000e9fea70@c19b644,
+//     f = org.ardaproject.eru.internal.Extensions$$$Lambda/0x0000000032a0c000@7e1844b9,
 //     next = End()
 //   )
 // )
@@ -282,12 +282,12 @@ val bothBad = Eru.fail("first error").accumulateErrors(Eru.fail("second error"))
 // bothBad: Eru[ErrorAccumulator[String], Tuple2[Nothing, Nothing]] = Chain(
 //   source = Attempt(Fail("first error")),
 //   cont = Step(
-//     f = org.ardaproject.eru.internal.Extensions$$$Lambda/0x000000000e9fea70@316c6071,
+//     f = org.ardaproject.eru.internal.Extensions$$$Lambda/0x0000000032a0c000@5b2da727,
 //     next = End()
 //   )
 // )
 println(s"Both bad: ${bothBad.attempt.unsafeRunSync()}")
-// Both bad: Failure(ErrorAccumulator(List(ErrorWithContext(second error, 2026-12-27T13:12:27.666281685Z, 2, Map()), ErrorWithContext(first error, 2026-12-27T13:12:27.666216245Z, 1, Map()))))
+// Both bad: Failure(ErrorAccumulator(List(ErrorWithContext(second error, 2026-12-27T16:36:19.931197872Z, 2, Map()), ErrorWithContext(first error, 2026-12-27T16:36:19.931136773Z, 1, Map()))))
 ```
 
 `validate` runs any number of checks against a value and accumulates their failures:
@@ -304,11 +304,11 @@ val allChecks = Eru.succeed("not-an-email")
   .attempt
   .unsafeRunSync()
 // allChecks: Result[ErrorAccumulator[String], String] = Failure(
-//   ErrorAccumulator(List(ErrorWithContext(Invalid email, 2026-12-27T13:12:27.667848387Z, 1, Map())))
+//   ErrorAccumulator(List(ErrorWithContext(Invalid email, 2026-12-27T16:36:19.932833712Z, 1, Map())))
 // )
 
 println(s"Validation: $allChecks")
-// Validation: Failure(ErrorAccumulator(List(ErrorWithContext(Invalid email, 2026-12-27T13:12:27.667848387Z, 1, Map()))))
+// Validation: Failure(ErrorAccumulator(List(ErrorWithContext(Invalid email, 2026-12-27T16:36:19.932833712Z, 1, Map()))))
 ```
 
 `EruRuntime.zipParAll` and `parSequenceAll` (Chapter 10) run such lists of checks in parallel with the same accumulate-all semantics.
@@ -344,9 +344,9 @@ def withCircuitBreaker(state: CircuitBreakerState): Eru[String, String] = {
 }
 
 val circuitResult = withCircuitBreaker(CircuitBreakerState(0, false)).attempt.unsafeRunSync()
-// circuitResult: Result[String, String] = Success("Service response")
+// circuitResult: Result[String, String] = Failure("Service down")
 println(s"Circuit breaker: $circuitResult")
-// Circuit breaker: Success(Service response)
+// Circuit breaker: Failure(Service down)
 ```
 
 Eru ships this pattern: `withCircuitBreaker` on `Eru` takes a `patterns.ErrorHandling.CircuitBreaker`, which tracks failures and opens after a configured threshold.

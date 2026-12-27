@@ -85,7 +85,7 @@ val randomProgram: Eru[Throwable, Int] = Eru.effect {
   Random.nextInt(100)
 }
 // randomProgram: Eru[Throwable, Int] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@674a8513
+//   org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@64ea9771
 // )
 
 println("Program created (no side effect yet)")
@@ -93,9 +93,9 @@ println("Program created (no side effect yet)")
 
 val number = randomProgram.unsafeRunSync()
 // Generating random number...
-// number: Int = 24
+// number: Int = 28
 println(s"Generated: $number")
-// Generated: 24
+// Generated: 28
 ```
 
 The `println` inside `Eru.effect` happens only when the program runs.
@@ -124,9 +124,9 @@ val welcomeProgram: Eru[Throwable, String] = for {
   _        <- logMessage(greeting)
 } yield greeting
 // welcomeProgram: Eru[Throwable, String] = Chain(
-//   source = Effect(org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@23b6b17e),
+//   source = Effect(org.ardaproject.eru.Eru$$$Lambda/0x000000003286b888@44776386),
 //   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000e99c4f0@4f131720,
+//     f = repl.MdocSession$MdocApp$$Lambda/0x000000003299c940@1e839b90,
 //     next = End()
 //   )
 // )
@@ -156,7 +156,7 @@ val safeProgram: Eru[Nothing, String] = riskyOperation.attempt.map(_.fold(
 ))
 // safeProgram: Eru[Nothing, String] = MapChain(
 //   source = Attempt(Fail("Something went wrong!")),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000e99dbe0@51a7def4
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000003299e030@3ea25cb0
 // )
 
 val outcome = safeProgram.unsafeRunSync()

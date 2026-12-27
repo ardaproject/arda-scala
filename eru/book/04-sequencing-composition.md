@@ -80,7 +80,7 @@ val invalidProfile = fetchUser(-1).flatMap { user =>
 // invalidProfile: Eru[String, String] = Chain(
 //   source = Fail("Invalid ID"),
 //   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000e9bde98@21ec2103,
+//     f = repl.MdocSession$MdocApp$$Lambda/0x00000000329bc000@5eec7108,
 //     next = End()
 //   )
 // )
@@ -147,7 +147,7 @@ val customCombined = leftSide.zip(rightSide).map { (str, num) =>
 }
 // customCombined: Eru[Nothing, String] = MapChain(
 //   source = Zip(left = Succeed("Hello"), right = Succeed(42)),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000e9c0450@1f058486
+//   f = repl.MdocSession$MdocApp$$Lambda/0x00000000329be568@79c5675c
 // )
 
 val custom = customCombined.unsafeRunSync()
@@ -210,10 +210,10 @@ val earlyFailure = Eru.fail("Early error")
 // earlyFailure: Eru[String, String] = Chain(
 //   source = MapChain(
 //     source = Fail("Early error"),
-//     f = scala.Function1$$Lambda/0x000000000e9a07e0@600b13c2
+//     f = scala.Function1$$Lambda/0x00000000329c2000@639f7da3
 //   ),
 //   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000e9c36d0@1318c3f,
+//     f = repl.MdocSession$MdocApp$$Lambda/0x00000000329c5818@63108157,
 //     next = End()
 //   )
 // )
@@ -278,7 +278,7 @@ val appInfo = config.zip(version).map { (env, ver) =>
 }
 // appInfo: Eru[Nothing, String] = MapChain(
 //   source = Zip(left = Succeed("production"), right = Succeed("1.0.0")),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000e9c5000@4a689bb4
+//   f = repl.MdocSession$MdocApp$$Lambda/0x00000000329c1000@7e590446
 // )
 ```
 
@@ -358,7 +358,7 @@ val errorChain = for {
 // errorChain: Eru[String, Tuple3[Int, Nothing, String]] = Chain(
 //   source = Fail("Something went wrong"),
 //   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000e9ca4b8@24bd7d98,
+//     f = repl.MdocSession$MdocApp$$Lambda/0x00000000329ca4b8@48189146,
 //     next = End()
 //   )
 // )

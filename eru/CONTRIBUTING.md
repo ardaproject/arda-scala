@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Eru! This guide will help you und
 
 1. **Fork and clone** the repository
 2. **Install dependencies**: Ensure you have JDK 25+ and sbt installed
-3. **Run tests**: Execute `sbt testAll testIntegration` to verify everything works
+3. **Run tests**: Execute `sbt -batch "testAll; testIntegration"` to verify everything works
 4. **Make changes** following our development workflow below
 5. **Submit a PR** with clear description and tests
 
@@ -22,7 +22,7 @@ sbt prepare
 sbt check
 
 # Run all tests
-sbt testAll testIntegration
+sbt -batch "testAll; testIntegration"
 
 # Individual testing
 sbt testAll               # All core + runtime tests
@@ -132,7 +132,7 @@ def recursive(n: Int): Eru[Nothing, Int] =
 Run the full test suite with:
 
 ```bash
-sbt testAll testIntegration
+sbt -batch "testAll; testIntegration"
 ```
 
 Or run individual test suites for faster feedback:
@@ -231,7 +231,7 @@ Brief description of changes and motivation.
 
 ## Testing
 
-- [ ] All tests pass (`sbt testAll testIntegration`)
+- [ ] All tests pass (`sbt -batch "testAll; testIntegration"`)
 - [ ] New tests added for new functionality
 
 ## Checklist

@@ -1,6 +1,6 @@
 # arda-scala
 
-`arda-scala` is the monorepo for Arda Project Scala libraries. It uses `org.ardaproject:arda-sbt:0.1.5` for toolchain checks and generated scalafmt and scalafix configuration.
+`arda-scala` is the monorepo for Arda Project Scala libraries. It uses `org.ardaproject:arda-sbt:0.1.7` for toolchain checks and generated scalafmt and scalafix configuration.
 
 ## Status
 
@@ -8,14 +8,14 @@
 
 ## Toolchain and build
 
-- sbt 2.1.2
+- sbt 2.1.4
 - Scala 3.9.0
 - JDK 25.0.5.1 or newer
 
 The sbt plugin declaration is:
 
 ```scala
-addSbtPlugin("org.ardaproject" % "arda-sbt" % "0.1.5")
+addSbtPlugin("org.ardaproject" % "arda-sbt" % "0.1.7")
 ```
 
 Run the version check and compile with:
