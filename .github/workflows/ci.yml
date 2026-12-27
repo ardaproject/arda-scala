@@ -72,6 +72,9 @@ jobs:
           java -jar "$JAR" "CodecBenchmarks.decodeNestedUser" -wi 0 -i 1 -f 1 -t 1
         timeout-minutes: 15
 
+      - name: Reset coverage for Rumil tests
+        run: sbt -batch "set ThisBuild / coverageEnabled := false"
+
       - name: Test Rumil
         run: sbt -batch "rumilCore/Test/testFull; rumilParsers/Test/testFull; rumilInterop/Test/testFull"
         timeout-minutes: 15
