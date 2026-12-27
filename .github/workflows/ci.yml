@@ -72,6 +72,24 @@ jobs:
           java -jar "$JAR" "CodecBenchmarks.decodeNestedUser" -wi 0 -i 1 -f 1 -t 1
         timeout-minutes: 15
 
+      - name: Test Rumil
+        run: sbt -batch "rumilCore/Test/testFull; rumilParsers/Test/testFull; rumilInterop/Test/testFull"
+        timeout-minutes: 15
+
+      - name: Benchmark smoke (Rumil)
+        run: |
+          sbt -batch "rumilBenchmarks/Compile/compile; rumilBenchmarks/Jmh/compile; rumilBenchmarks/assembly"
+          JAR=$(find target -name "rumil-bench.jar" | head -1)
+          test -n "$JAR"
+          ROOT=$(dirname "$JAR")
+          rm -rf /tmp/jmh-classes && mkdir -p /tmp/jmh-classes
+          javac -cp "$JAR" -d /tmp/jmh-classes $(find "$ROOT/src_managed/jmh" -name "*.java")
+          jar --update --file "$JAR" -C /tmp/jmh-classes .
+          jar --update --file "$JAR" -C "$ROOT/resource_managed/jmh" META-INF
+          java -jar "$JAR" -l | grep -q AlternationBenchmarks
+          java -jar "$JAR" "AlternationBenchmarks.orElse_singleFallback" -wi 0 -i 1 -f 1 -t 1
+        timeout-minutes: 15
+
       - name: Test Eru core and testkit
         run: sbt -batch "eruCore/Test/test; eruTestkit/Test/test"
 

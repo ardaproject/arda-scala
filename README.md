@@ -4,7 +4,7 @@
 
 ## Status
 
-`eru`, `sarati`, and `valar` are imported under `eru/`, `sarati/`, and `valar/`. Eru's published modules are `eru-core`, `eru-runtime`, and `eru-testkit`; Sarati's published module is `sarati`. Valar's published modules are `valar-core`, `valar-munit`, and `valar-translator`; Valar benchmarks are included without publishing. Integration tests, documentation, benchmarks, and examples are included in the build without publishing.
+`eru`, `sarati`, `valar`, and `rumil` are imported under `eru/`, `sarati/`, `valar/`, and `rumil/`. Eru's published modules are `eru-core`, `eru-runtime`, and `eru-testkit`; Sarati's published module is `sarati`. Valar's published modules are `valar-core`, `valar-munit`, and `valar-translator`; Valar benchmarks are included without publishing. Rumil's published modules are `rumil-core`, `rumil-parsers`, and `rumil-interop`; Rumil benchmarks are included without publishing. Integration tests, documentation, benchmarks, and examples are included in the build without publishing.
 
 ## Toolchain and build
 
@@ -33,17 +33,17 @@ Run `sbt -batch ardaConfigs` to write the generated configuration under `target/
 | `eru` | `eru/` | `eru-core`, `eru-runtime`, `eru-testkit` |
 | `sarati` | `sarati/` | `sarati` |
 | `valar` | `valar/` | `valar-core`, `valar-munit`, `valar-translator` |
+| `rumil` | `rumil/` | `rumil-core`, `rumil-parsers`, `rumil-interop` |
 
 ## Planned libraries
 
 | Library | Import stage |
 | --- | --- |
-| `rumil` | 1 |
 | `eru-http` | 1 |
 | `vaire` | 2 |
 | `melian` | 2 |
 
-Remaining import order: `rumil`, `eru-http`; then `vaire`, `melian`.
+Remaining import order: `eru-http` → `vaire`, `melian`.
 
 ## Eru build and test commands
 
@@ -77,6 +77,13 @@ done
 sbt shutdown
 XDG_CACHE_HOME=$(mktemp -d) sbt -batch \
   "coverage; valarCore/test; valarMunit/test; valarTranslator/test; coverageReport"
+```
+
+## Rumil build and test commands
+
+```sh
+sbt -batch "rumilCore/Test/testFull; rumilParsers/Test/testFull; rumilInterop/Test/testFull"
+sbt -batch "rumilBenchmarks/Compile/compile; rumilBenchmarks/Jmh/compile; rumilBenchmarks/assembly"
 ```
 
 See [the migration guide](docs/MIGRATION.md) for source repositories, coordinate changes, and per-library checks.

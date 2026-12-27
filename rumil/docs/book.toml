@@ -1,0 +1,10 @@
+[book]
+title = "Rumil Documentation"
+authors = ["Hakim Jonas Ghoula"]
+language = "en"
+multilingual = false
+src = "."
+
+[output.html]
+git-repository-url = "https://github.com/ardaproject/arda-scala/tree/main/rumil/docs"
+edit-url-template = "https://github.com/ardaproject/arda-scala/edit/main/rumil/docs/{path}"

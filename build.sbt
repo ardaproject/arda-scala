@@ -59,6 +59,21 @@ lazy val valarCommonSettings = Seq(
   coverageHighlighting := true
 )
 
+lazy val rumilCommonSettings = Seq(
+  ardaScalacOptionsExtra := Seq(
+    "-unchecked",
+    "-Yexplicit-nulls",
+    "-language:strictEquality",
+    "-Wsafe-init",
+    "-Wvalue-discard",
+    "-Wconf:id=E198:s",
+    "-explain",
+    "-new-syntax",
+    "-source:future"
+  ),
+  Test / fork := true
+)
+
 lazy val eruDescription =
   "Eru: a pragmatic and ergonomic effect system for Scala 3 on Java virtual threads."
 
@@ -74,7 +89,11 @@ lazy val root = (project in file("."))
     valarCore,
     valarMunit,
     valarTranslator,
-    valarBenchmarks
+    valarBenchmarks,
+    rumilCore,
+    rumilParsers,
+    rumilInterop,
+    rumilBenchmarks
   )
   .settings(commonSettings)
   .settings(
@@ -283,6 +302,92 @@ lazy val valarBenchmarks = (project in file("valar/valar-benchmarks"))
       "org.openjdk.jmh" % "jmh-core" % "1.37",
       "org.openjdk.jmh" % "jmh-generator-annprocess" % "1.37"
     )
+  )
+
+lazy val rumilCore = (project in file("rumil/core"))
+  .settings(rumilCommonSettings)
+  .settings(
+    name := "rumil-core",
+    libraryDependencies ++= Seq(
+      "org.scalacheck" %% "scalacheck" % "1.20.0" % Test,
+      Dependencies.munit % Test,
+      "org.typelevel" %% "cats-parse" % "1.1.0" % Test,
+      "dev.zio" %% "zio-parser" % "0.1.13" % Test
+    ),
+    Test / testOptions ++= Seq(Tests.Filter { name =>
+      if (sys.env.contains("CI"))
+        !name.contains("Benchmark") && !name.contains("Comparison")
+      else
+        true
+    })
+  )
+
+lazy val rumilParsers = (project in file("rumil/parsers"))
+  .dependsOn(rumilCore % "compile->compile;test->test", sarati)
+  .settings(rumilCommonSettings)
+  .settings(
+    name := "rumil-parsers",
+    libraryDependencies ++= Seq(
+      "org.scalacheck" %% "scalacheck" % "1.20.0" % Test,
+      Dependencies.munit % Test
+    )
+  )
+
+lazy val rumilInterop = (project in file("rumil/interop"))
+  .dependsOn(
+    rumilCore % "compile->compile;test->test",
+    rumilParsers % "compile->compile;test->test",
+    sarati
+  )
+  .settings(rumilCommonSettings)
+  .settings(
+    name := "rumil-interop",
+    libraryDependencies += Dependencies.munit % Test,
+    Test / scalacOptions ++= Seq("-Wconf:cat=deprecation:s")
+  )
+
+lazy val rumilBenchmarks = (project in file("rumil/benchmarks"))
+  .dependsOn(rumilCore, rumilParsers, rumilInterop)
+  .enablePlugins(JmhPlugin)
+  .settings(
+    name := "rumil-benchmarks",
+    publish / skip := true,
+    libraryDependencies ++= Seq(
+      "org.typelevel" %% "cats-parse" % "1.1.0",
+      "dev.zio" %% "zio-parser" % "0.1.13",
+      "org.scala-lang.modules" %% "scala-parser-combinators" % "2.5.0"
+    ),
+    scalacOptions ++= Seq(
+      "-deprecation",
+      "-feature",
+      "-unchecked",
+      "-Yexplicit-nulls",
+      "-language:strictEquality",
+      "-Wunused:all",
+      "-no-indent",
+      "-new-syntax",
+      "-source:future"
+    ),
+    Jmh / sourceDirectory := (Compile / sourceDirectory).value,
+    // JMH generates Java subclasses of the benchmark classes under src_managed;
+    // Scala 3 requires this language feature for those extensions.
+    Jmh / scalacOptions += "-language:adhocExtensions",
+    // NOTE: do NOT alias Jmh/classDirectory to Compile's and do NOT add it to products:
+    // sbt 2 materializes the Compile class directory wholesale (snapshot restore), which
+    // silently wipes foreign files (jmh_generated classes, BenchmarkList) at assembly time,
+    // and adding the Jmh dir to products duplicates the benchmark classes inside packageBin.
+    // The Jmh config therefore compiles to its OWN directory; the CI smoke step overlays
+    // those outputs onto the assembled fat jar with `jar --update`.
+    assembly / mainClass := Some("org.openjdk.jmh.Main"),
+    assembly / assemblyJarName := "rumil-bench.jar",
+    assembly / assemblyMergeStrategy := {
+      case PathList("META-INF", "MANIFEST.MF") => MergeStrategy.discard
+      case PathList("META-INF", "versions", _*) => MergeStrategy.first
+      case PathList("META-INF", _*) => MergeStrategy.first
+      case "module-info.class" => MergeStrategy.discard
+      case x if x.endsWith(".class") => MergeStrategy.first
+      case _ => MergeStrategy.first
+    }
   )
 
 Global / onChangedBuildSource := ReloadOnSourceChanges
