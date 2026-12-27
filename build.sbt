@@ -1,3 +1,5 @@
+import _root_.mdoc.MdocPlugin
+
 ThisBuild / organization := "org.ardaproject"
 ThisBuild / organizationName := "Arda Project"
 ThisBuild / scalaVersion := "3.9.0"
@@ -47,6 +49,16 @@ lazy val commonSettings = Seq(
   Test / scalacOptions ++= testScalacOptions
 )
 
+lazy val valarCommonSettings = Seq(
+  ardaScalacOptionsExtra := Seq("-unchecked"),
+  scalafixConfig := Some((ThisBuild / baseDirectory).value / "target" / "arda" / ".scalafix-strict.conf"),
+  excludeDependencies += ExclusionRule("org.scala-lang", "scala-reflect"),
+  coverageMinimumStmtTotal := 72,
+  coverageMinimumBranchTotal := 76,
+  coverageFailOnMinimum := true,
+  coverageHighlighting := true
+)
+
 lazy val eruDescription =
   "Eru: a pragmatic and ergonomic effect system for Scala 3 on Java virtual threads."
 
@@ -58,7 +70,11 @@ lazy val root = (project in file("."))
     eruIntegrationTest,
     eruDocs,
     eruExamples,
-    sarati
+    sarati,
+    valarCore,
+    valarMunit,
+    valarTranslator,
+    valarBenchmarks
   )
   .settings(commonSettings)
   .settings(
@@ -115,7 +131,6 @@ lazy val eruTestkit = (project in file("eru/eru-testkit"))
     Test / testForkedParallel := false,
     Test / fork := true,
     Test / javaOptions ++= Seq(
-      "-XX:+UseShenandoahGC",
       "-Xss8m",
       "-Xms2G",
       "-Xmx2G",
@@ -217,5 +232,57 @@ lazy val saratiBenchmarks = (project in file("sarati/benchmarks"))
     }
   )
   .dependsOn(sarati)
+
+lazy val valarCore = (project in file("valar/valar-core"))
+  .settings(valarCommonSettings)
+  .enablePlugins(MdocPlugin)
+  .settings(
+    name := "valar-core",
+    description := "Validation library for Scala 3 with derived validators and structured errors.",
+    libraryDependencies ++= Seq(
+      "io.github.cquiroz" %% "scala-java-time" % "2.11.0",
+      "io.github.cquiroz" %% "scala-java-time-tzdb" % "2.11.0",
+      Dependencies.munit % Test
+    ),
+    mdocIn := (ThisBuild / baseDirectory).value / "valar" / "docs-src",
+    mdocOut := (ThisBuild / baseDirectory).value / "valar"
+  )
+
+lazy val valarMunit = (project in file("valar/valar-munit"))
+  .dependsOn(valarCore)
+  .settings(valarCommonSettings)
+  .enablePlugins(MdocPlugin)
+  .settings(
+    name := "valar-munit",
+    description := "Validation library for Scala 3 with derived validators and structured errors.",
+    libraryDependencies += Dependencies.munit,
+    mdocIn := (ThisBuild / baseDirectory).value / "valar" / "valar-munit" / "docs",
+    mdocOut := (ThisBuild / baseDirectory).value / "valar" / "valar-munit"
+  )
+
+lazy val valarTranslator = (project in file("valar/valar-translator"))
+  .dependsOn(valarCore, valarMunit % Test)
+  .settings(valarCommonSettings)
+  .enablePlugins(MdocPlugin)
+  .settings(
+    name := "valar-translator",
+    description := "Validation library for Scala 3 with derived validators and structured errors.",
+    libraryDependencies += Dependencies.munit % Test,
+    mdocIn := (ThisBuild / baseDirectory).value / "valar" / "valar-translator" / "docs",
+    mdocOut := (ThisBuild / baseDirectory).value / "valar" / "valar-translator"
+  )
+
+lazy val valarBenchmarks = (project in file("valar/valar-benchmarks"))
+  .dependsOn(valarCore)
+  .enablePlugins(JmhPlugin)
+  .settings(valarCommonSettings)
+  .settings(
+    name := "valar-benchmarks",
+    publish / skip := true,
+    libraryDependencies ++= Seq(
+      "org.openjdk.jmh" % "jmh-core" % "1.37",
+      "org.openjdk.jmh" % "jmh-generator-annprocess" % "1.37"
+    )
+  )
 
 Global / onChangedBuildSource := ReloadOnSourceChanges

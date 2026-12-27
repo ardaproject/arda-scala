@@ -36,6 +36,22 @@ jobs:
       - name: Check formatting and lint
         run: sbt -batch "ardaCheckVersions; scalafixAll --check; scalafmtCheckAll; scalafmtSbtCheck"
 
+      - name: Test Valar
+        run: sbt -batch "valarCore/Test/test; valarMunit/Test/test; valarTranslator/Test/test"
+
+      - name: Test Valar with coverage
+        run: |
+          scala_version=$(sed -n 's/.*scalaVersion := "\(.*\)"/\1/p' build.sbt | head -1)
+          for module in valar-core valar-munit valar-translator; do
+            mkdir -p "target/out/jvm/scala-${scala_version}/${module}/scoverage-data"
+          done
+          sbt shutdown
+          XDG_CACHE_HOME=$(mktemp -d) sbt -batch \
+            "coverage; valarCore/test; valarMunit/test; valarTranslator/test; coverageReport"
+
+      - name: Validate Valar documentation
+        run: sbt -batch "valarCore/mdoc --check; valarMunit/mdoc --check; valarTranslator/mdoc --check"
+
       - name: Test Sarati
         run: sbt -batch "sarati/Test/test"
         timeout-minutes: 10
