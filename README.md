@@ -4,7 +4,7 @@
 
 ## Status
 
-`eru` is imported under `eru/`. Its published modules are `eru-core`, `eru-runtime`, and `eru-testkit`. Integration tests, documentation, and examples are included in the build without publishing.
+`eru` and `sarati` are imported under `eru/` and `sarati/`. Eru's published modules are `eru-core`, `eru-runtime`, and `eru-testkit`; Sarati's published module is `sarati`. Integration tests, documentation, benchmarks, and examples are included in the build without publishing.
 
 ## Toolchain and build
 
@@ -31,19 +31,19 @@ Run `sbt -batch ardaConfigs` to write the generated configuration under `target/
 | Library | Location | Modules |
 | --- | --- | --- |
 | `eru` | `eru/` | `eru-core`, `eru-runtime`, `eru-testkit` |
+| `sarati` | `sarati/` | `sarati` |
 
 ## Planned libraries
 
 | Library | Import stage |
 | --- | --- |
-| `sarati` | 1 |
 | `valar` | 1 |
 | `rumil` | 2 |
 | `eru-http` | 2 |
 | `vaire` | 3 |
 | `melian` | 3 |
 
-Remaining import order: `sarati`, `valar`; then `rumil`, `eru-http`; then `vaire`, `melian`.
+Remaining import order: `valar`; then `rumil`, `eru-http`; then `vaire`, `melian`.
 
 ## Eru build and test commands
 
@@ -54,6 +54,13 @@ sbt -batch "eruCore/Test/test; eruTestkit/Test/test"
 sbt -batch "eruIntegrationTest/Test/test"
 sbt -batch "eruExamples/compile"
 sbt -batch "eruDocs/mdoc"
+```
+
+## Sarati build and test commands
+
+```sh
+sbt -batch "sarati/Test/test"
+sbt -batch "saratiBenchmarks/Compile/compile; saratiBenchmarks/Jmh/compile; saratiBenchmarks/assembly"
 ```
 
 See [the migration guide](docs/MIGRATION.md) for source repositories, coordinate changes, and per-library checks.

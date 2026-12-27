@@ -36,6 +36,26 @@ jobs:
       - name: Check formatting and lint
         run: sbt -batch "ardaCheckVersions; scalafixAll --check; scalafmtCheckAll; scalafmtSbtCheck"
 
+      - name: Test Sarati
+        run: sbt -batch "sarati/Test/test"
+        timeout-minutes: 10
+
+      - name: Benchmark smoke (fat jar runnable, no measurement)
+        run: |
+          sbt -batch "saratiBenchmarks/Compile/compile; saratiBenchmarks/Jmh/compile; saratiBenchmarks/assembly"
+          JAR=$(find target -name "sarati-bench.jar" | head -1)
+          test -n "$JAR"
+          ROOT=$(dirname "$JAR")
+          # sbt 2 prunes generated classes from the Compile class directory.
+          # Compile src_managed/jmh against the fat jar and overlay classes/resources.
+          rm -rf /tmp/jmh-classes && mkdir -p /tmp/jmh-classes
+          javac -cp "$JAR" -d /tmp/jmh-classes $(find "$ROOT/src_managed/jmh" -name "*.java")
+          jar --update --file "$JAR" -C /tmp/jmh-classes .
+          jar --update --file "$JAR" -C "$ROOT/resource_managed/jmh" META-INF
+          java -jar "$JAR" -l | grep -q CodecBenchmarks
+          java -jar "$JAR" "CodecBenchmarks.decodeNestedUser" -wi 0 -i 1 -f 1 -t 1
+        timeout-minutes: 15
+
       - name: Test Eru core and testkit
         run: sbt -batch "eruCore/Test/test; eruTestkit/Test/test"
 
