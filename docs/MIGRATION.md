@@ -12,10 +12,10 @@ The source repositories under the old `hakimjonas/` organization are:
 - `hakimjonas/vaire`
 - `hakimjonas/melian`
 
-These repositories are frozen. `eru` is imported under `eru/`. The remaining import order is:
+These repositories are frozen. `eru` and `sarati` are imported under `eru/` and `sarati/`. The remaining import order is:
 
 ```text
-sarati, valar → rumil, eru-http → vaire, melian
+valar → rumil, eru-http → vaire, melian
 ```
 
 ## Coordinates and packages
@@ -48,7 +48,9 @@ Remaining imports keep Scala 3.9.0 LTS and use the latest stable direct dependen
 
 - `valar`: scala-java-time and scala-java-time-tzdb 2.11.0; munit 1.3.7.
 - `vaire`: Spark 4.3.0, ujson 4.4.3; munit 1.3.7.
-- `sarati`, `rumil`, and `melian`: munit 1.3.7.
+- `rumil` and `melian`: munit 1.3.7.
+
+Sarati uses the shared root `Dependencies.scala` munit version 1.3.7. The root `project/plugins.sbt` includes sbt-assembly 2.5.0 for Sarati benchmarks.
 
 Other remaining libraries already have the current dependency baseline.
 
@@ -65,6 +67,15 @@ sbt -batch "eruCore/Test/test; eruTestkit/Test/test"
 sbt -batch "eruIntegrationTest/Test/test"
 sbt -batch "eruExamples/compile"
 sbt -batch "eruDocs/mdoc"
+```
+
+## Imported Sarati module
+
+The `sarati` import defines `sarati` and `saratiBenchmarks` under `sarati/`. The published module is `sarati`; benchmarks have `publish / skip := true` and are invoked explicitly.
+
+```sh
+sbt -batch "sarati/Test/test"
+sbt -batch "saratiBenchmarks/Compile/compile; saratiBenchmarks/Jmh/compile; saratiBenchmarks/assembly"
 ```
 
 ## Per-library checklist

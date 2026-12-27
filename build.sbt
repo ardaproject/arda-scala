@@ -31,6 +31,7 @@ ThisBuild / publishTo := {
 ThisBuild / publishMavenStyle := true
 ThisBuild / pomIncludeRepository := { _ => false }
 ThisBuild / Test / publishArtifact := false
+ThisBuild / javaOptions ++= Seq("-XX:+UseZGC")
 
 /* Scala 3 inline macros in the Eru tests require pipelining to be disabled. */
 ThisBuild / usePipelining := false
@@ -56,7 +57,8 @@ lazy val root = (project in file("."))
     eruTestkit,
     eruIntegrationTest,
     eruDocs,
-    eruExamples
+    eruExamples,
+    sarati
   )
   .settings(commonSettings)
   .settings(
@@ -174,5 +176,46 @@ lazy val eruExamples = (project in file("eru/examples"))
     ),
     scalafix / skip := true
   )
+
+lazy val sarati = (project in file("sarati"))
+  .settings(
+    name := "sarati",
+    description := "Binary codec library and structural AST layer for Scala 3, with an XPath 1.0 evaluator.",
+    ardaScalacOptionsExtra := Seq(
+      "-unchecked",
+      "-Wrecurse-with-default",
+      "-language:strictEquality",
+      "-Yexplicit-nulls",
+      "-Wsafe-init"
+    ),
+    libraryDependencies ++= Seq(
+      Dependencies.munit % Test,
+      Dependencies.munitScalacheck % Test
+    ),
+    testFrameworks += new TestFramework("munit.Framework"),
+    coverageMinimumStmtTotal := 68.0,
+    coverageMinimumBranchTotal := 60.0,
+    coverageFailOnMinimum := true,
+    coverageExcludedFiles := ".*internal/SaratiDerivation\\.scala;.*codec/Decoder\\.scala;.*codec/Encoder\\.scala"
+  )
+
+lazy val saratiBenchmarks = (project in file("sarati/benchmarks"))
+  .enablePlugins(JmhPlugin)
+  .settings(
+    name := "sarati-benchmarks",
+    publish / skip := true,
+    Jmh / sourceDirectory := (Compile / sourceDirectory).value,
+    assembly / mainClass := Some("org.openjdk.jmh.Main"),
+    assembly / assemblyJarName := "sarati-bench.jar",
+    assembly / assemblyMergeStrategy := {
+      case PathList("META-INF", "MANIFEST.MF") => MergeStrategy.discard
+      case PathList("META-INF", "versions", _*) => MergeStrategy.first
+      case PathList("META-INF", _*) => MergeStrategy.first
+      case "module-info.class" => MergeStrategy.discard
+      case x if x.endsWith(".class") => MergeStrategy.first
+      case _ => MergeStrategy.first
+    }
+  )
+  .dependsOn(sarati)
 
 Global / onChangedBuildSource := ReloadOnSourceChanges
