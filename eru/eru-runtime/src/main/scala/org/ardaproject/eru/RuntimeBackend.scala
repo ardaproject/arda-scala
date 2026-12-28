@@ -373,6 +373,10 @@ private[eru] object RuntimeBackend {
     * race with an interruption outcome; without this, a race where both sides are interrupted never
     * releases the latch.
     *
+    * Interrupting the racing fiber interrupts both participants, including a participant that has
+    * not yet stored its thread reference. A normal winner interrupts the other participant and the
+    * race returns without awaiting the loser's finalizers.
+    *
     * @param fa
     *   the first computation to race
     * @param fb
@@ -386,26 +390,41 @@ private[eru] object RuntimeBackend {
     childTimer: Option[TimerService] = None
   ): Eru[E1 | E2 | Throwable, Either[A, B]] =
     Eru.effectTotal {
-      import java.util.concurrent.atomic.AtomicReference
+      import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
       import java.util.concurrent.CountDownLatch
 
       val resultRef = new AtomicReference[Option[() => Eru[E1 | E2 | Throwable, Either[A, B]]]](None)
       val latch = new CountDownLatch(1)
       val leftThreadRef = new AtomicReference[Option[Thread]](None)
       val rightThreadRef = new AtomicReference[Option[Thread]](None)
+      val cancelled = new AtomicBoolean(false)
       val parentScope = StructuredConcurrency.getCurrentScope
       val parentTimer = childTimer.orElse(TimerService.get)
       val parentTrace = EruTrace.getCurrentContext
 
-      def trySet(thunk: () => Eru[E1 | E2 | Throwable, Either[A, B]], cancelOther: () => Unit): Unit =
+      def interruptParticipants(): Unit = {
+        leftThreadRef.get().foreach(_.interrupt())
+        rightThreadRef.get().foreach(_.interrupt())
+      }
+
+      def trySet(
+        thunk: () => Eru[E1 | E2 | Throwable, Either[A, B]],
+        otherThreadRef: AtomicReference[Option[Thread]]
+      ): Unit =
         if (resultRef.compareAndSet(None, Some(thunk))) {
-          cancelOther()
+          cancelled.set(true)
+          otherThreadRef.get().foreach(_.interrupt())
           latch.countDown()
+        } else if (cancelled.get()) {
+          Thread.currentThread().interrupt()
         }
 
       val runLeft: Runnable = () => {
         try {
           leftThreadRef.set(Some(Thread.currentThread()))
+          if (cancelled.get()) {
+            Thread.currentThread().interrupt()
+          }
           StructuredConcurrency.setCurrentScope(parentScope)
           TimerService.setCurrent(parentTimer)
           EruTrace.setCurrentContext(parentTrace)
@@ -414,26 +433,29 @@ private[eru] object RuntimeBackend {
           val completedExit = Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
           completedExit match {
             case Exit.Success(a) =>
-              trySet(() => Eru.succeed(Left(a)), () => rightThreadRef.get().foreach(_.interrupt()))
+              trySet(() => Eru.succeed(Left(a)), rightThreadRef)
             case Exit.Failure(e1) =>
-              trySet(() => Eru.fail(e1), () => rightThreadRef.get().foreach(_.interrupt()))
+              trySet(() => Eru.fail(e1), rightThreadRef)
             case Exit.Die(t) =>
-              trySet(() => Eru.defect(t), () => rightThreadRef.get().foreach(_.interrupt()))
+              trySet(() => Eru.defect(t), rightThreadRef)
             case Exit.Interrupt(_, _) =>
               trySet(
                 () => Eru.interruptibleBlocking { throw new InterruptedException("Race participant interrupted") },
-                () => rightThreadRef.get().foreach(_.interrupt())
+                rightThreadRef
               )
           }
         } catch {
           case t: Throwable =>
-            trySet(() => Eru.defect(t), () => rightThreadRef.get().foreach(_.interrupt()))
+            trySet(() => Eru.defect(t), rightThreadRef)
         }
       }
 
       val runRight: Runnable = () => {
         try {
           rightThreadRef.set(Some(Thread.currentThread()))
+          if (cancelled.get()) {
+            Thread.currentThread().interrupt()
+          }
           StructuredConcurrency.setCurrentScope(parentScope)
           TimerService.setCurrent(parentTimer)
           EruTrace.setCurrentContext(parentTrace)
@@ -442,20 +464,20 @@ private[eru] object RuntimeBackend {
           val completedExit = Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
           completedExit match {
             case Exit.Success(b) =>
-              trySet(() => Eru.succeed(Right(b)), () => leftThreadRef.get().foreach(_.interrupt()))
+              trySet(() => Eru.succeed(Right(b)), leftThreadRef)
             case Exit.Failure(e2) =>
-              trySet(() => Eru.fail(e2), () => leftThreadRef.get().foreach(_.interrupt()))
+              trySet(() => Eru.fail(e2), leftThreadRef)
             case Exit.Die(t) =>
-              trySet(() => Eru.defect(t), () => leftThreadRef.get().foreach(_.interrupt()))
+              trySet(() => Eru.defect(t), leftThreadRef)
             case Exit.Interrupt(_, _) =>
               trySet(
                 () => Eru.interruptibleBlocking { throw new InterruptedException("Race participant interrupted") },
-                () => leftThreadRef.get().foreach(_.interrupt())
+                leftThreadRef
               )
           }
         } catch {
           case t: Throwable =>
-            trySet(() => Eru.defect(t), () => leftThreadRef.get().foreach(_.interrupt()))
+            trySet(() => Eru.defect(t), leftThreadRef)
         }
       }
 
@@ -466,11 +488,14 @@ private[eru] object RuntimeBackend {
         resultRef.get()
       } catch {
         case ie: InterruptedException =>
-          Some(() =>
-            Eru.interruptibleBlocking {
-              throw ie
-            }
-          )
+          val interruptedThunk: () => Eru[E1 | E2 | Throwable, Either[A, B]] =
+            () => Eru.interruptibleBlocking { throw ie }
+          val outcome: Option[() => Eru[E1 | E2 | Throwable, Either[A, B]]] =
+            if (resultRef.compareAndSet(None, Some(interruptedThunk))) Some(interruptedThunk)
+            else resultRef.get()
+          cancelled.set(true)
+          interruptParticipants()
+          outcome
       }
     }.attempt.flatMap {
       case Result.Success(Some(thunk)) => thunk()
