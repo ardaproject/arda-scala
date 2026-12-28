@@ -486,7 +486,7 @@ object Derivation {
         }
       }
     } else {
-      def validateCase(aExpr: Expr[T], idx: Int): Expr[ValidationResult[T]] = {
+      def validateCase(aExpr: Expr[T], idx: Int)(using Quotes): Expr[ValidationResult[T]] = {
         val elemType = elemTypes(idx)
         val sym = elemType.typeSymbol
         val hasParams =
@@ -515,7 +515,7 @@ object Derivation {
         }
       }
 
-      def buildMatch(aExpr: Expr[T], ordExpr: Expr[Int], idx: Int): Expr[ValidationResult[T]] = {
+      def buildMatch(aExpr: Expr[T], ordExpr: Expr[Int], idx: Int)(using Quotes): Expr[ValidationResult[T]] = {
         if (idx >= elemTypes.length) {
           '{ ValidationResult.invalid(ValidationError(s"Invalid sum ordinal: ${$ordExpr}")) }
         } else {

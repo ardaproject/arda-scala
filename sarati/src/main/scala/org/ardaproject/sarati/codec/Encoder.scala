@@ -250,7 +250,7 @@ object Encoder {
     } else {
       val discName: Expr[String] = discriminatorNameExpr
 
-      def encodeCase(value: Expr[A], idx: Int): Expr[Eval[To]] = {
+      def encodeCase(value: Expr[A], idx: Int)(using Quotes): Expr[Eval[To]] = {
         val elemType = elemTypes(idx)
         val caseLabel = labels(idx)
         val labelExpr = Expr(caseLabel)
@@ -281,7 +281,7 @@ object Encoder {
         }
       }
 
-      def buildMatch(value: Expr[A], ordExpr: Expr[Int], idx: Int): Expr[Eval[To]] = {
+      def buildMatch(value: Expr[A], ordExpr: Expr[Int], idx: Int)(using Quotes): Expr[Eval[To]] = {
         if idx >= elemTypes.length then {
           '{ throw new MatchError($ordExpr) }
         } else {

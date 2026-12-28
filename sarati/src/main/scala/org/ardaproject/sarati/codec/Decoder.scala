@@ -395,7 +395,7 @@ object Decoder {
       else true
     }
 
-    def getCaseInstance(idx: Int): Expr[To] = {
+    def getCaseInstance(idx: Int)(using Quotes): Expr[To] = {
       val elemType = elemTypes(idx)
       elemType.asType match {
         case '[ct] =>
@@ -419,7 +419,7 @@ object Decoder {
         str: Expr[String],
         consumed: Expr[Int],
         idx: Int
-      ): Expr[Result[DecodeError, To]] = {
+      )(using Quotes): Expr[Result[DecodeError, To]] = {
         if idx >= labels.length then {
           '{
             Result.Failure(
@@ -467,7 +467,7 @@ object Decoder {
       val expectedTypesExpr = Expr(s"One of [${labels.mkString(", ")}]")
       val expectedOrdinalsExpr = Expr(s"Ordinal in 0 until ${labels.length}")
 
-      def decodeCase(value: Expr[From], idx: Int): Expr[Eval[Result[DecodeError, To]]] = {
+      def decodeCase(value: Expr[From], idx: Int)(using Quotes): Expr[Eval[Result[DecodeError, To]]] = {
         val elemType = elemTypes(idx)
         val caseLabel = labels(idx)
         elemType.asType match {
@@ -502,7 +502,9 @@ object Decoder {
         }
       }
 
-      def matchByOrdinal(value: Expr[From], ord: Expr[Int], idx: Int): Expr[Eval[Result[DecodeError, To]]] = {
+      def matchByOrdinal(value: Expr[From], ord: Expr[Int], idx: Int)(using
+        Quotes
+      ): Expr[Eval[Result[DecodeError, To]]] = {
         if idx >= labels.length then {
           '{
             Eval.now(
@@ -530,7 +532,9 @@ object Decoder {
         }
       }
 
-      def matchByName(value: Expr[From], name: Expr[String], idx: Int): Expr[Eval[Result[DecodeError, To]]] = {
+      def matchByName(value: Expr[From], name: Expr[String], idx: Int)(using
+        Quotes
+      ): Expr[Eval[Result[DecodeError, To]]] = {
         if idx >= labels.length then {
           '{
             $name.toIntOption match {

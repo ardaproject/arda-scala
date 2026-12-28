@@ -86,6 +86,26 @@ lazy val vaireCommonSettings = Seq(
   Test / scalacOptions += "-Xcheck-macros"
 )
 
+lazy val melianCommonSettings = Seq(
+  ardaScalacOptionsExtra := Seq(
+    "-unchecked",
+    "-Yexplicit-nulls",
+    "-language:strictEquality",
+    "-Wsafe-init",
+    "-Wvalue-discard",
+    "-Wrecurse-with-default"
+  ),
+  scalafixConfig := Some(
+    (ThisBuild / baseDirectory).value / "target" / "arda" / ".scalafix-strict.conf"
+  ),
+  Test / scalacOptions += "-Xcheck-macros"
+)
+
+lazy val melianModuleSettings = Seq(
+  libraryDependencies += Dependencies.munit % Test,
+  Test / fork := true
+)
+
 lazy val eruDescription =
   "Eru: a pragmatic and ergonomic effect system for Scala 3 on Java virtual threads."
 
@@ -114,7 +134,13 @@ lazy val root = (project in file("."))
     eruHttpDocs,
     vaireCore,
     vaireSpark,
-    vaireDocTool
+    vaireDocTool,
+    melianCore,
+    melianRouter,
+    melianOpenapi,
+    melianServer,
+    melianTest,
+    melianDocTool
   )
   .settings(commonSettings)
   .settings(
@@ -153,6 +179,18 @@ lazy val root = (project in file("."))
     addCommandAlias(
       "vaireClaimLedger",
       "vaireDocTool/runMain org.ardaproject.vaire.doctool.ClaimLedgerMain"
+    ),
+    addCommandAlias(
+      "melianTestAll",
+      "melianCore/Test/testFull; melianRouter/Test/testFull; melianOpenapi/Test/testFull; melianServer/Test/testFull; melianTest/Test/testFull; melianDocTool/Test/testFull"
+    ),
+    addCommandAlias(
+      "melianDocCoverage",
+      "melianDocTool/runMain org.ardaproject.melian.doctool.DocCoverageMain check doc-coverage.json melian-core/src/main/scala melian-router/src/main/scala melian-openapi/src/main/scala melian-server/src/main/scala melian-test/src/main/scala"
+    ),
+    addCommandAlias(
+      "melianDocCoverageSnapshot",
+      "melianDocTool/runMain org.ardaproject.melian.doctool.DocCoverageMain snapshot doc-coverage.json melian-core/src/main/scala melian-router/src/main/scala melian-openapi/src/main/scala melian-server/src/main/scala melian-test/src/main/scala"
     )
   )
 
@@ -680,6 +718,57 @@ lazy val vaireDocTool = (project in file("vaire/docTool"))
     Compile / run / mainClass := Some("org.ardaproject.vaire.doctool.DocCoverageMain"),
     Compile / run / fork := true,
     Compile / run / baseDirectory := (ThisBuild / baseDirectory).value / "vaire"
+  )
+
+lazy val melianCore = (project in file("melian/melian-core"))
+  .settings(melianCommonSettings)
+  .settings(melianModuleSettings)
+  .settings(name := "melian-core")
+  .dependsOn(eruHttpCore)
+
+lazy val melianRouter = (project in file("melian/melian-router"))
+  .settings(melianCommonSettings)
+  .settings(melianModuleSettings)
+  .settings(name := "melian-router")
+  .dependsOn(
+    melianCore,
+    sarati,
+    rumilParsers,
+    valarCore,
+    eruHttpServer,
+    eruHttpClient % "test->compile"
+  )
+
+lazy val melianOpenapi = (project in file("melian/melian-openapi"))
+  .settings(melianCommonSettings)
+  .settings(melianModuleSettings)
+  .settings(name := "melian-openapi")
+  .dependsOn(melianCore, sarati)
+
+lazy val melianServer = (project in file("melian/melian-server"))
+  .settings(melianCommonSettings)
+  .settings(melianModuleSettings)
+  .settings(name := "melian-server")
+  .dependsOn(melianCore, melianRouter, eruHttpServer, eruHttpAcme)
+
+lazy val melianTest = (project in file("melian/melian-test"))
+  .settings(melianCommonSettings)
+  .settings(melianModuleSettings)
+  .settings(name := "melian-test")
+  .dependsOn(melianCore, melianRouter, eruHttpServer, eruHttpClient)
+
+lazy val melianDocTool = (project in file("melian/docTool"))
+  .settings(melianCommonSettings)
+  .settings(
+    name := "melian-doc-tool",
+    publish / skip := true,
+    libraryDependencies ++= Seq(
+      "org.scalameta" %% "scalameta" % "4.17.4",
+      "org.scalatest" %% "scalatest" % "3.2.20" % Test
+    ),
+    Compile / run / mainClass := Some("org.ardaproject.melian.doctool.DocCoverageMain"),
+    Compile / run / fork := true,
+    Compile / run / baseDirectory := (ThisBuild / baseDirectory).value / "melian"
   )
 
 Global / onChangedBuildSource := ReloadOnSourceChanges
