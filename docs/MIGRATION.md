@@ -16,7 +16,7 @@ These repositories are frozen. `eru`, `sarati`, `valar`, `rumil`, `eru-http`, `v
 
 ## Release status
 
-The first monorepo publication at `1.1.0-alpha.2` was released on 2026-12-28 from tag `v1.1.0-alpha.2` on commit `16f2af4c33078593e574fa19c933364862765ba0` via release workflow run `52309182561`. All 21 expected artifacts are published on Maven Central and passed the POM, signature, and consumer resolution checks in [First release verification](#first-release-verification). Old `net.ghoula` artifacts remain historical, and dual publishing remains prohibited. The old repositories remain frozen and unarchived; archiving them is the remaining human step.
+The first monorepo publication at `1.1.0-alpha.2` was released on 2026-12-28 from tag `v1.1.0-alpha.2` on commit `16f2af4c33078593e574fa19c933364862765ba0` via release workflow run `52309182561`. All 21 expected artifacts are published on Maven Central and passed the POM, signature, and consumer resolution checks in [First release verification](#first-release-verification). Old `net.ghoula` artifacts remain historical, and dual publishing remains prohibited. The old `hakimjonas/*` repositories are archived.
 
 ## Release workflow
 
@@ -68,7 +68,7 @@ for artifact in $artifacts; do
 done
 ```
 
-Archiving the old repositories remains a human step after the first monorepo publication and these verification checks pass.
+The old repositories are archived following the first monorepo publication and these verification checks.
 
 ### First release verification
 
