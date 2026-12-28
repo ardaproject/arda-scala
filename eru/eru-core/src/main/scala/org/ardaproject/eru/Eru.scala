@@ -563,10 +563,13 @@ object Eru {
   @inline def blocking[A](thunk: => A): Eru[Throwable, A] = effect(thunk)
 
   /** Creates an `Eru` representing a synchronous, interruptible blocking computation that may be
-    * interrupted via thread interruption. Unlike `blocking`, an `InterruptedException` raised while
-    * evaluating the thunk is treated as interruption rather than a typed failure: in a fiber
-    * context the fiber completes with `Exit.Interrupt`, and a synchronous run aborts by throwing.
-    * Finalizers registered via `ensure`/`bracket` are carried through the interruption.
+    * interrupted via thread interruption. Interruption is cooperative through Java thread
+    * interruption: the runtime signals the executing thread with an interrupt, and the thunk
+    * decides how to respond. Unlike `blocking`, an `InterruptedException` raised while evaluating
+    * the thunk is treated as interruption rather than a typed failure: in a fiber context the fiber
+    * completes with `Exit.Interrupt`, and a synchronous run aborts by throwing. A thunk that
+    * ignores the interrupt and returns normally succeeds with its value. Finalizers registered via
+    * `ensure`/`bracket` are carried through the interruption.
     *
     * This is the correct constructor for operations that can be interrupted via Java's thread
     * interruption mechanism, such as `Thread.sleep`, blocking I/O operations, or waiting on

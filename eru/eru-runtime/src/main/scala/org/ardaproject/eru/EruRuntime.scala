@@ -401,7 +401,10 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
     * that arrives after the other participant has already won is not surfaced.
     *
     * When actual racing occurs, the loser's thread receives an interrupt; the race does not wait
-    * for the loser's finalizers to run.
+    * for the loser's finalizers to run, so those finalizers can run after return. Return is not
+    * blocked by a loser that ignores interruption. Use `raceAwaitingLoser` to wait for the loser to
+    * terminate and run its finalizers; that bound is a cancellation request and has no hard
+    * deadline.
     *
     * Race semantics are non-deterministic when both effects are computations - either effect may
     * win depending on execution timing, system load, and scheduling decisions. This makes race
@@ -556,13 +559,20 @@ final class EruRuntime(private val backend: internal.ConcurrencyBackend) {
     * This operation implements timeout semantics by racing the provided effect against an internal
     * timer. If the effect completes first, its result is returned. If the timer completes first,
     * the operation fails with a `TimeoutException` in the error channel. The timeout behavior
-    * delegates to the backend's race implementation for cancellation semantics.
+    * delegates to the backend's race implementation for cancellation semantics: the losing
+    * computation's thread receives an interrupt, and the timeout returns without awaiting the
+    * losing computation's finalizers, so those finalizers can run after return. The duration is a
+    * cancellation request, not a hard deadline on the computation: a computation that ignores
+    * interruption can keep running after return. `timeoutAwaitingCleanup` waits for the computation
+    * to terminate and its finalizers to run before failing with `TimeoutException`; when the
+    * computation ignores interruption, the awaiting operation's return is not bounded by the
+    * timeout duration.
     *
     * '''Non-Blocking Implementation:''' On JVM Virtual Threads backends, both the effect and timer
     * execute efficiently without blocking carrier threads, enabling high concurrency.
     *
     * @param duration
-    *   the maximum duration to wait for the effect to complete
+    *   the timeout duration
     * @param fa
     *   the effect to execute with timeout protection
     * @tparam E

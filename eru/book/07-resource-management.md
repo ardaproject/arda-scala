@@ -29,7 +29,7 @@ def traditionalFileProcessing(filename: String): String = {
 
 ## Eru's ensure combinator
 
-Eru provides the `ensure` combinator for guaranteed resource cleanup. It ensures that cleanup code runs regardless of whether the main computation succeeds or fails:
+Eru provides the `ensure` combinator for guaranteed resource cleanup. It ensures that cleanup code runs when the computation terminates through success, typed failure, defect, or interruption:
 
 ```scala
 case class FileResource(filename: String) {
@@ -73,7 +73,7 @@ java.io.File(testFile).delete()
 // res2: Boolean = true
 ```
 
-The `ensure` combinator guarantees that `resource.close()` will be called whether `processContent` succeeds or fails.
+The `ensure` combinator guarantees that `resource.close()` will be called when `processContent` terminates through success, typed failure, defect, or interruption.
 
 ## Composing multiple resources
 
@@ -426,7 +426,7 @@ Use `bracket` for the classic acquire-use-release pattern. Use `ensure` to attac
 ## Key takeaways
 
 
-Guaranteed cleanup: `ensure` runs the finalizer whether the computation succeeds or fails.
+Guaranteed cleanup: `ensure` runs the finalizer when the computation terminates through success, typed failure, defect, or interruption. `race` and `timeout` can return before a losing computation terminates, so its finalizers can run after those operations return.
 
 Composable: resource management composes with other Eru operations through `flatMap` and `ensure`.
 
