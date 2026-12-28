@@ -28,7 +28,7 @@ Run `sbt -batch ardaConfigs` to write the generated configuration under `target/
 
 ## Release
 
-The release workflow in `.github/workflows/release.yml` runs on `v*` tags. It verifies that the tag version matches `ThisBuild / version`, runs the full CI gates, and publishes the 21 library artifacts to Maven Central from the `maven-release` environment, which requires approval. The first planned release tag is `v1.1.0-alpha.2`. Old repositories remain frozen and unarchived until the first monorepo publication is verified. See [the migration guide](docs/MIGRATION.md#release-workflow) for the artifact list and post-publication checks.
+The release workflow in `.github/workflows/release.yml` runs on `v*` tags. It verifies that the tag version matches `ThisBuild / version`, runs the full CI gates, and publishes the 21 library artifacts to Maven Central from the `maven-release` environment, which requires approval. The first release, `v1.1.0-alpha.2`, was published on 2026-12-28; the 21 expected artifacts are published on Maven Central. Old repositories remain frozen and unarchived, and archiving them is the remaining human step. See [the migration guide](docs/MIGRATION.md#release-workflow) for the artifact list and post-publication checks.
 
 ## Imported library
 
