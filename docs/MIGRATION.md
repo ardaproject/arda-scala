@@ -24,7 +24,7 @@ The release workflow runs on `v*` tags. The tag format is `v<version>`; the firs
 
 1. The `preflight` job checks that the tag version matches `ThisBuild / version` in `build.sbt`. A mismatch fails the workflow before publication.
 2. The `ci` job calls `.github/workflows/ci.yml` and runs the full CI gates on the tag commit.
-3. The `publish` job runs in the protected `maven-release` environment, which requires approval. It uses the repository secrets `PGP_SECRET`, `PGP_PASSPHRASE`, `SONATYPE_USERNAME`, and `SONATYPE_PASSWORD`.
+3. The `publish` job runs in the protected `maven-release` environment, which requires approval. It uses the environment secrets `PGP_SECRET`, `PGP_PASSPHRASE`, `SONATYPE_USERNAME`, and `SONATYPE_PASSWORD`.
 
 Before publishing, the `publish` job checks the Maven Central POMs for the tag version. The expected 21 artifacts are:
 
@@ -58,13 +58,13 @@ for artifact in $artifacts; do
 done
 ```
 
-Each POM and jar should return `200`. Using the same `version` and `artifacts` variables, verify that POM dependencies on monorepo modules use `org.ardaproject` coordinates and that test-only dependencies are absent:
+Each POM and jar should return `200`. Using the same `version` and `artifacts` variables, verify that POM dependencies on monorepo modules use `org.ardaproject` coordinates and that every test-only dependency declares `<scope>test</scope>`:
 
 ```sh
 for artifact in $artifacts; do
   echo "== ${artifact} =="
   curl -fsS "https://repo1.maven.org/maven2/org/ardaproject/${artifact}/${version}/${artifact}-${version}.pom" \
-    | grep -E '<groupId>|<artifactId>|<version>'
+    | grep -E '<groupId>|<artifactId>|<version>|<scope>'
 done
 ```
 
