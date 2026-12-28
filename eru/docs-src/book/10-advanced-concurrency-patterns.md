@@ -330,6 +330,8 @@ val timeoutResults = timeoutDemo().unsafeRunSync()
 println(s"Timeout demo: $timeoutResults")
 ```
 
+`timeoutTo` delegates to `timeout` and recovers `TimeoutException` with the fallback, so it inherits `timeout`'s cleanup behavior: the losing computation's thread receives an interrupt, its finalizers can run after the fallback is returned, and a computation that ignores interruption can keep running after return. Use `timeoutAwaitingCleanup` with the same recovery when the computation must terminate and run its finalizers before return.
+
 ### Circuit breaker pattern
 
 ```scala mdoc

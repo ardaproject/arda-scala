@@ -6,7 +6,7 @@ This chapter describes how Eru executes effects and what follows from those choi
 
 - `Eru[E, A]` is a GADT encoded as a Scala 3 enum. Matching on the enum cases is a plain switch, and the interpreter is a stack-safe state machine.
 - Adjacent `map` calls fuse at construction time, so `effect.map(f).map(g)` allocates one continuation instead of two.
-- The runtime runs fibers on Java virtual threads. Blocking work runs through `Eru.blocking`, which is exactly `Eru.effect` (same node, no special marking); use `Eru.interruptibleBlocking` when the blocking call must observe interruption, because only that constructor converts `InterruptedException` into fiber interruption.
+- The runtime runs fibers on Java virtual threads. Blocking work runs through `Eru.blocking`, which is exactly `Eru.effect` (same node, no special marking); use `Eru.interruptibleBlocking` when the blocking call must observe interruption, because only that constructor converts `InterruptedException` into fiber interruption. Interruption is cooperative: a thunk that ignores the interrupt and returns normally succeeds with its value.
 
 These are implementation facts. Use them as a mental model, not as a coding rule.
 

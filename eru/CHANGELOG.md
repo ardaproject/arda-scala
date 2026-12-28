@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Interruption and timeout documentation** — the `interruptibleBlocking`, `race`, `timeout`,
+  and `timeoutTo` documentation now states cooperative interruption, asynchronous loser finalizers,
+  and the `raceAwaitingLoser`/`timeoutAwaitingCleanup` cleanup behavior.
 - **License** — moved from GPL-3.0-or-later to LGPL-3.0-or-later across the LICENSE file,
   build metadata, and documentation. LGPL keeps the copyleft protection of the source while
   permitting applications to link and use the libraries without license obligations on

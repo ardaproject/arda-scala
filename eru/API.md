@@ -15,6 +15,13 @@ Eru.fail[E](error: E): Eru[E, Nothing]
 Eru.defect[A](throwable: Throwable): Eru[Nothing, A]
 Eru.effect[A](computation: => A): Eru[Throwable, A]
 Eru.blocking[A](computation: => A): Eru[Throwable, A]
+Eru.interruptibleBlocking[A](thunk: => A): Eru[Nothing, A]
+
+// interruptibleBlocking: interruption is cooperative through Java thread interruption. An
+// InterruptedException raised while evaluating the thunk is interruption, not a typed failure
+// (Exit.Interrupt in a fiber context). A thunk that ignores the interrupt and returns normally
+// succeeds with its value. Finalizers registered via ensure/bracket are carried through the
+// interruption.
 
 // Failure versus defect
 // A typed error, including a Throwable, stays in the error channel. A defect, created with
@@ -144,12 +151,17 @@ object EruRuntime {
   def foreachParN[A, E, B](n: Int, inputs: Iterable[A])(f: A => Eru[E, B]): Eru[E | Throwable, List[B]]
   def foreachParNDiscard[A, E, B](n: Int, inputs: Iterable[A])(f: A => Eru[E, B]): Eru[E | Throwable, Unit]
 
-  // Racing
+  // Racing: race interrupts the losing participant and returns without awaiting its finalizers;
+  // raceAwaitingLoser waits for the loser to terminate and run its finalizers. The bound is a
+  // cancellation request when the loser ignores interruption.
   def race[E1, E2, A, B](fa: Eru[E1, A], fb: Eru[E2, B]): Eru[E1 | E2 | Throwable, Either[A, B]]
   def raceAwaitingLoser[E1, E2, A, B](fa: Eru[E1, A], fb: Eru[E2, B]): Eru[E1 | E2 | Throwable, Either[A, B]]
   def raceAll[E, A](effects: List[Eru[E, A]]): Eru[E | Throwable, (A, Int)]
 
-  // Time-based operations
+  // Time-based operations: timeout races the effect against a sleep participant, interrupts the
+  // losing computation, and returns without awaiting its finalizers; timeoutAwaitingCleanup waits
+  // for the computation to terminate and run its finalizers. The bound is a cancellation request
+  // when a participant ignores interruption.
   def sleep(duration: java.time.Duration)(using org.ardaproject.eru.time.Monotonic): Eru[Nothing, Unit]
   def timeout[E, A](duration: java.time.Duration)(fa: Eru[E, A])(using
     org.ardaproject.eru.time.Monotonic
@@ -306,6 +318,10 @@ Import `org.ardaproject.eru.prelude.*` to access convenient extension methods:
 
 ```scala
 // Concurrency extensions (require a given EruRuntime, provided by the prelude)
+// race and timeout interrupt the losing participant and return without awaiting its finalizers;
+// raceAwaitingLoser and timeoutAwaitingCleanup wait for the loser to terminate and run its
+// finalizers. The bound is a cancellation request when a participant ignores interruption, and
+// timeoutTo inherits timeout's asynchronous cleanup behavior.
 def fork: Eru[Nothing, Fiber[E, A]]
 def forkDaemon: Eru[Nothing, Fiber[E, A]]
 def race[E1 >: E, B](that: Eru[E1, B]): Eru[E1 | Throwable, Either[A, B]]

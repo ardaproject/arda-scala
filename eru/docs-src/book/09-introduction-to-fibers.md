@@ -281,6 +281,8 @@ val interruptionResult = demonstrateInterruption().unsafeRunSync()
 println(interruptionResult)
 ```
 
+Interruption is cooperative through Java thread interruption: the runtime signals the fiber's thread with an interrupt, and the thunk decides how to respond. An `InterruptedException` raised while evaluating the thunk is interruption; in a fiber context the fiber completes with `Exit.Interrupt`. A thunk that ignores the interrupt and returns normally succeeds with its value. Finalizers registered with `ensure` or `bracket` run when the fiber terminates; a losing participant in `race` or `timeout` can terminate after those operations return.
+
 ## Parallel collection processing
 
 A common pattern is processing collections in parallel:
@@ -395,6 +397,8 @@ val timeoutResult = timeoutOperation(slowOperation()).attempt.unsafeRunSync()
 println(s"Timeout result: $timeoutResult")
 ```
 
+`timeout` is implemented as a race between the effect and a sleep participant. When the timer wins, the effect's thread receives an interrupt and the timeout fails with `TimeoutException` without awaiting the effect's finalizers, so the losing computation's finalizers can run after return. The duration is a cancellation request, not a hard deadline on the computation: a computation that ignores interruption can keep running after return. `timeoutAwaitingCleanup` waits for the computation to terminate and its finalizers to run before failing with `TimeoutException`, so when the computation ignores interruption its return is not bounded by the timeout duration.
+
 ## Key takeaways
 
 This chapter introduced:
@@ -409,7 +413,7 @@ Composable operations: fork, await, race, and interrupt compose with other Eru p
 
 Resource safety: fibers compose with resource management and cleanup patterns.
 
-Cooperative interruption: a fiber's finalizers run before it terminates.
+Cooperative interruption: a fiber's finalizers run before it terminates. `race` and `timeout` can return before a losing computation terminates; `raceAwaitingLoser` and `timeoutAwaitingCleanup` wait for it.
 
 ## What's next
 

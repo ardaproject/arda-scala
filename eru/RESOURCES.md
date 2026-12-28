@@ -1,10 +1,10 @@
 # Resource management in Eru
 
-Eru provides principled resource safety with guaranteed cleanup semantics. The system ensures that resources are properly acquired, used, and released regardless of how the program terminates - whether through success, typed failure, defect, or interruption.
+Eru provides principled resource safety with guaranteed cleanup semantics. The system ensures that resources are properly acquired, used, and released regardless of how the program terminates - whether through success, typed failure, defect, or interruption. A finalizer runs when its computation terminates; `race` and `timeout` can return before a losing computation terminates, so the loser's finalizers can run after those operations return.
 
 ## Core principles
 
-- **Guaranteed Execution**: Finalizers always run on any termination path
+- **Guaranteed Execution**: Finalizers run when their computation terminates through success, typed failure, defect, or interruption; `race` and `timeout` can return before a losing computation terminates
 - **FILO Ordering**: Nested finalizers execute in last-in, first-out order
 - **Laziness**: Resource operations are suspended until program execution
 - **JVM**: Resource safety guarantees hold on the JVM, the only supported platform

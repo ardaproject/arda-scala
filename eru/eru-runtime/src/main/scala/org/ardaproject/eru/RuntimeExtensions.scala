@@ -139,7 +139,9 @@ object RuntimeExtensions {
       * crossing a fiber boundary is `Exit.Die`, while a typed `Throwable` stays `Exit.Failure`.
       *
       * The losing effect's thread receives an interrupt; the race does not wait for the loser's
-      * finalizers to run.
+      * finalizers to run, so those finalizers can run after return. Return is not blocked by a
+      * loser that ignores interruption. Use `raceAwaitingLoser` to wait for the loser to terminate
+      * and run its finalizers; that bound is a cancellation request and has no hard deadline.
       *
       * @param that
       *   the other effect to race against
@@ -178,12 +180,22 @@ object RuntimeExtensions {
 
     /** Adds a timeout to this effect, failing with TimeoutException if not completed in time.
       *
+      * `timeout` is implemented as a race between this effect and a sleep participant for the given
+      * duration. When the sleep participant wins, this effect's thread receives an interrupt and
+      * the timeout fails with `TimeoutException` without awaiting the effect's finalizers, so the
+      * losing computation's finalizers can run after return. The duration is a cancellation
+      * request, not a hard deadline on the computation: a computation that ignores interruption can
+      * keep running after return. `timeoutAwaitingCleanup` waits for the computation to terminate
+      * and its finalizers to run before failing with `TimeoutException`; when the computation
+      * ignores interruption, the awaiting operation's return is not bounded by the timeout
+      * duration.
+      *
       * A typed `Throwable` from the computation fails the timeout through the error channel, so
       * `attempt` and `mapError` observe it; a defect bypasses them. Only a real timeout produces
       * `TimeoutException`.
       *
       * @param duration
-      *   maximum duration to wait for completion
+      *   the timeout duration
       * @return
       *   an effect that either succeeds normally or fails with TimeoutException
       */
@@ -230,8 +242,16 @@ object RuntimeExtensions {
 
     /** Adds a timeout with a fallback value instead of failing on timeout.
       *
+      * `timeoutTo` delegates to `timeout` and recovers `TimeoutException` with `fallback`, so it
+      * inherits `timeout`'s cleanup behavior: it races the effect against a sleep participant,
+      * interrupts the losing computation, and returns without awaiting its finalizers. The losing
+      * computation's finalizers can run after return, and a computation that ignores interruption
+      * can keep running after return. The duration is a cancellation request, not a hard deadline
+      * on the computation. `timeoutAwaitingCleanup` waits for the computation to terminate and its
+      * finalizers to run before failing with `TimeoutException`.
+      *
       * @param duration
-      *   maximum duration to wait for completion
+      *   the timeout duration
       * @param fallback
       *   value to return if a timeout occurs
       * @tparam A1
