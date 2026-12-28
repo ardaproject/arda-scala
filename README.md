@@ -4,7 +4,7 @@
 
 ## Status
 
-`eru`, `sarati`, `valar`, `rumil`, `eru-http`, and `vaire` are imported under `eru/`, `sarati/`, `valar/`, `rumil/`, `eru-http/`, and `vaire/`. Eru's published modules are `eru-core`, `eru-runtime`, and `eru-testkit`; Sarati's published module is `sarati`. Valar's published modules are `valar-core`, `valar-munit`, and `valar-translator`; Valar benchmarks are included without publishing. Rumil's published modules are `rumil-core`, `rumil-parsers`, and `rumil-interop`; Rumil benchmarks are included without publishing. Eru-http's published modules are `eru-http-core`, `eru-http-client`, `eru-http-server`, and `eru-http-acme`; `eru-http-examples` and `eru-http-docs` are included without publishing. Vaire's published modules are `vaire-core` and `vaire-spark`; `vaire-doc-tool` is included without publishing. Integration tests, documentation, benchmarks, and examples are included in the build without publishing.
+`eru`, `sarati`, `valar`, `rumil`, `eru-http`, `vaire`, and `melian` are imported under `eru/`, `sarati/`, `valar/`, `rumil/`, `eru-http/`, `vaire/`, and `melian/`. Eru's published modules are `eru-core`, `eru-runtime`, and `eru-testkit`; Sarati's published module is `sarati`. Valar's published modules are `valar-core`, `valar-munit`, and `valar-translator`; Valar benchmarks are included without publishing. Rumil's published modules are `rumil-core`, `rumil-parsers`, and `rumil-interop`; Rumil benchmarks are included without publishing. Eru-http's published modules are `eru-http-core`, `eru-http-client`, `eru-http-server`, and `eru-http-acme`; `eru-http-examples` and `eru-http-docs` are included without publishing. Vaire's published modules are `vaire-core` and `vaire-spark`; `vaire-doc-tool` is included without publishing. Melian's published modules are `melian-core`, `melian-router`, `melian-openapi`, `melian-server`, and `melian-test`; `melian-doc-tool` is included without publishing. Integration tests, documentation, benchmarks, and examples are included in the build without publishing.
 
 ## Toolchain and build
 
@@ -36,16 +36,13 @@ Run `sbt -batch ardaConfigs` to write the generated configuration under `target/
 | `rumil` | `rumil/` | `rumil-core`, `rumil-parsers`, `rumil-interop` |
 | `eru-http` | `eru-http/` | `eru-http-core`, `eru-http-client`, `eru-http-server`, `eru-http-acme` |
 | `vaire` | `vaire/` | `vaire-core`, `vaire-spark` |
+| `melian` | `melian/` | `melian-core`, `melian-router`, `melian-openapi`, `melian-server`, `melian-test` |
 
-Eru-http `eru-http-examples` and `eru-http-docs` are non-publishing. Vaire `vaire-doc-tool` is non-publishing.
+Eru-http `eru-http-examples` and `eru-http-docs` are non-publishing. Vaire `vaire-doc-tool` is non-publishing. Melian `melian-doc-tool` is non-publishing.
 
 ## Planned libraries
 
-| Library | Import stage |
-| --- | --- |
-| `melian` | 2 |
-
-Remaining import order: `melian`.
+No library imports remain.
 
 ## Eru build and test commands
 
@@ -104,6 +101,14 @@ sbt -batch vaireTestAll
 sbt -batch "vaireDocCoverage; vaireReferenceCheck; vaireClaimLedger"
 sbt -batch vaireTestSlow
 sbt -batch vaireSpark/assembly
+```
+
+## Melian build and test commands
+
+```sh
+sbt -batch melianTestAll
+sbt -batch melianDocCoverage
+sbt -batch "melianRouter/Test/runMain org.ardaproject.melian.router.RouterBenchmark"
 ```
 
 See [the migration guide](docs/MIGRATION.md) for source repositories, coordinate changes, and per-library checks.

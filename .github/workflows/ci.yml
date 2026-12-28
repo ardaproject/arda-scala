@@ -86,6 +86,14 @@ jobs:
           sbt shutdown
         timeout-minutes: 30
 
+      - name: Check Melian documentation gates
+        run: sbt -batch melianDocCoverage
+        timeout-minutes: 10
+
+      - name: Test Melian
+        run: sbt -batch "melianCore/Test/testFull; melianRouter/Test/testFull; melianOpenapi/Test/testFull; melianServer/Test/testFull; melianTest/Test/testFull; melianDocTool/Test/testFull"
+        timeout-minutes: 15
+
       - name: Test eru-http
         run: sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull; eruHttpAcme/Test/testFull; eruHttpExamples/Test/testFull"
         timeout-minutes: 15

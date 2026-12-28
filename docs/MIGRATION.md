@@ -12,11 +12,7 @@ The source repositories under the old `hakimjonas/` organization are:
 - `hakimjonas/vaire`
 - `hakimjonas/melian`
 
-These repositories are frozen. `eru`, `sarati`, `valar`, `rumil`, `eru-http`, and `vaire` are imported under `eru/`, `sarati/`, `valar/`, `rumil/`, `eru-http/`, and `vaire/`. The remaining import order is:
-
-```text
-melian
-```
+These repositories are frozen. `eru`, `sarati`, `valar`, `rumil`, `eru-http`, `vaire`, and `melian` are imported under `eru/`, `sarati/`, `valar/`, `rumil/`, `eru-http/`, `vaire/`, and `melian/`. No library imports remain.
 
 ## Release status
 
@@ -48,13 +44,7 @@ The monorepo has no release workflow yet. No `org.ardaproject` library artifacts
 - Use `ardaCheckVersions` for toolchain checks and `ardaConfigs` for generated files under `target/arda/`.
 - Keep root `.scalafmt.conf` and `.scalafix.conf` absent because the plugin guard rejects them. Put overrides in `project/arda.*` files.
 
-Remaining imports keep Scala 3.9.0 LTS and use the latest stable direct dependencies. Pending dependency updates:
-
-- `melian`: munit 1.3.7.
-
-Sarati uses the shared root `Dependencies.scala` munit version 1.3.7. The root `project/plugins.sbt` includes sbt-assembly 2.5.0 for Sarati benchmarks.
-
-Other remaining libraries already have the current dependency baseline.
+No library imports remain and no pending dependency updates remain. Sarati uses the shared root `Dependencies.scala` munit version 1.3.7. The root `project/plugins.sbt` includes sbt-assembly 2.5.0 for Sarati benchmarks.
 
 ## Imported Eru modules
 
@@ -122,6 +112,20 @@ sbt -batch vaireTestSlow
 sbt -batch vaireSpark/assembly
 ```
 
+## Imported Melian modules
+
+The `melian` import defines `melianCore`, `melianRouter`, `melianOpenapi`, `melianServer`, `melianTest`, and `melianDocTool` under `melian/`. The published artifact names are `melian-core`, `melian-router`, `melian-openapi`, `melian-server`, and `melian-test`; `melian-doc-tool` has `publish / skip := true`.
+
+The package `net.ghoula.melian` maps to `org.ardaproject.melian`, and coordinates move from `net.ghoula` to `org.ardaproject`. The monorepo `eruHttpCore`, `eruHttpServer`, `eruHttpAcme`, `eruHttpClient` (Test), `sarati`, `rumilParsers`, and `valarCore` projects replace the external Arda dependencies. The shared munit 1.3.7 replaces munit 1.3.6; `melianDocTool` retains scalameta 4.17.4 and ScalaTest 3.2.20. The server middleware uses eru-http's validated `Cookie.of` and `ETag.of` APIs. All six Melian projects use the strict scalafix configuration at `target/arda/.scalafix-strict.conf` while `ThisBuild / ardaScalafixStrict` stays false. Melian uses LGPL-3.0-or-later. There is no previous `org.ardaproject` artifact baseline for MiMa.
+
+The doc gate is `melianDocCoverage`; `melianDocTool` runs with its working directory set to `melian/`, and `doc-coverage.json` keys use `org/ardaproject/melian` paths. Tests run with `Test / fork := true` and the shared munit version.
+
+```sh
+sbt -batch melianTestAll
+sbt -batch melianDocCoverage
+sbt -batch "melianRouter/Test/runMain org.ardaproject.melian.router.RouterBenchmark"
+```
+
 ## Imported Rumil modules
 
 The `rumil` import defines `rumilCore`, `rumilParsers`, `rumilInterop`, and `rumilBenchmarks` under `rumil/`. The published artifact names are `rumil-core`, `rumil-parsers`, and `rumil-interop`; benchmarks have `publish / skip := true`.
@@ -135,7 +139,7 @@ sbt -batch "rumilBenchmarks/Compile/compile; rumilBenchmarks/Jmh/compile; rumilB
 
 ## Per-library checklist
 
-For each remaining library, in the import order above:
+For any future library import:
 
 1. Rename packages, imports, configuration strings, reflection strings, and documentation to `org.ardaproject.*`, including `org.ardaproject.sbt.*` where relevant.
 2. Update dependency coordinates to `org.ardaproject`, keep artifact names stable, and use version `1.1.0-alpha.2`.
