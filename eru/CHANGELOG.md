@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`Eru.defect`** — a first-class defect path. A defect is a `Throwable` that bypasses `attempt`,
   `mapError`, and `recover`, runs `ensure`/`bracket` finalizers, and is rethrown at the run
   boundary; at an `Exit` boundary it is `Exit.Die`.
+- **`raceAwaitingLoser`** — races two effects and returns the winner only after the losing
+  participant has terminated and its finalizers have run. The loser receives an interrupt; a loser
+  that ignores interruption extends return until it finishes, so the bound is a cancellation
+  request and has no hard deadline.
+- **`timeoutAwaitingCleanup`** — like `timeout`, but on timeout expiry it interrupts the
+  computation and waits for its termination and finalizers before failing with `TimeoutException`.
+  A computation that ignores interruption extends return until it finishes; the bound is a
+  cancellation request and has no hard deadline.
 
 ### Changed (breaking)
 

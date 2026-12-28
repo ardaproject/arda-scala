@@ -89,6 +89,12 @@ private[eru] final class RuntimeBackendAdapter extends ConcurrencyBackend {
   def race[E1, E2, A, B](fa: Eru[E1, A], fb: Eru[E2, B]): Eru[E1 | E2 | Throwable, Either[A, B]] =
     RuntimeBackend.race(fa, fb, ownTimer)
 
+  def raceAwaitingLoser[E1, E2, A, B](
+    fa: Eru[E1, A],
+    fb: Eru[E2, B]
+  ): Eru[E1 | E2 | Throwable, Either[A, B]] =
+    RuntimeBackend.raceAwaitingLoser(fa, fb, ownTimer)
+
   def sleep(duration: Duration): Eru[Nothing, Unit] = {
     if (duration.isNegative || duration.isZero) Eru.unit
     else sleepImplAUnpark(duration)
@@ -139,6 +145,11 @@ private[eru] final class RuntimeBackendAdapter extends ConcurrencyBackend {
 
   def timeout[E, A](duration: Duration)(fa: Eru[E, A]): Eru[E | java.util.concurrent.TimeoutException | Throwable, A] =
     RuntimeBackend.timeout(duration, ownTimer)(fa)
+
+  def timeoutAwaitingCleanup[E, A](
+    duration: Duration
+  )(fa: Eru[E, A]): Eru[E | java.util.concurrent.TimeoutException | Throwable, A] =
+    RuntimeBackend.timeoutAwaitingCleanup(duration, ownTimer)(fa)
 
   def retry[E, A](policy: EruRuntime.Policy)(fa: Eru[E, A]): Eru[E, A] = {
     import Eru.Internals.View.*

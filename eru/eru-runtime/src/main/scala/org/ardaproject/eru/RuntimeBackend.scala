@@ -389,12 +389,55 @@ private[eru] object RuntimeBackend {
     fb: Eru[E2, B],
     childTimer: Option[TimerService] = None
   ): Eru[E1 | E2 | Throwable, Either[A, B]] =
+    raceImpl(fa, fb, childTimer, awaitLoser = false)
+
+  /** Races two computations, returning the winner only after the losing participant has terminated
+    * and its finalizers have run.
+    *
+    * The losing participant receives an interrupt. When the loser ignores interruption and returns
+    * normally or terminates later, return waits until the loser finishes; the bound is a
+    * cancellation request and has no hard deadline. There is no join timeout that returns before
+    * the losing participant terminates.
+    *
+    * Interrupting the fiber running `raceAwaitingLoser`, directly or through an outer `race` or
+    * `timeout`, claims the outcome through the same result CAS as `race`: an already-committed
+    * winner is preserved, and otherwise the interruption is claimed. Both participants are
+    * interrupted, and the outcome is delivered only after both participant threads have terminated,
+    * including their finalizers. A repeated interrupt while waiting re-interrupts the participants
+    * and continues waiting; the first captured interruption is delivered.
+    *
+    * A participant's typed `Throwable` error fails through the returned effect's error channel and
+    * is observed by `attempt`, `mapError`, and `ensure`; a defect bypasses them and is rethrown at
+    * the run boundary. A losing participant's typed failure or defect that occurs after the winner
+    * commits does not replace the winner or defect the caller.
+    *
+    * @param fa
+    *   the first computation to race
+    * @param fb
+    *   the second computation to race
+    * @return
+    *   an effect yielding Either[A, B] with the winner's result after the loser terminates
+    */
+  def raceAwaitingLoser[E1, E2, A, B](
+    fa: Eru[E1, A],
+    fb: Eru[E2, B],
+    childTimer: Option[TimerService] = None
+  ): Eru[E1 | E2 | Throwable, Either[A, B]] =
+    raceImpl(fa, fb, childTimer, awaitLoser = true)
+
+  private def raceImpl[E1, E2, A, B](
+    fa: Eru[E1, A],
+    fb: Eru[E2, B],
+    childTimer: Option[TimerService],
+    awaitLoser: Boolean
+  ): Eru[E1 | E2 | Throwable, Either[A, B]] =
     Eru.effectTotal {
       import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
       import java.util.concurrent.CountDownLatch
 
       val resultRef = new AtomicReference[Option[() => Eru[E1 | E2 | Throwable, Either[A, B]]]](None)
       val latch = new CountDownLatch(1)
+      val participantsDone = new CountDownLatch(2)
       val leftThreadRef = new AtomicReference[Option[Thread]](None)
       val rightThreadRef = new AtomicReference[Option[Thread]](None)
       val cancelled = new AtomicBoolean(false)
@@ -418,6 +461,20 @@ private[eru] object RuntimeBackend {
         } else if (cancelled.get()) {
           Thread.currentThread().interrupt()
         }
+
+      def awaitParticipants(): Unit = {
+        var waiting = true
+        while (waiting) {
+          try {
+            participantsDone.await()
+            waiting = false
+          } catch {
+            case _: InterruptedException =>
+              cancelled.set(true)
+              interruptParticipants()
+          }
+        }
+      }
 
       val runLeft: Runnable = () => {
         try {
@@ -447,6 +504,8 @@ private[eru] object RuntimeBackend {
         } catch {
           case t: Throwable =>
             trySet(() => Eru.defect(t), rightThreadRef)
+        } finally {
+          participantsDone.countDown()
         }
       }
 
@@ -478,6 +537,8 @@ private[eru] object RuntimeBackend {
         } catch {
           case t: Throwable =>
             trySet(() => Eru.defect(t), leftThreadRef)
+        } finally {
+          participantsDone.countDown()
         }
       }
 
@@ -485,6 +546,7 @@ private[eru] object RuntimeBackend {
       Thread.startVirtualThread(runRight)
       try {
         latch.await()
+        if (awaitLoser) awaitParticipants()
         resultRef.get()
       } catch {
         case ie: InterruptedException =>
@@ -495,6 +557,7 @@ private[eru] object RuntimeBackend {
             else resultRef.get()
           cancelled.set(true)
           interruptParticipants()
+          if (awaitLoser) awaitParticipants()
           outcome
       }
     }.attempt.flatMap {
@@ -541,6 +604,54 @@ private[eru] object RuntimeBackend {
         Eru.fail(error)
       case _ =>
         race(fa, sleep(duration), childTimer).flatMap {
+          case Left(a) => Eru.succeed(a)
+          case Right(_) =>
+            Eru.fail(new java.util.concurrent.TimeoutException(s"Operation timed out after $duration"))
+        }
+    }
+  }
+
+  /** Applies a timeout to a computation, awaiting the timed-out computation's termination and
+    * finalizers before failing with `TimeoutException`.
+    *
+    * On timeout expiry the computation is interrupted and the operation waits until the computation
+    * has terminated and its finalizers have run, then fails with `TimeoutException`. When the
+    * computation ignores interruption, return waits until it finishes; the bound is a cancellation
+    * request and has no hard deadline. When the computation completes before expiry, the losing
+    * sleep participant is interrupted and its termination is awaited before the value is returned.
+    *
+    * Interrupting the fiber running `timeoutAwaitingCleanup`, directly or through an outer `race`
+    * or `timeout`, preserves an already-committed outcome and otherwise delivers the interruption,
+    * interrupts both participants, and waits for both participant threads to terminate before
+    * delivering the outcome. A repeated interrupt while waiting re-interrupts the participants and
+    * continues waiting; the first captured interruption is delivered.
+    *
+    * Typed `Throwable` errors and defects propagate as in `timeout`: a typed error fails through
+    * the error channel and is observed by `attempt`, `mapError`, and `ensure`, while a defect
+    * bypasses them and is rethrown at the run boundary. Only a real timeout produces
+    * `TimeoutException`.
+    *
+    * @param duration
+    *   the timeout duration
+    * @param childTimer
+    *   optional timer service used for the timeout race
+    * @param fa
+    *   the computation to timeout
+    * @return
+    *   an effect that fails with TimeoutException after the timed-out computation terminates
+    */
+  def timeoutAwaitingCleanup[E, A](
+    duration: java.time.Duration,
+    childTimer: Option[TimerService] = None
+  )(fa: Eru[E, A]): Eru[E | java.util.concurrent.TimeoutException | Throwable, A] = {
+    import Eru.Internals.View.*
+    Eru.Internals.view(fa) match {
+      case VSucceed(value) =>
+        Eru.succeed(value)
+      case VFail(error) =>
+        Eru.fail(error)
+      case _ =>
+        raceAwaitingLoser(fa, sleep(duration), childTimer).flatMap {
           case Left(a) => Eru.succeed(a)
           case Right(_) =>
             Eru.fail(new java.util.concurrent.TimeoutException(s"Operation timed out after $duration"))
