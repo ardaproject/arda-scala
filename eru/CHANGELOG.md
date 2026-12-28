@@ -30,6 +30,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Race interruption propagation** — interrupting a racing fiber directly or through an outer
+  `timeout` now interrupts both participants, including an interrupt that arrives before the
+  participant thread references are set. The normal-winner path still returns without awaiting the
+  loser's finalizers.
 - **Race/timeout Throwable delivery** — a race participant's typed `Throwable` now fails the race
   through the error channel, so `attempt`, `mapError`, `recover`, and `ensure` observe it.
 - **Promise defect completion** — `Promise.complete` with a defect completes the promise, wakes the
