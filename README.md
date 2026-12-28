@@ -1,10 +1,34 @@
 # arda-scala
 
-`arda-scala` is the monorepo for Arda Project Scala libraries. It uses `org.ardaproject:arda-sbt:0.1.8` for toolchain checks and generated scalafmt and scalafix configuration.
+`arda-scala` is the monorepo for the Arda Project Scala libraries. It collects a Scala 3 stack targeting JDK 25: effects on Java virtual threads, codecs and format ASTs, validation, parser combinators, HTTP client and server, columnar datasets, and a compile-time web framework.
 
-## Status
+Each library lives in its own directory and keeps its own README, documentation, and tests.
 
-`eru`, `sarati`, `valar`, `rumil`, `eru-http`, `vaire`, and `melian` are imported under `eru/`, `sarati/`, `valar/`, `rumil/`, `eru-http/`, `vaire/`, and `melian/`. Eru's published modules are `eru-core`, `eru-runtime`, and `eru-testkit`; Sarati's published module is `sarati`. Valar's published modules are `valar-core`, `valar-munit`, and `valar-translator`; Valar benchmarks are included without publishing. Rumil's published modules are `rumil-core`, `rumil-parsers`, and `rumil-interop`; Rumil benchmarks are included without publishing. Eru-http's published modules are `eru-http-core`, `eru-http-client`, `eru-http-server`, and `eru-http-acme`; `eru-http-examples` and `eru-http-docs` are included without publishing. Vaire's published modules are `vaire-core` and `vaire-spark`; `vaire-doc-tool` is included without publishing. Melian's published modules are `melian-core`, `melian-router`, `melian-openapi`, `melian-server`, and `melian-test`; `melian-doc-tool` is included without publishing. Integration tests, documentation, benchmarks, and examples are included in the build without publishing.
+## Ecosystem
+
+| Library | Directory | Purpose | Published modules |
+| --- | --- | --- | --- |
+| [Eru](eru/README.md) | `eru/` | Effect system on Java virtual threads with typed error channels and scoped resource handling. | `eru-core`, `eru-runtime`, `eru-testkit` |
+| [Sarati](sarati/README.md) | `sarati/` | Binary codecs and structural ASTs for JSON, TOML, YAML, and XML, with structural codec derivation and an XPath 1.0 evaluator. | `sarati` |
+| [Valar](valar/README.md) | `valar/` | Type-safe validation derived from Scala 3 types, with accumulated validation errors. | `valar-core`, `valar-munit`, `valar-translator` |
+| [Rumil](rumil/README.md) | `rumil/` | Parser combinators with lossless syntax trees, error recovery, and left-recursion support. | `rumil-core`, `rumil-parsers`, `rumil-interop` |
+| [eru-http](eru-http/README.md) | `eru-http/` | HTTP/1.1 and HTTP/2 client and server built on Eru, with typed requests, responses, headers, URIs, and bodies, plus TLS, WebSocket, and ACME modules. | `eru-http-core`, `eru-http-client`, `eru-http-server`, `eru-http-acme` |
+| [Vairë](vaire/README.md) | `vaire/` | Type-safe columnar datasets that run on an in-memory columnar engine or Apache Spark. | `vaire-core`, `vaire-spark` |
+| [Melian](melian/README.md) | `melian/` | Web framework with compile-time routing, request extraction, validation, response encoding, and OpenAPI 3.1 generation. | `melian-core`, `melian-router`, `melian-openapi`, `melian-server`, `melian-test` |
+
+Eru provides the effect foundation used by eru-http. Vairë builds on Sarati and Rumil parsers. Melian combines Eru, eru-http, Sarati, Rumil, and Valar.
+
+Benchmarks, examples, documentation modules, integration tests, and documentation tools live in the monorepo and are built without being published.
+
+## Releases
+
+Published artifacts use group `org.ardaproject` and version `1.1.0-alpha.2` and resolve from Maven Central. For example:
+
+```scala
+libraryDependencies += "org.ardaproject" %% "eru-core" % "1.1.0-alpha.2"
+```
+
+The release workflow in `.github/workflows/release.yml` runs on `v*` tags. It verifies that the tag version matches `ThisBuild / version`, runs the full CI gates, and publishes the library artifacts from the protected `maven-release` environment. The first release, `v1.1.0-alpha.2`, was published on 2026-12-28.
 
 ## Toolchain and build
 
@@ -12,7 +36,7 @@
 - Scala 3.9.0
 - JDK 25.0.5.1 or newer
 
-The sbt plugin declaration is:
+The build uses `org.ardaproject:arda-sbt:0.1.8` for toolchain checks and generated scalafmt and scalafix configuration:
 
 ```scala
 addSbtPlugin("org.ardaproject" % "arda-sbt" % "0.1.8")
@@ -26,29 +50,9 @@ sbt -batch "ardaCheckVersions; compile"
 
 Run `sbt -batch ardaConfigs` to write the generated configuration under `target/arda/`.
 
-## Release
+## Build and test commands
 
-The release workflow in `.github/workflows/release.yml` runs on `v*` tags. It verifies that the tag version matches `ThisBuild / version`, runs the full CI gates, and publishes the 21 library artifacts to Maven Central from the `maven-release` environment, which requires approval. The first release, `v1.1.0-alpha.2`, was published on 2026-12-28; the 21 expected artifacts are published on Maven Central. The old `hakimjonas/*` repositories are archived. See [the migration guide](docs/MIGRATION.md#release-workflow) for the artifact list and post-publication checks.
-
-## Imported library
-
-| Library | Location | Modules |
-| --- | --- | --- |
-| `eru` | `eru/` | `eru-core`, `eru-runtime`, `eru-testkit` |
-| `sarati` | `sarati/` | `sarati` |
-| `valar` | `valar/` | `valar-core`, `valar-munit`, `valar-translator` |
-| `rumil` | `rumil/` | `rumil-core`, `rumil-parsers`, `rumil-interop` |
-| `eru-http` | `eru-http/` | `eru-http-core`, `eru-http-client`, `eru-http-server`, `eru-http-acme` |
-| `vaire` | `vaire/` | `vaire-core`, `vaire-spark` |
-| `melian` | `melian/` | `melian-core`, `melian-router`, `melian-openapi`, `melian-server`, `melian-test` |
-
-Eru-http `eru-http-examples` and `eru-http-docs` are non-publishing. Vaire `vaire-doc-tool` is non-publishing. Melian `melian-doc-tool` is non-publishing.
-
-## Planned libraries
-
-No library imports remain.
-
-## Eru build and test commands
+### Eru
 
 ```sh
 sbt -batch "ardaCheckVersions; compile"
@@ -59,14 +63,14 @@ sbt -batch "eruExamples/compile"
 sbt -batch "eruDocs/mdoc"
 ```
 
-## Sarati build and test commands
+### Sarati
 
 ```sh
 sbt -batch "sarati/Test/test"
 sbt -batch "saratiBenchmarks/Compile/compile; saratiBenchmarks/Jmh/compile; saratiBenchmarks/assembly"
 ```
 
-## Valar build and test commands
+### Valar
 
 ```sh
 sbt -batch "valarCore/Test/test; valarMunit/Test/test; valarTranslator/Test/test"
@@ -82,14 +86,14 @@ XDG_CACHE_HOME=$(mktemp -d) sbt -batch \
   "coverage; valarCore/test; valarMunit/test; valarTranslator/test; coverageReport"
 ```
 
-## Rumil build and test commands
+### Rumil
 
 ```sh
 sbt -batch "rumilCore/Test/testFull; rumilParsers/Test/testFull; rumilInterop/Test/testFull"
 sbt -batch "rumilBenchmarks/Compile/compile; rumilBenchmarks/Jmh/compile; rumilBenchmarks/assembly"
 ```
 
-## Eru-http build and test commands
+### eru-http
 
 ```sh
 sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull; eruHttpAcme/Test/testFull; eruHttpExamples/Test/testFull"
@@ -98,7 +102,7 @@ sbt -batch "eruHttpExamples/compile"
 sbt -batch "eruHttpDocs/mdoc; eruHttpDocs/docsCopyRoot"
 ```
 
-## Vaire build and test commands
+### Vairë
 
 ```sh
 sbt -batch vaireTestAll
@@ -107,15 +111,13 @@ sbt -batch vaireTestSlow
 sbt -batch vaireSpark/assembly
 ```
 
-## Melian build and test commands
+### Melian
 
 ```sh
 sbt -batch melianTestAll
 sbt -batch melianDocCoverage
 sbt -batch "melianRouter/Test/runMain org.ardaproject.melian.router.RouterBenchmark"
 ```
-
-See [the migration guide](docs/MIGRATION.md) for source repositories, coordinate changes, and per-library checks.
 
 ## License
 
