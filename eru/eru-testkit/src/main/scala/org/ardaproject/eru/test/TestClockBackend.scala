@@ -1,7 +1,7 @@
 package org.ardaproject.eru.test
 
 import java.time.Duration
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import java.util.concurrent.{CountDownLatch, TimeoutException}
 
 import org.ardaproject.eru.*
@@ -175,6 +175,129 @@ final class TestClockBackend(testClock: TestClock) extends ConcurrencyBackend {
       Eru.fail(new TimeoutException(s"Operation timed out after $duration"))
     } else {
       race(fa, sleep(duration)).flatMap {
+        case Left(a) => Eru.succeed(a)
+        case Right(_) => Eru.fail(new TimeoutException(s"Operation timed out after $duration"))
+      }
+    }
+
+  /** Races two effects, returning the winner only after the losing participant has terminated and
+    * its finalizers have run. Pure values resolve immediately without starting the other side.
+    */
+  def raceAwaitingLoser[E1, E2, A, B](fa: Eru[E1, A], fb: Eru[E2, B]): Eru[E1 | E2 | Throwable, Either[A, B]] =
+    if (Eru.isPureValue(fa)) {
+      fa.map(Left.apply)
+    } else if (Eru.isPureValue(fb)) {
+      fb.map(Right.apply)
+    } else {
+      Eru.effectTotal {
+        val resultRef = new AtomicReference[Option[() => Eru[E1 | E2 | Throwable, Either[A, B]]]](None)
+        val latch = new CountDownLatch(1)
+        val participantsDone = new CountDownLatch(2)
+        val leftThreadRef = new AtomicReference[Option[Thread]](None)
+        val rightThreadRef = new AtomicReference[Option[Thread]](None)
+        val cancelled = new AtomicBoolean(false)
+
+        def interruptParticipants(): Unit = {
+          leftThreadRef.get().foreach(_.interrupt())
+          rightThreadRef.get().foreach(_.interrupt())
+        }
+
+        def trySet(
+          thunk: () => Eru[E1 | E2 | Throwable, Either[A, B]],
+          otherThreadRef: AtomicReference[Option[Thread]]
+        ): Unit =
+          if (resultRef.compareAndSet(None, Some(thunk))) {
+            cancelled.set(true)
+            otherThreadRef.get().foreach(_.interrupt())
+            latch.countDown()
+          } else if (cancelled.get()) {
+            Thread.currentThread().interrupt()
+          }
+
+        def awaitParticipants(): Unit = {
+          var waiting = true
+          while (waiting) {
+            try {
+              participantsDone.await()
+              waiting = false
+            } catch {
+              case _: InterruptedException =>
+                cancelled.set(true)
+                interruptParticipants()
+            }
+          }
+        }
+
+        def runParticipant[E <: (E1 | E2), X](
+          effect: Eru[E, X],
+          threadRef: AtomicReference[Option[Thread]],
+          otherThreadRef: AtomicReference[Option[Thread]],
+          orient: X => Either[A, B]
+        ): Unit =
+          try {
+            threadRef.set(Some(Thread.currentThread()))
+            if (cancelled.get()) {
+              Thread.currentThread().interrupt()
+            }
+            val (exit, finalizers) = Eru.executeWithFinalizers(effect)
+            val completedExit = Eru.Internals.mergeFinalizerDefect(exit, Eru.Internals.drainFinalizers(finalizers))
+            completedExit match {
+              case Exit.Success(value) =>
+                trySet(() => Eru.succeed(orient(value)), otherThreadRef)
+              case Exit.Failure(error) =>
+                trySet(() => Eru.fail(error), otherThreadRef)
+              case Exit.Die(t) =>
+                trySet(() => Eru.defect(t), otherThreadRef)
+              case Exit.Interrupt(_, _) =>
+                trySet(
+                  () => Eru.interruptibleBlocking { throw new InterruptedException("Race participant interrupted") },
+                  otherThreadRef
+                )
+            }
+          } catch {
+            case t: Throwable =>
+              trySet(() => Eru.defect(t), otherThreadRef)
+          } finally {
+            participantsDone.countDown()
+          }
+
+        executor.submit(new Runnable {
+          def run(): Unit = runParticipant(fa, leftThreadRef, rightThreadRef, value => Left(value))
+        })
+        executor.submit(new Runnable {
+          def run(): Unit = runParticipant(fb, rightThreadRef, leftThreadRef, value => Right(value))
+        })
+
+        try {
+          latch.await()
+        } catch {
+          case ie: InterruptedException =>
+            val interruptedThunk: () => Eru[E1 | E2 | Throwable, Either[A, B]] =
+              () => Eru.interruptibleBlocking { throw ie }
+            val _ = resultRef.compareAndSet(None, Some(interruptedThunk))
+            cancelled.set(true)
+            interruptParticipants()
+        }
+        awaitParticipants()
+        resultRef.get()
+      }.attempt.flatMap {
+        case Result.Success(Some(thunk)) => thunk()
+        case Result.Success(None) =>
+          Eru.effectTotal(throw new IllegalStateException("raceAwaitingLoser: no result set"))
+        case Result.Failure(t) => Eru.effectTotal(throw t)
+      }
+    }
+
+  /** Timeout as a logical race against a clock-driven deadline, awaiting the losing participant's
+    * termination and finalizers before failing.
+    */
+  def timeoutAwaitingCleanup[E, A](duration: Duration)(
+    fa: Eru[E, A]
+  ): Eru[E | TimeoutException | Throwable, A] =
+    if (duration.isNegative || duration.isZero) {
+      Eru.fail(new TimeoutException(s"Operation timed out after $duration"))
+    } else {
+      raceAwaitingLoser(fa, sleep(duration)).flatMap {
         case Left(a) => Eru.succeed(a)
         case Right(_) => Eru.fail(new TimeoutException(s"Operation timed out after $duration"))
       }

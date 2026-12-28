@@ -109,11 +109,31 @@ trait ConcurrencyBackend {
     */
   def race[E1, E2, A, B](fa: Eru[E1, A], fb: Eru[E2, B]): Eru[E1 | E2 | Throwable, Either[A, B]]
 
+  /** Races two effects and returns the winner only after the losing participant has terminated and
+    * its finalizers have run.
+    *
+    * The loser receives an interrupt. When the loser ignores interruption, return waits until the
+    * loser finishes; the bound is a cancellation request and has no hard deadline. Typed
+    * `Throwable` errors and defects propagate as in [[race]].
+    */
+  def raceAwaitingLoser[E1, E2, A, B](fa: Eru[E1, A], fb: Eru[E2, B]): Eru[E1 | E2 | Throwable, Either[A, B]]
+
   /** Sleep for the given duration. May block or be non-blocking depending on backend. */
   def sleep(duration: Duration): Eru[Nothing, Unit]
 
   /** Time out the given effect after the duration. */
   def timeout[E, A](duration: Duration)(fa: Eru[E, A]): Eru[E | java.util.concurrent.TimeoutException | Throwable, A]
+
+  /** Time out the given effect after the duration, interrupting it on expiry and awaiting its
+    * termination and finalizers before failing with `TimeoutException`.
+    *
+    * When the effect ignores interruption, return waits until it finishes; the bound is a
+    * cancellation request and has no hard deadline. Typed `Throwable` errors and defects propagate
+    * as in [[timeout]].
+    */
+  def timeoutAwaitingCleanup[E, A](
+    duration: Duration
+  )(fa: Eru[E, A]): Eru[E | java.util.concurrent.TimeoutException | Throwable, A]
 
   /** Retry typed failures according to the provided policy. */
   def retry[E, A](policy: EruRuntime.Policy)(fa: Eru[E, A]): Eru[E, A]
@@ -218,6 +238,12 @@ private[eru] object SharedSynchronousBackend extends ConcurrencyBackend {
         }
     }
 
+  /** Awaiting race on the sequential backend. Both participants execute synchronously before
+    * return, so the losing participant has already terminated and run its finalizers.
+    */
+  def raceAwaitingLoser[E1, E2, A, B](fa: Eru[E1, A], fb: Eru[E2, B]): Eru[E1 | E2 | Throwable, Either[A, B]] =
+    race(fa, fb)
+
   def sleep(duration: java.time.Duration): Eru[Nothing, Unit] =
     Eru.interruptibleBlocking {
       org.ardaproject.eru.time.SystemMonotonic.sleepAtLeast(math.max(0L, duration.toNanos))
@@ -251,6 +277,14 @@ private[eru] object SharedSynchronousBackend extends ConcurrencyBackend {
       }
     }
   }
+
+  /** Awaiting timeout on the sequential backend. The effect executes synchronously to completion
+    * before return, so its finalizers have run whenever `TimeoutException` is produced.
+    */
+  def timeoutAwaitingCleanup[E, A](duration: java.time.Duration)(
+    fa: Eru[E, A]
+  ): Eru[E | java.util.concurrent.TimeoutException | Throwable, A] =
+    timeout(duration)(fa)
 
   def retry[E, A](policy: EruRuntime.Policy)(fa: Eru[E, A]): Eru[E, A] = {
     import EruRuntime.Policy.*

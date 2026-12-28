@@ -149,6 +149,33 @@ object RuntimeExtensions {
     def race[E1 >: E, B](that: Eru[E1, B]): Eru[E1 | Throwable, Either[A, B]] =
       runtime.race(self, that)
 
+    /** Races this effect against another, returning the winner only after the losing participant
+      * has terminated and its finalizers have run.
+      *
+      * The losing participant receives an interrupt. When the loser ignores interruption and
+      * finishes later, return waits until it finishes; the bound is a cancellation request and has
+      * no hard deadline. There is no join timeout that returns before the loser terminates.
+      *
+      * Interrupting the fiber running `raceAwaitingLoser`, directly or through an outer `race` or
+      * `timeout`, preserves an already-committed winner and otherwise delivers the interruption;
+      * both participants are interrupted, and the outcome is delivered only after both participant
+      * threads have terminated, including their finalizers. A repeated interrupt while waiting
+      * re-interrupts the participants and continues waiting; the first captured interruption is
+      * delivered.
+      *
+      * A winning participant's typed `Throwable` error fails through the error channel and is
+      * observed by `attempt`, `mapError`, and `ensure`; a defect bypasses them and is rethrown at
+      * the run boundary. A losing participant's typed failure or defect after the winner commits
+      * does not replace the winner or defect the caller.
+      *
+      * @param that
+      *   the other effect to race against
+      * @return
+      *   either Left(thisValue) or Right(thatValue) after the loser terminates
+      */
+    def raceAwaitingLoser[E1 >: E, B](that: Eru[E1, B]): Eru[E1 | Throwable, Either[A, B]] =
+      runtime.raceAwaitingLoser(self, that)
+
     /** Adds a timeout to this effect, failing with TimeoutException if not completed in time.
       *
       * A typed `Throwable` from the computation fails the timeout through the error channel, so
@@ -165,6 +192,40 @@ object RuntimeExtensions {
     )(using m: org.ardaproject.eru.time.Monotonic): Eru[E | java.util.concurrent.TimeoutException | Throwable, A] = {
       val _ = m
       runtime.timeout(duration)(self)
+    }
+
+    /** Adds a timeout that interrupts this effect on expiry and awaits its termination and
+      * finalizers before failing with `TimeoutException`.
+      *
+      * When the effect completes before the deadline, its value is returned and the losing sleep
+      * participant is interrupted and awaited. On expiry, the effect is interrupted and the
+      * operation waits until it has terminated and its finalizers have run before failing with
+      * `TimeoutException`. When the effect ignores interruption, return waits until it finishes;
+      * the bound is a cancellation request and has no hard deadline. There is no join timeout that
+      * returns before the effect terminates.
+      *
+      * Interrupting the fiber running `timeoutAwaitingCleanup`, directly or through an outer `race`
+      * or `timeout`, preserves an already-committed outcome and otherwise delivers the
+      * interruption; both participants are interrupted, and the outcome is delivered only after
+      * both participant threads have terminated, including their finalizers. A repeated interrupt
+      * while waiting re-interrupts the participants and continues waiting; the first captured
+      * interruption is delivered.
+      *
+      * Typed `Throwable` errors and defects propagate as in `timeout`: a typed error fails through
+      * the error channel and is observed by `attempt`, `mapError`, and `ensure`, while a defect
+      * bypasses them and is rethrown at the run boundary. Only a real timeout produces
+      * `TimeoutException`.
+      *
+      * @param duration
+      *   the timeout duration
+      * @return
+      *   an effect that either succeeds normally or fails with TimeoutException after cleanup
+      */
+    def timeoutAwaitingCleanup(
+      duration: java.time.Duration
+    )(using m: org.ardaproject.eru.time.Monotonic): Eru[E | java.util.concurrent.TimeoutException | Throwable, A] = {
+      val _ = m
+      runtime.timeoutAwaitingCleanup(duration)(self)
     }
 
     /** Adds a timeout with a fallback value instead of failing on timeout.

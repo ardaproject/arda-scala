@@ -146,11 +146,15 @@ object EruRuntime {
 
   // Racing
   def race[E1, E2, A, B](fa: Eru[E1, A], fb: Eru[E2, B]): Eru[E1 | E2 | Throwable, Either[A, B]]
+  def raceAwaitingLoser[E1, E2, A, B](fa: Eru[E1, A], fb: Eru[E2, B]): Eru[E1 | E2 | Throwable, Either[A, B]]
   def raceAll[E, A](effects: List[Eru[E, A]]): Eru[E | Throwable, (A, Int)]
 
   // Time-based operations
   def sleep(duration: java.time.Duration)(using org.ardaproject.eru.time.Monotonic): Eru[Nothing, Unit]
   def timeout[E, A](duration: java.time.Duration)(fa: Eru[E, A])(using
+    org.ardaproject.eru.time.Monotonic
+  ): Eru[E | java.util.concurrent.TimeoutException | Throwable, A]
+  def timeoutAwaitingCleanup[E, A](duration: java.time.Duration)(fa: Eru[E, A])(using
     org.ardaproject.eru.time.Monotonic
   ): Eru[E | java.util.concurrent.TimeoutException | Throwable, A]
 
@@ -305,8 +309,12 @@ Import `org.ardaproject.eru.prelude.*` to access convenient extension methods:
 def fork: Eru[Nothing, Fiber[E, A]]
 def forkDaemon: Eru[Nothing, Fiber[E, A]]
 def race[E1 >: E, B](that: Eru[E1, B]): Eru[E1 | Throwable, Either[A, B]]
+def raceAwaitingLoser[E1 >: E, B](that: Eru[E1, B]): Eru[E1 | Throwable, Either[A, B]]
 def zipPar[E1 >: E, B](that: Eru[E1, B]): Eru[E1 | Throwable, (A, B)]
 def timeout(duration: java.time.Duration)(using org.ardaproject.eru.time.Monotonic): Eru[E | java.util.concurrent.TimeoutException | Throwable, A]
+def timeoutAwaitingCleanup(duration: java.time.Duration)(using
+  org.ardaproject.eru.time.Monotonic
+): Eru[E | java.util.concurrent.TimeoutException | Throwable, A]
 def timeoutTo[A1 >: A](duration: java.time.Duration, fallback: A1)(using
   org.ardaproject.eru.time.Monotonic
 ): Eru[E | Throwable, A1]
