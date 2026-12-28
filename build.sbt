@@ -32,6 +32,9 @@ ThisBuild / publishTo := {
 }
 ThisBuild / publishMavenStyle := true
 ThisBuild / pomIncludeRepository := { _ => false }
+/* sbt-pgp passes --passphrase and --pinentry-mode only when this is set; absent from
+ * non-publish jobs. */
+ThisBuild / pgpPassphrase := sys.env.get("PGP_PASSPHRASE").map(_.toCharArray)
 ThisBuild / Test / publishArtifact := false
 ThisBuild / javaOptions ++= Seq("-XX:+UseZGC")
 
