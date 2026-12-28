@@ -12,10 +12,10 @@ The source repositories under the old `hakimjonas/` organization are:
 - `hakimjonas/vaire`
 - `hakimjonas/melian`
 
-These repositories are frozen. `eru`, `sarati`, `valar`, `rumil`, and `eru-http` are imported under `eru/`, `sarati/`, `valar/`, `rumil/`, and `eru-http/`. The remaining import order is:
+These repositories are frozen. `eru`, `sarati`, `valar`, `rumil`, `eru-http`, and `vaire` are imported under `eru/`, `sarati/`, `valar/`, `rumil/`, `eru-http/`, and `vaire/`. The remaining import order is:
 
 ```text
-vaire, melian
+melian
 ```
 
 ## Release status
@@ -50,7 +50,6 @@ The monorepo has no release workflow yet. No `org.ardaproject` library artifacts
 
 Remaining imports keep Scala 3.9.0 LTS and use the latest stable direct dependencies. Pending dependency updates:
 
-- `vaire`: Spark 4.3.0, ujson 4.4.3; munit 1.3.7.
 - `melian`: munit 1.3.7.
 
 Sarati uses the shared root `Dependencies.scala` munit version 1.3.7. The root `project/plugins.sbt` includes sbt-assembly 2.5.0 for Sarati benchmarks.
@@ -106,6 +105,21 @@ sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServe
 HOSTILE=true sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull"
 sbt -batch "eruHttpExamples/compile"
 sbt -batch "eruHttpDocs/mdoc; eruHttpDocs/docsCopyRoot"
+```
+
+## Imported vaire modules
+
+The `vaire` import defines `vaireCore`, `vaireSpark`, and `vaireDocTool` under `vaire/`. The published artifact names are `vaire-core` and `vaire-spark`; `vaire-doc-tool` has `publish / skip := true`.
+
+The package `net.ghoula.vaire` maps to `org.ardaproject.vaire`, and coordinates move from `net.ghoula` to `org.ardaproject`. The monorepo `rumilParsers` and `sarati` projects replace the external Sarati and Rumil dependencies. Direct dependencies are Spark SQL 4.3.0 in `vaireSpark`, ujson 4.4.3 in `vaireDocTool`, ScalaTest 3.2.20, ScalaCheck 1.20.0, and scalameta 4.17.4. Vaire has no munit dependency. The three Vaire projects use the strict scalafix configuration at `target/arda/.scalafix-strict.conf` while `ThisBuild / ardaScalafixStrict` stays false. Vaire uses LGPL-3.0-or-later. There is no previous `org.ardaproject` artifact baseline for MiMa.
+
+The doc gates are `vaireDocCoverage`, `vaireReferenceCheck`, and `vaireClaimLedger`; the docTool runs with its working directory set to `vaire/`. `doc-coverage.json` keys use `org/ardaproject/vaire` paths. The retained Comet/Docker harness stays pinned to Spark 4.2.0 and its Comet snapshot, is documented in `vaire/docs/ci.md`, and is not part of root CI. The root CI runs the Vaire test suites with `FAST_TESTS=1` from a fresh sbt server.
+
+```sh
+sbt -batch vaireTestAll
+sbt -batch "vaireDocCoverage; vaireReferenceCheck; vaireClaimLedger"
+sbt -batch vaireTestSlow
+sbt -batch vaireSpark/assembly
 ```
 
 ## Imported Rumil modules

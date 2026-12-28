@@ -75,6 +75,17 @@ jobs:
       - name: Reset coverage for Rumil tests
         run: sbt -batch "set ThisBuild / coverageEnabled := false"
 
+      - name: Check Vaire documentation gates
+        run: sbt -batch "vaireDocCoverage; vaireReferenceCheck; vaireClaimLedger"
+        timeout-minutes: 10
+
+      - name: Test Vaire
+        run: |
+          sbt shutdown
+          FAST_TESTS=1 sbt -batch "vaireCore/Test/testFull; vaireSpark/Test/testFull; vaireDocTool/Test/testFull"
+          sbt shutdown
+        timeout-minutes: 30
+
       - name: Test eru-http
         run: sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull; eruHttpAcme/Test/testFull; eruHttpExamples/Test/testFull"
         timeout-minutes: 15

@@ -4,7 +4,7 @@
 
 ## Status
 
-`eru`, `sarati`, `valar`, `rumil`, and `eru-http` are imported under `eru/`, `sarati/`, `valar/`, `rumil/`, and `eru-http/`. Eru's published modules are `eru-core`, `eru-runtime`, and `eru-testkit`; Sarati's published module is `sarati`. Valar's published modules are `valar-core`, `valar-munit`, and `valar-translator`; Valar benchmarks are included without publishing. Rumil's published modules are `rumil-core`, `rumil-parsers`, and `rumil-interop`; Rumil benchmarks are included without publishing. Eru-http's published modules are `eru-http-core`, `eru-http-client`, `eru-http-server`, and `eru-http-acme`; `eru-http-examples` and `eru-http-docs` are included without publishing. Integration tests, documentation, benchmarks, and examples are included in the build without publishing.
+`eru`, `sarati`, `valar`, `rumil`, `eru-http`, and `vaire` are imported under `eru/`, `sarati/`, `valar/`, `rumil/`, `eru-http/`, and `vaire/`. Eru's published modules are `eru-core`, `eru-runtime`, and `eru-testkit`; Sarati's published module is `sarati`. Valar's published modules are `valar-core`, `valar-munit`, and `valar-translator`; Valar benchmarks are included without publishing. Rumil's published modules are `rumil-core`, `rumil-parsers`, and `rumil-interop`; Rumil benchmarks are included without publishing. Eru-http's published modules are `eru-http-core`, `eru-http-client`, `eru-http-server`, and `eru-http-acme`; `eru-http-examples` and `eru-http-docs` are included without publishing. Vaire's published modules are `vaire-core` and `vaire-spark`; `vaire-doc-tool` is included without publishing. Integration tests, documentation, benchmarks, and examples are included in the build without publishing.
 
 ## Toolchain and build
 
@@ -35,17 +35,17 @@ Run `sbt -batch ardaConfigs` to write the generated configuration under `target/
 | `valar` | `valar/` | `valar-core`, `valar-munit`, `valar-translator` |
 | `rumil` | `rumil/` | `rumil-core`, `rumil-parsers`, `rumil-interop` |
 | `eru-http` | `eru-http/` | `eru-http-core`, `eru-http-client`, `eru-http-server`, `eru-http-acme` |
+| `vaire` | `vaire/` | `vaire-core`, `vaire-spark` |
 
-Eru-http `eru-http-examples` and `eru-http-docs` are non-publishing.
+Eru-http `eru-http-examples` and `eru-http-docs` are non-publishing. Vaire `vaire-doc-tool` is non-publishing.
 
 ## Planned libraries
 
 | Library | Import stage |
 | --- | --- |
-| `vaire` | 2 |
 | `melian` | 2 |
 
-Remaining import order: `vaire`, `melian`.
+Remaining import order: `melian`.
 
 ## Eru build and test commands
 
@@ -95,6 +95,15 @@ sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServe
 HOSTILE=true sbt -batch "eruHttpCore/Test/testFull; eruHttpClient/Test/testFull; eruHttpServer/Test/testFull"
 sbt -batch "eruHttpExamples/compile"
 sbt -batch "eruHttpDocs/mdoc; eruHttpDocs/docsCopyRoot"
+```
+
+## Vaire build and test commands
+
+```sh
+sbt -batch vaireTestAll
+sbt -batch "vaireDocCoverage; vaireReferenceCheck; vaireClaimLedger"
+sbt -batch vaireTestSlow
+sbt -batch vaireSpark/assembly
 ```
 
 See [the migration guide](docs/MIGRATION.md) for source repositories, coordinate changes, and per-library checks.
