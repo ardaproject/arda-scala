@@ -16,11 +16,11 @@ These repositories are frozen. `eru`, `sarati`, `valar`, `rumil`, `eru-http`, `v
 
 ## Release status
 
-The monorepo has a tag-triggered release workflow in `.github/workflows/release.yml`. The first monorepo publication at `1.1.0-alpha.2` is still pending. No `org.ardaproject` library artifacts are published at `1.1.0-alpha.2`; old `net.ghoula` artifacts remain the published releases until the first monorepo publication. Old repositories stay frozen and unarchived until the first monorepo publication is verified.
+The first monorepo publication at `1.1.0-alpha.2` was released on 2026-12-28 from tag `v1.1.0-alpha.2` on commit `16f2af4c33078593e574fa19c933364862765ba0` via release workflow run `52309182561`. All 21 expected artifacts are published on Maven Central and passed the POM, signature, and consumer resolution checks in [First release verification](#first-release-verification). Old `net.ghoula` artifacts remain historical, and dual publishing remains prohibited. The old repositories remain frozen and unarchived; archiving them is the remaining human step.
 
 ## Release workflow
 
-The release workflow runs on `v*` tags. The tag format is `v<version>`; the first planned tag is `v1.1.0-alpha.2`.
+The release workflow runs on `v*` tags. The tag format is `v<version>`; the first release tag was `v1.1.0-alpha.2`.
 
 1. The `preflight` job checks that the tag version matches `ThisBuild / version` in `build.sbt`. A mismatch fails the workflow before publication.
 2. The `ci` job calls `.github/workflows/ci.yml` and runs the full CI gates on the tag commit.
@@ -69,6 +69,15 @@ done
 ```
 
 Archiving the old repositories remains a human step after the first monorepo publication and these verification checks pass.
+
+### First release verification
+
+- Tag `v1.1.0-alpha.2` is annotated tag object `9efd3c00f85097244d3ec2a648abebbdb22a3679`, targeting commit `16f2af4c33078593e574fa19c933364862765ba0`.
+- Release workflow run `52309182561` succeeded. It was created `2026-12-28T13:53:36Z` and finished `2026-12-28T15:15:03Z`. The `preflight` and `ci / build` jobs succeeded, and the `publish` job succeeded in the `maven-release` environment with approval by `hakimjonas`.
+- The 21 POMs, 21 jars, and 42 POM and jar `.asc` files returned HTTP 200 on `repo1.maven.org`.
+- The POM audit found group `org.ardaproject` and version `1.1.0-alpha.2` on all 21 POMs, no `net.ghoula` coordinates, monorepo dependencies at `1.1.0-alpha.2`, and only `compile`, `test`, and `provided` scopes.
+- 42/42 POM and jar `.asc` signatures verified with key `3B39BD6B15B5CFB2` (fingerprint `9102FFBB909BAF2B058409DD3B39BD6B15B5CFB2`).
+- A Central-only consumer resolution test with an empty coursier cache resolved `org.ardaproject:melian-router_3:1.1.0-alpha.2` and its transitive graph, including `melian-core_3`, `sarati_3`, `rumil-parsers_3`, `valar-core_3`, the `eru-http-*` modules, and `eru-core_3`. The same test resolved `org.ardaproject:eru-testkit_3:1.1.0-alpha.2` and `org.ardaproject:eru-http-client_3:1.1.0-alpha.2`.
 
 ## Coordinates and packages
 
