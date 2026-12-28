@@ -16,7 +16,59 @@ These repositories are frozen. `eru`, `sarati`, `valar`, `rumil`, `eru-http`, `v
 
 ## Release status
 
-The monorepo has no release workflow yet. No `org.ardaproject` library artifacts are published at `1.1.0-alpha.2`; old `net.ghoula` artifacts remain the published releases until the first monorepo publication. Old repositories stay frozen and unarchived until then.
+The monorepo has a tag-triggered release workflow in `.github/workflows/release.yml`. The first monorepo publication at `1.1.0-alpha.2` is still pending. No `org.ardaproject` library artifacts are published at `1.1.0-alpha.2`; old `net.ghoula` artifacts remain the published releases until the first monorepo publication. Old repositories stay frozen and unarchived until the first monorepo publication is verified.
+
+## Release workflow
+
+The release workflow runs on `v*` tags. The tag format is `v<version>`; the first planned tag is `v1.1.0-alpha.2`.
+
+1. The `preflight` job checks that the tag version matches `ThisBuild / version` in `build.sbt`. A mismatch fails the workflow before publication.
+2. The `ci` job calls `.github/workflows/ci.yml` and runs the full CI gates on the tag commit.
+3. The `publish` job runs in the protected `maven-release` environment, which requires approval. It uses the environment secrets `PGP_SECRET`, `PGP_PASSPHRASE`, `SONATYPE_USERNAME`, and `SONATYPE_PASSWORD`.
+
+Before publishing, the `publish` job checks the Maven Central POMs for the tag version. The expected 21 artifacts are:
+
+- `eru-core_3`, `eru-runtime_3`, `eru-testkit_3`
+- `sarati_3`
+- `valar-core_3`, `valar-munit_3`, `valar-translator_3`
+- `rumil-core_3`, `rumil-parsers_3`, `rumil-interop_3`
+- `eru-http-core_3`, `eru-http-client_3`, `eru-http-server_3`, `eru-http-acme_3`
+- `vaire-core_3`, `vaire-spark_3`
+- `melian-core_3`, `melian-router_3`, `melian-openapi_3`, `melian-server_3`, `melian-test_3`
+
+If all 21 POMs exist, the job reports that the version is already published and skips publication. If some but not all POMs exist, the job fails with the missing artifact list and does not republish. If none exist, the job runs `sbt -batch "+publishSigned; sonaRelease"`.
+
+Check the published POMs and artifacts after a release with:
+
+```sh
+version=1.1.0-alpha.2
+artifacts="eru-core_3 eru-runtime_3 eru-testkit_3 \
+  sarati_3 \
+  valar-core_3 valar-munit_3 valar-translator_3 \
+  rumil-core_3 rumil-parsers_3 rumil-interop_3 \
+  eru-http-core_3 eru-http-client_3 eru-http-server_3 eru-http-acme_3 \
+  vaire-core_3 vaire-spark_3 \
+  melian-core_3 melian-router_3 melian-openapi_3 melian-server_3 melian-test_3"
+for artifact in $artifacts; do
+  for ext in pom jar; do
+    url="https://repo1.maven.org/maven2/org/ardaproject/${artifact}/${version}/${artifact}-${version}.${ext}"
+    code=$(curl -s -o /dev/null -w '%{http_code}' "$url")
+    echo "$code $url"
+  done
+done
+```
+
+Each POM and jar should return `200`. Using the same `version` and `artifacts` variables, verify that POM dependencies on monorepo modules use `org.ardaproject` coordinates and that every test-only dependency declares `<scope>test</scope>`:
+
+```sh
+for artifact in $artifacts; do
+  echo "== ${artifact} =="
+  curl -fsS "https://repo1.maven.org/maven2/org/ardaproject/${artifact}/${version}/${artifact}-${version}.pom" \
+    | grep -E '<groupId>|<artifactId>|<version>|<scope>'
+done
+```
+
+Archiving the old repositories remains a human step after the first monorepo publication and these verification checks pass.
 
 ## Coordinates and packages
 
