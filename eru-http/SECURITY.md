@@ -127,6 +127,27 @@ with `IllegalArgumentException`.
 
 ---
 
+## Content-Encoding decoding
+
+| Defense | Status | Config | Defended by | RFC / CVE |
+|---|---|---|---|---|
+| Bounded `Content-Encoding` coding-stage count | Enforced (default 4) | `HttpClientConfig.maxContentEncodingStages` (default 4; positive, zero or negative throws `IllegalArgumentException`; builder `withMaxContentEncodingStages`) | `HttpClientConfigSpec`, `HttpClientStreamingSpec`, `ContentEncodingHostileSpec` | RFC 9110 §8.4; memory-exhaustion and decompression-bomb class |
+| Per-stage decompressed output cap | Enforced (default 64 MiB per stage) | `HttpClientConfig.maxDecompressedBytes` (per decoding stage; aggregate decompressed output is bounded by `maxContentEncodingStages` × `maxDecompressedBytes`) | `CompressionSpec`, `ResponseSizeLimitSpec`, `HttpClientStreamingSpec`, `CompressionIntegrationSpec`, `ContentEncodingHostileSpec` | RFC 9110 §8.4; decompression-bomb and memory-exhaustion class |
+| Decompressor-chain cleanup on failure, early return, callback failure, and cancellation | Enforced | (automatic; every stage is registered in the scoped state; `maxContentEncodingStages` and `maxDecompressedBytes` bound chain work) | `HttpClientStreamingSpec`, `ContentEncodingHostileSpec` | RFC 9110 §8.4; resource-hold and memory-exhaustion class |
+
+With `automaticDecompression = true`, the client counts every parsed entry across all
+`Content-Encoding` field values in received order, including `Identity` and unsupported entries,
+before decode-order filtering. A list with more than `maxContentEncodingStages` entries fails with
+`HttpError.ProtocolError` naming the actual count and the limit, before the unsupported-coding check
+and before any decompressor is created; `withStreamingResponse` fails before `use` and before a body
+pull. Lists at or below the cap keep the unsupported-coding and malformed-list behavior. Each
+decoding stage is bounded by `maxDecompressedBytes`, including intermediate stages whose final
+output would be under the cap; a failing stage closes every decompressor in the chain and removes
+the connection. With `automaticDecompression = false`, the cap is not enforced and the body and
+`Content-Encoding`/`Content-Length` headers pass through unchanged.
+
+---
+
 ## HTTP/2 specifics
 
 | Defense | Status | Config | Defended by | RFC / CVE |
@@ -223,7 +244,7 @@ PROXY-protocol + XFF resolution rules:
 | Bounded direct-buffer pool (cap: `maxConnections` × 4 KB) | Enforced | `HttpClientConfig.maxConnections` | `ConnectionPoolSpec` (buffer reuse); `ConnectionPool` sizes the pool from `maxConnections` |
 | Per-host connection semaphore + global semaphore (FIFO fair) | Enforced | `maxConnections`, `maxConnectionsPerHost` | `HttpClientPoolingSpec` (per-host and global limits), `RefContentionStressSpec` (contention stress) |
 | TLS hostname verification on by default | Enforced | `TlsConfig.verifyHostname` | `TlsHostnameMismatchSpec` (matching `localhost` cert succeeds; wrong-host cert fails handshake before the handler runs); `SSLSocketChannel.scala` |
-| Bounded response bodies, raw and decompressed (64 MiB each by default); HTTP/1.1 fixed and chunked and HTTP/2 scoped streaming declared cap checks before allocation/use, cumulative streaming caps, truncation/protocol/trailer failures, headers/per-pull/send-fiber timeouts, and failed, early-return, or unconsumed stream cleanup and reuse rules | Enforced | `HttpClientConfig.maxResponseBytes`, `maxDecompressedBytes`, `requestTimeout` | `CompressionSpec`, `ResponseSizeLimitSpec`, `ResponseReaderSpec`, `HttpClientStreamingSpec`, `H2IntegrationSpec`, `H2ResponseValidationSpec` |
+| Bounded response bodies, raw and decompressed (64 MiB raw and 64 MiB per decode stage by default, with at most 4 `Content-Encoding` stages by default); HTTP/1.1 fixed and chunked and HTTP/2 scoped streaming declared cap checks before allocation/use, cumulative streaming caps, truncation/protocol/trailer failures, headers/per-pull/send-fiber timeouts, and failed, early-return, or unconsumed stream cleanup and reuse rules | Enforced | `HttpClientConfig.maxResponseBytes`, `maxDecompressedBytes`, `maxContentEncodingStages`, `requestTimeout` | `CompressionSpec`, `ResponseSizeLimitSpec`, `ResponseReaderSpec`, `HttpClientStreamingSpec`, `CompressionIntegrationSpec`, `HttpClientConfigSpec`, `ContentEncodingHostileSpec`, `H2IntegrationSpec`, `H2ResponseValidationSpec` |
 | HTTP/2 scoped response streaming (TLS ALPN `h2`): pull-driven flow control, cumulative `maxResponseBytes` cap, headers/per-pull/send-fiber timeouts, trailer validation, connection reuse or removal cleanup | Enforced | `maxResponseBytes`, `requestTimeout` | `HttpClientStreamingSpec`, `H2IntegrationSpec`, `H2ResponseValidationSpec` |
 | Credentials stripped on cross-origin redirects (`Authorization`, `Proxy-Authorization`, explicit `Cookie`) | Enforced | (automatic) | `HttpClientSpec`, `HttpClientRedirectSpec` redirect tests |
 | Redirected requests regenerate Host from the new target URI | Enforced | (automatic) | `HttpClientSpec`, `HttpClientRedirectSpec` redirect tests |

@@ -17,6 +17,7 @@ class HttpClientConfigSpec extends FunSuite {
     assertEquals(config.maxRedirects, 5)
     assertEquals(config.enableHttp2, true)
     assertEquals(config.userAgent, Some("eru-http/1.1.0-alpha.2"))
+    assertEquals(config.maxContentEncodingStages, 4)
   }
 
   test("HttpClientConfig - lowLatency preset optimizes for speed") {
@@ -29,6 +30,7 @@ class HttpClientConfigSpec extends FunSuite {
 
     assertEquals(config.maxConnections, 50)
     assertEquals(config.maxConnectionsPerHost, 5)
+    assertEquals(config.maxContentEncodingStages, 4)
   }
 
   test("HttpClientConfig - highThroughput preset optimizes for volume") {
@@ -43,6 +45,7 @@ class HttpClientConfigSpec extends FunSuite {
     assert(config.maxConnectionsPerHost > HttpClientConfig.default.maxConnectionsPerHost)
     assertEquals(config.maxConnections, 500)
     assertEquals(config.maxConnectionsPerHost, 50)
+    assertEquals(config.maxContentEncodingStages, 4)
   }
 
   test("HttpClientConfig - custom configuration") {
@@ -84,5 +87,21 @@ class HttpClientConfigSpec extends FunSuite {
   test("HttpClientConfig - no user agent") {
     val config = HttpClientConfig.default.copy(userAgent = None)
     assertEquals(config.userAgent, None)
+  }
+
+  test("HttpClientConfig - maxContentEncodingStages builder and copy") {
+    val base = HttpClientConfig.default
+    assertEquals(base.withMaxContentEncodingStages(2).maxContentEncodingStages, 2)
+    assertEquals(base.withMaxContentEncodingStages(2).copy(maxContentEncodingStages = 7).maxContentEncodingStages, 7)
+    assertEquals(base.maxContentEncodingStages, 4)
+  }
+
+  test("HttpClientConfig - maxContentEncodingStages rejects zero and negative values") {
+    List(0, -1, Int.MinValue).foreach { value =>
+      val error = intercept[IllegalArgumentException] {
+        HttpClientConfig.default.withMaxContentEncodingStages(value)
+      }
+      assert(error.getMessage.contains("maxContentEncodingStages must be positive"), error.getMessage)
+    }
   }
 }

@@ -35,7 +35,7 @@ environment forwarding, restart it with `sbt --client shutdown`.
 
 ## Layout
 
-The test tree contains 47 hostile-gated specs (9 core, 32 server, 6 client);
+The test tree contains 48 hostile-gated specs (9 core, 32 server, 7 client);
 `HostileTestBase` and the client raw-server helpers are support files, not
 gated specs.
 
@@ -94,6 +94,7 @@ eru-http-client/src/test/scala/org/ardaproject/eru/http/client/hostile/
   RawHttp1Server.scala               — raw HTTP/1.1 server helper for client tests
   RawWebSocketServer.scala           — raw WebSocket server helper for client tests
   CookieJarHostileSpec.scala         — cookie storage bounds and domain/suffix rejection
+  ContentEncodingHostileSpec.scala   — long Content-Encoding lists, multi-stage bombs, cleanup bounds
   H2ResponseValidationSpec.scala     — HTTP/2 response pseudo-header and header validation
   Http1ClientHostileSpec.scala       — malformed HTTP/1.1 responses against the client parser
   TlsProtocolDowngradeSpec.scala     — TLS protocol and cipher downgrade rejection
@@ -168,6 +169,7 @@ skipped unless `HOSTILE=true` or `-Dhostile=true`.
 | Spec | Notes |
 |------|-------|
 | CookieJarHostileSpec | Jar keeps at most 180 cookies per domain with oldest eviction; cookies for an unrelated domain, a public suffix, or a common two-level public suffix are not stored. |
+| ContentEncodingHostileSpec | 1000-entry `Content-Encoding` list rejected by `maxContentEncodingStages` before decompression and body pull on `send` and streaming; four-stage nested gzip bomb rejected at `maxDecompressedBytes=65536` with delivered bytes bounded and heap/thread/FD deltas kept within the 32 MiB-style bound; repeated early-return, callback-failure, and mid-chain-failure cleanup runs close every connection and stay within heap/thread/FD bounds; two-stage gzip/deflate control decodes plaintext. |
 | H2ResponseValidationSpec | Rejects duplicate or missing `:status`, unknown pseudo-header, pseudo-header after a regular header, and uppercase header name; scoped streaming rejects malformed trailers (pseudo-header, missing `END_STREAM`, interleaved or wrong-stream `CONTINUATION`, oversized header block, second final headers) with `ProtocolError` and removes the connection with GOAWAY. |
 | Http1ClientHostileSpec | Malformed HTTP/1.1 responses: absurd or missing chunked termination, oversized trailers, truncated Content-Length, bytes after body, 1xx skipping and flood bound, bodyless HEAD/204/304 reuse, duplicate Content-Length, obs-fold, invalid header names, status-line limits and numeric validation, chunk extensions, forbidden trailers, `Connection: close` with short body, redirect scheme/host and Location validation, CL+TE conflict, and non-chunked transfer coding. |
 | TlsProtocolDowngradeSpec | Real TLS handshakes: TLS 1.3-only server rejects TLS 1.1; weak CBC cipher rejected by the allowlist. |

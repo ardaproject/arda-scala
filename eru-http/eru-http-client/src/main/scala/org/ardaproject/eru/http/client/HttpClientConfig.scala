@@ -39,10 +39,17 @@ import org.ardaproject.eru.http.{ContentEncoding, TlsConfig}
   *   Maximum raw response body size in bytes, before decompression (default 64 MiB). Content-Length
   *   bodies are rejected before allocation; chunked bodies are checked as they are read.
   * @param maxDecompressedBytes
-  *   Maximum decompressed response body size in bytes (default 64 MiB). Separate from
-  *   maxResponseBytes because a compressed input is small while its output can be large.
+  *   Maximum decompressed response body size in bytes per decoding stage (default 64 MiB). Separate
+  *   from maxResponseBytes because a compressed input is small while its output can be large.
   * @param tlsConfig
   *   TLS/SSL configuration for HTTPS connections (default: TlsConfig.default with secure settings)
+  * @param maxContentEncodingStages
+  *   Maximum number of coding entries accepted in a combined `Content-Encoding` list when automatic
+  *   decompression is enabled (default 4, must be positive). The count includes `Identity` and
+  *   unsupported entries in received order before decode-order filtering. A longer list fails with
+  *   `HttpError.ProtocolError` naming this limit before any decompressor is created. Each decoding
+  *   stage is separately bounded by `maxDecompressedBytes`, so aggregate decompressed output is at
+  *   most `maxContentEncodingStages` × `maxDecompressedBytes`.
   */
 final case class HttpClientConfig(
   connectTimeout: Duration = 30.seconds,
@@ -59,8 +66,13 @@ final case class HttpClientConfig(
   automaticDecompression: Boolean = true,
   maxResponseBytes: Long = 64L * 1024 * 1024,
   maxDecompressedBytes: Long = 64L * 1024 * 1024,
-  tlsConfig: TlsConfig = TlsConfig.default
+  tlsConfig: TlsConfig = TlsConfig.default,
+  maxContentEncodingStages: Int = 4
 ) {
+  require(
+    maxContentEncodingStages > 0,
+    s"maxContentEncodingStages must be positive, got $maxContentEncodingStages"
+  )
 
   /** Creates a copy with modified max connections.
     */
@@ -91,6 +103,11 @@ final case class HttpClientConfig(
     */
   def withMaxDecompressedBytes(max: Long): HttpClientConfig =
     copy(maxDecompressedBytes = max)
+
+  /** Creates a copy with a modified maximum number of `Content-Encoding` coding stages.
+    */
+  def withMaxContentEncodingStages(max: Int): HttpClientConfig =
+    copy(maxContentEncodingStages = max)
 
   /** Creates a copy with custom TLS configuration.
     */
