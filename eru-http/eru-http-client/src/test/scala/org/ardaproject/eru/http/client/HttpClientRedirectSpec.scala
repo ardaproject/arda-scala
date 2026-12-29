@@ -67,6 +67,7 @@ class HttpClientRedirectSpec extends FunSuite {
       case Body.Text(text, _, _) => text
       case Body.Binary(bytes, _) => bytes.asString(Charset.UTF8)
       case Body.Stream(_, _, _) => "<stream>"
+      case Body.StreamWithTrailers(_, _, _, _) => "<stream>"
     }
 
     val contentFields = List(

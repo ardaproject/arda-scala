@@ -126,6 +126,7 @@ class H2BodyCapSpec extends HostileTestBase {
     case Body.Text(value, _, _) => value.length
     case Body.Binary(bytes, _) => bytes.length
     case Body.Stream(_, _, _) => -1
+    case Body.StreamWithTrailers(_, _, _, _) => -1
   }
 
   private def isResponseOrReset(frame: RawFrame): Boolean =

@@ -108,6 +108,7 @@ class ContentEncodingHostileSpec extends HostileTestBase {
     response.body match {
       case Body.Stream(chunks, _, _) =>
         chunks.flatMap(_.toBytes).map(_.asString(Charset.UTF8))
+      case stream: Body.StreamWithTrailers => stream.toBytes.map(_.asString(Charset.UTF8))
       case Body.Binary(bytes, _) => Eru.succeed(bytes.asString(Charset.UTF8))
       case Body.Text(value, _, _) => Eru.succeed(value)
       case Body.Empty => Eru.succeed("")

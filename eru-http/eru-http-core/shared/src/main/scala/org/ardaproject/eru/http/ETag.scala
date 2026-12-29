@@ -190,6 +190,11 @@ object ETag {
         stream.toBytes
           .map(fromBytes)
           .mapError(_ => HttpError.BodyEncodeError(EncodeError("Failed to generate ETag from stream")))
+
+      case stream: Body.StreamWithTrailers =>
+        stream.toBytes
+          .map(fromBytes)
+          .mapError(_ => HttpError.BodyEncodeError(EncodeError("Failed to generate ETag from stream")))
     }
   }
 

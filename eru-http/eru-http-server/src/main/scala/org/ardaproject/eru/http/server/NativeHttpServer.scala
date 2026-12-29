@@ -570,9 +570,12 @@ private[server] final class NativeHttpServer(
     * Handler responses are validated with `Response.validate` before writing. An invalid handler
     * response answers 500 through `errorToResponse` with valid headers and body. A `Body.Stream`
     * response is written through `sendStreamingResponse` after validation and header writing;
-    * errors from that write are post-header failures and never map to a 500. HEAD responses,
-    * bodyless statuses, and empty fixed bodies emit HEADERS with END_STREAM and no DATA, and a HEAD
-    * response never pulls its streaming body.
+    * errors from that write are post-header failures and never map to a 500. A
+    * `Body.StreamWithTrailers` response is fail-closed over HTTP/2: it answers 500 before headers
+    * with `InvalidResponse("Response trailers are not supported over HTTP/2", "RFC 9113")` and
+    * never pulls chunks or evaluates the trailer effect. HEAD responses, bodyless statuses, and
+    * empty fixed bodies emit HEADERS with END_STREAM and no DATA, and a HEAD response never pulls
+    * its streaming body.
     */
   private def handleH2Request(
     h2conn: H2ServerConnection,
@@ -608,9 +611,18 @@ private[server] final class NativeHttpServer(
 
       responseEffect.flatMap { response =>
         val validatedEffect: Eru[HttpError, Response[Body]] =
-          response.validate.attempt.flatMap {
-            case Result.Success(valid) => Eru.succeed(valid)
-            case Result.Failure(invalid) => errorToResponse(HttpError.InvalidResponse(invalid))
+          response.body match {
+            case _: Body.StreamWithTrailers =>
+              errorToResponse(
+                HttpError.InvalidResponse(
+                  InvalidResponse("Response trailers are not supported over HTTP/2", "RFC 9113")
+                )
+              )
+            case _ =>
+              response.validate.attempt.flatMap {
+                case Result.Success(valid) => Eru.succeed(valid)
+                case Result.Failure(invalid) => errorToResponse(HttpError.InvalidResponse(invalid))
+              }
           }
 
         validatedEffect.flatMap { validated =>
@@ -653,6 +665,13 @@ private[server] final class NativeHttpServer(
                     stream.contentLength
                   )
                   .mapError(h2ErrorToHttpError)
+
+            case _: Body.StreamWithTrailers =>
+              Eru.fail(
+                HttpError.InvalidResponse(
+                  InvalidResponse("Response trailers are not supported over HTTP/2", "RFC 9113")
+                )
+              )
           }
         }
       }
@@ -970,6 +989,7 @@ private[server] final class NativeHttpServer(
             // the connection for those requests without changing bodyless keep-alive behavior.
             val hasRequestBodyStream = decorated.body match {
               case _: Body.Stream => true
+              case _: Body.StreamWithTrailers => true
               case _ => false
             }
             send429Response(channel, writeBuffer, retryAfter, forceClose = hasRequestBodyStream)
@@ -1222,6 +1242,8 @@ private[server] final class NativeHttpServer(
       case binary: Body.Binary => BodyFraming.Fixed(binary.value.length.toLong)
       case Body.Stream(_, Some(length), _) => BodyFraming.Fixed(length)
       case Body.Stream(_, None, _) => BodyFraming.Chunked
+      case Body.StreamWithTrailers(_, Some(length), _, _) => BodyFraming.Fixed(length)
+      case Body.StreamWithTrailers(_, None, _, _) => BodyFraming.Chunked
     }
 
   private def invalidResponse(reason: String, rfc: String): HttpError =
@@ -1236,18 +1258,36 @@ private[server] final class NativeHttpServer(
     * The body is the framing source. Fixed bodies (`Body.Empty`, `Body.Text`, `Body.Binary`, and
     * `Body.Stream` with a declared content length) require a matching `Content-Length`;
     * `Body.Stream` without a declared content length requires `Transfer-Encoding: chunked`.
-    * Explicit framing headers are rejected before writing when both fields are present, when a
-    * field is duplicated, when `Content-Length` is not a non-negative decimal integer or does not
-    * match a fixed body or appears on a stream without a declared length, or when
-    * `Transfer-Encoding` is not exactly `chunked` or appears on a fixed-length body.
+    * `Body.StreamWithTrailers` requires chunked framing: a declared `contentLength` or an explicit
+    * `Content-Length` header is rejected before headers with the trailer framing error, and
+    * otherwise `Transfer-Encoding: chunked` is required and generated when missing. Explicit
+    * framing headers are rejected before writing when both fields are present, when a field is
+    * duplicated, when `Content-Length` is not a non-negative decimal integer or does not match a
+    * fixed body or appears on a stream without a declared length, or when `Transfer-Encoding` is
+    * not exactly `chunked` or appears on a fixed-length body.
     */
   private def prepareFraming(response: Response[Body]): Eru[HttpError, Response[Body]] = {
     val framing = bodyFraming(response.body)
     val contentLengths = response.headers.get(HeaderNames.ContentLength).getOrElse(Nil)
     val transferEncodings = response.headers.get(HeaderNames.TransferEncoding).getOrElse(Nil)
+    val isTrailerBody = response.body match {
+      case _: Body.StreamWithTrailers => true
+      case _ => false
+    }
+    val trailerDeclaredLength = response.body match {
+      case Body.StreamWithTrailers(_, Some(_), _, _) => true
+      case _ => false
+    }
 
     val preparedHeaders: Eru[HttpError, Headers] =
-      if contentLengths.nonEmpty && transferEncodings.nonEmpty then
+      if isTrailerBody && (trailerDeclaredLength || contentLengths.nonEmpty) then
+        Eru.fail(
+          invalidResponse(
+            "Response trailers require chunked transfer coding",
+            "RFC 9112 Section 7.1.2"
+          )
+        )
+      else if contentLengths.nonEmpty && transferEncodings.nonEmpty then
         Eru.fail(
           invalidResponse(
             "Content-Length and Transfer-Encoding headers are mutually exclusive",

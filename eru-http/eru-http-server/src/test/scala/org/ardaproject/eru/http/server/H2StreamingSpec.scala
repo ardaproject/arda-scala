@@ -293,6 +293,26 @@ class H2StreamingSpec extends FunSuite {
     }
   }
 
+  test("Body.StreamWithTrailers over HTTP/2 yields 500 before headers and emits no trailers") {
+    val pulls = Ref.make(0).assertSuccess
+    val trailerEvaluations = Ref.make(0).assertSuccess
+    val stream = ChunkStream.eval(pulls.update(_ + 1).map(_ => ChunkStream.fromString("hello")))
+    val trailers = trailerEvaluations.update(_ + 1).map(_ => List("X-Trailer" -> "value"))
+    val handler: RequestHandler =
+      _ => Eru.succeed(Response.ok(Body.StreamWithTrailers(Eru.succeed(stream), None, None, trailers)))
+
+    val frames = performRaw(handler)
+    assertEquals(stream1Status(frames), Some("500"), s"frames: ${describe(frames)}")
+    assertEquals(dataText(frames, 1), "Internal Server Error")
+    assertEquals(pulls.get.assertSuccess, 0, "rejected trailer body must not pull chunks")
+    assertEquals(trailerEvaluations.get.assertSuccess, 0, "rejected trailer body must not evaluate trailers")
+    assertEquals(
+      frames.count(f => f.streamId == 1 && f.frameType == FrameHeaders),
+      1,
+      s"rejected trailer body must send only the 500 HEADERS; frames: ${describe(frames)}"
+    )
+  }
+
   test("pre-header handler failure and invalid response keep the 500 mapping") {
     val failing: RequestHandler =
       _ => Eru.fail(HttpError.InvalidResponse(InvalidResponse("handler failure", "RFC 9110")))

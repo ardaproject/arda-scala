@@ -31,6 +31,7 @@ class QueryMethodSpec extends FunSuite {
     case t: Body.Text => Eru.succeed(t.bytes.asString(Charset.UTF8))
     case Body.Binary(bytes, _) => Eru.succeed(bytes.asString(Charset.UTF8))
     case s: Body.Stream => s.chunks.flatMap(cs => cs.toBytes).map(_.asString(Charset.UTF8))
+    case s: Body.StreamWithTrailers => s.toBytes.map(_.asString(Charset.UTF8))
   }
 
   private def echoHandler: RequestHandler = req =>

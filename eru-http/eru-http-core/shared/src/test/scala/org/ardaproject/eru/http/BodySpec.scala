@@ -461,4 +461,54 @@ class BodySpec extends FunSuite {
     val body2 = Body.Text("")
     assert(decoder.decode(body2).isFailure)
   }
+
+  test("Body.Stream keeps its three-field construction and pattern match") {
+    val stream = Body.Stream(Eru.succeed(ChunkStream.fromString("abc")), Some(3L), Some(MediaType.textPlain))
+    val matched = stream match {
+      case Body.Stream(chunks, contentLength, mediaType) => (chunks, contentLength, mediaType)
+    }
+    assertEquals(matched._2, Some(3L))
+    assertEquals(matched._3, Some(MediaType.textPlain))
+    assertEquals(stream.toBytes.assertSuccess.asString(Charset.UTF8), "abc")
+
+    val defaulted = Body.Stream(Eru.succeed(ChunkStream.empty))
+    assertEquals(defaulted.contentLength, None)
+    assertEquals(defaulted.mediaType, None)
+    assert(!defaulted.isEmpty)
+  }
+
+  test("Body.StreamWithTrailers carries chunks, metadata, and trailer production") {
+    val trailers = Eru.succeed(List("X-Checksum" -> "abc"))
+    val body = Body.streamWithTrailers(
+      Eru.succeed(ChunkStream.fromString("hello")),
+      trailers,
+      mediaType = Some(MediaType.textPlain)
+    )
+
+    body match {
+      case Body.StreamWithTrailers(chunks, contentLength, mediaType, trailerFields) =>
+        assertEquals(contentLength, None)
+        assertEquals(mediaType, Some(MediaType.textPlain))
+        assertEquals(chunks.assertSuccess.toBytes.assertSuccess.asString(Charset.UTF8), "hello")
+        assertEquals(trailerFields.assertSuccess, List("X-Checksum" -> "abc"))
+      case other => fail(s"expected Body.StreamWithTrailers, got $other")
+    }
+    assert(!body.isEmpty)
+    assertEquals(body.contentLength, None)
+    assertEquals(BodyDecoder[String].decode(body).assertSuccess, "hello")
+  }
+
+  test("Response.sse and withSSE still build Body.Stream without trailers") {
+    val stream = ChunkStream.fromString("data: hi\n\n")
+    val sse = Response.sse(stream).assertSuccess
+    val withSse = Response.ok(Body.Empty).withSSE(stream).assertSuccess
+    List(sse, withSse).foreach { response =>
+      response.body match {
+        case Body.Stream(_, contentLength, mediaType) =>
+          assertEquals(contentLength, None)
+          assertEquals(mediaType, Some(MediaType.textEventStream))
+        case other => fail(s"expected Body.Stream, got $other")
+      }
+    }
+  }
 }

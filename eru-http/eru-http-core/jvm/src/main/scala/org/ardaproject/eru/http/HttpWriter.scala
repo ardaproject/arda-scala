@@ -276,17 +276,36 @@ object HttpWriter {
           case None =>
             writeChunkedStream(channel, chunks)
         }
+
+      case Body.StreamWithTrailers(chunks, contentLength, _, trailers) =>
+        contentLength match {
+          case Some(_) =>
+            Eru.fail(
+              HttpError.InvalidResponse(
+                InvalidResponse(
+                  "Response trailers require chunked transfer coding",
+                  "RFC 9112 Section 7.1.2"
+                )
+              )
+            )
+          case None =>
+            writeChunkedStream(channel, chunks, Some(trailers))
+        }
     }
   }
 
   /** Write streaming body with chunked transfer encoding.
     *
     * Uses HTTP/1.1 chunked encoding: each chunk is prefixed with its size in hex, followed by CRLF,
-    * then the chunk data, then CRLF. Final chunk is "0\r\n\r\n".
+    * then the chunk data, then CRLF. Final chunk is "0\r\n\r\n", or when trailers are present,
+    * "0\r\n" followed by the validated trailer field lines and a terminating CRLF (RFC 9112 Section
+    * 7.1.2). Trailer fields are produced and validated before the final zero chunk is written, so a
+    * failed producer or invalid/oversized trailer section leaves no partial trailer bytes.
     */
   private def writeChunkedStream(
     channel: WritableByteChannel,
-    chunks: Eru[Nothing, ChunkStream]
+    chunks: Eru[Nothing, ChunkStream],
+    trailers: Option[Eru[HttpError, List[(String, String)]]] = None
   ): Eru[HttpError, Unit] = {
     chunks.flatMap { stream =>
       def writeChunks(s: ChunkStream): Eru[HttpError, Unit] = {
@@ -304,16 +323,51 @@ object HttpWriter {
             writeChunks(nextStream)
 
           case None =>
-            Eru.effect {
-              writeAll(channel, ByteBuffer.wrap(s"0$CRLF$CRLF".getBytes(StandardCharsets.UTF_8)))
-            }.mapError { case e: Exception =>
-              HttpError.NetworkError(s"Error writing final chunk: ${e.getMessage}", Some(e))
+            trailers match {
+              case None =>
+                Eru.effect {
+                  writeAll(channel, ByteBuffer.wrap(s"0$CRLF$CRLF".getBytes(StandardCharsets.UTF_8)))
+                }.mapError { case e: Exception =>
+                  HttpError.NetworkError(s"Error writing final chunk: ${e.getMessage}", Some(e))
+                }
+              case Some(trailerEffect) =>
+                writeTrailerSection(channel, trailerEffect)
             }
         }
       }
       writeChunks(stream)
     }
   }
+
+  /** Evaluate, validate, and write the chunked trailer section after a clean chunk-stream end. */
+  private def writeTrailerSection(
+    channel: WritableByteChannel,
+    trailerEffect: Eru[HttpError, List[(String, String)]]
+  ): Eru[HttpError, Unit] =
+    trailerEffect.attempt.flatMap {
+      case Result.Failure(error) => Eru.fail(error)
+      case Result.Success(fields) =>
+        Trailers.validate(fields, TrailerLimits.default) match {
+          case Left(violation) =>
+            Eru.fail(HttpError.InvalidResponse(InvalidResponse(violation.reason, violation.rfc)))
+          case Right(valid) =>
+            Eru.effect {
+              val builder = new StringBuilder
+              builder.append("0").append(CRLF)
+              valid.foreach { case (name, value) =>
+                builder.append(name).append(COLON).append(value).append(CRLF)
+              }
+              builder.append(CRLF)
+              val text = builder.toString
+              val buffer = ByteBuffer.allocate(text.length * 3 + 16)
+              writeString(buffer, text)
+              buffer.flip()
+              writeAll(channel, buffer)
+            }.mapError { case e: Exception =>
+              HttpError.NetworkError(s"Error writing trailer section: ${e.getMessage}", Some(e))
+            }
+        }
+    }
 
   /** Write streaming body with fixed content length.
     *

@@ -150,6 +150,7 @@ object TestHttpServer {
           case Body.Text(text, _, _) => Eru.succeed(text)
           case Body.Binary(value, _) => Eru.succeed(value.asString(Charset.UTF8))
           case Body.Stream(_, _, _) => Eru.succeed("")
+          case Body.StreamWithTrailers(_, _, _, _) => Eru.succeed("")
         }
 
         headersJson = req.headers.toList.map { case (name, value) =>

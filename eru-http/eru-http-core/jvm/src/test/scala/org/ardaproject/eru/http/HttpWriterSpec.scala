@@ -215,4 +215,117 @@ class HttpWriterSpec extends FunSuite {
       }
     }
   }
+
+  private def writeResponseBody(body: Body): (String, Option[HttpError]) = {
+    val response = Response.ok(body)
+    writeVia((channel, resp: Response[Body]) => HttpWriter.writeResponse(channel, resp), response)
+  }
+
+  private def writeResponseBodyBuffered(body: Body): (String, Option[HttpError]) = {
+    val response = Response.ok(body)
+    writeVia(
+      (channel, resp: Response[Body]) => HttpWriter.writeResponseWithBuffer(channel, resp, ByteBuffer.allocate(8192)),
+      response
+    )
+  }
+
+  test("chunked response with trailers writes the trailer section after the final zero chunk") {
+    val body = Body.StreamWithTrailers(
+      Eru.succeed(ChunkStream.fromString("hello")),
+      None,
+      None,
+      Eru.succeed(List("X-Checksum" -> "abc", "X-Trace" -> "1"))
+    )
+    val expected = "5\r\nhello\r\n0\r\nX-Checksum: abc\r\nX-Trace: 1\r\n\r\n"
+
+    val (plain, plainError) = writeResponseBody(body)
+    val (buffered, bufferedError) = writeResponseBodyBuffered(body)
+    assertEquals(plain, expected)
+    assertEquals(buffered, expected)
+    assertEquals(plainError, None)
+    assertEquals(bufferedError, None)
+  }
+
+  test("empty chunked response with trailers writes the trailer section") {
+    val body = Body.StreamWithTrailers(
+      Eru.succeed(ChunkStream.empty),
+      None,
+      None,
+      Eru.succeed(List("X-Checksum" -> "abc"))
+    )
+    val (emitted, error) = writeResponseBody(body)
+    assertEquals(emitted, "0\r\nX-Checksum: abc\r\n\r\n")
+    assertEquals(error, None)
+  }
+
+  test("trailer producer failure fails before the final zero chunk") {
+    val body = Body.StreamWithTrailers(
+      Eru.succeed(ChunkStream.fromString("hello")),
+      None,
+      None,
+      Eru.fail(HttpError.NetworkError("trailer producer failed", None))
+    )
+    val (emitted, error) = writeResponseBody(body)
+    assertEquals(emitted, "5\r\nhello\r\n")
+    assertEquals(error, Some(HttpError.NetworkError("trailer producer failed", None)))
+  }
+
+  test("invalid trailer fields fail with InvalidResponse before the final zero chunk") {
+    val body = Body.StreamWithTrailers(
+      Eru.succeed(ChunkStream.fromString("hello")),
+      None,
+      None,
+      Eru.succeed(List("Content-Length" -> "5"))
+    )
+    val (emitted, error) = writeResponseBody(body)
+    assertEquals(emitted, "5\r\nhello\r\n")
+    error match {
+      case Some(HttpError.InvalidResponse(invalid)) =>
+        assertEquals(invalid.reason, "Trailer field 'content-length' is forbidden in the trailer section")
+        assertEquals(invalid.rfc, "RFC 9112 Section 7.1.3")
+      case other => fail(s"expected InvalidResponse, got $other")
+    }
+  }
+
+  test("oversized trailer fields fail with InvalidResponse before the final zero chunk") {
+    val body = Body.StreamWithTrailers(
+      Eru.succeed(ChunkStream.fromString("hello")),
+      None,
+      None,
+      Eru.succeed(List("X" -> ("a" * 8160)))
+    )
+    val (emitted, error) = writeResponseBody(body)
+    assertEquals(emitted, "5\r\nhello\r\n")
+    error match {
+      case Some(HttpError.InvalidResponse(invalid)) =>
+        assertEquals(invalid.reason, "Chunked trailer section exceeds 8192 bytes")
+        assertEquals(invalid.rfc, "RFC 9112 Section 7.1.2")
+      case other => fail(s"expected InvalidResponse, got $other")
+    }
+  }
+
+  test("fixed-length trailer body is rejected without writing body or trailers") {
+    var chunkPulled = false
+    var trailerEvaluated = false
+    val chunks = ChunkStream.eval(Eru.effectTotal {
+      chunkPulled = true
+      ChunkStream.fromString("hello")
+    })
+    val trailers = Eru.effectTotal {
+      trailerEvaluated = true
+      List("X-Checksum" -> "abc")
+    }
+    val body = Body.StreamWithTrailers(Eru.succeed(chunks), Some(5L), None, trailers)
+
+    val (emitted, error) = writeResponseBody(body)
+    assertEquals(emitted, "")
+    assert(!chunkPulled, "fixed-length trailer body must not pull chunks")
+    assert(!trailerEvaluated, "fixed-length trailer body must not evaluate trailers")
+    error match {
+      case Some(HttpError.InvalidResponse(invalid)) =>
+        assertEquals(invalid.reason, "Response trailers require chunked transfer coding")
+        assertEquals(invalid.rfc, "RFC 9112 Section 7.1.2")
+      case other => fail(s"expected InvalidResponse, got $other")
+    }
+  }
 }
