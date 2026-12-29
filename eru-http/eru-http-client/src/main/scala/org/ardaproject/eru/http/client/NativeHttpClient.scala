@@ -1034,6 +1034,7 @@ private[client] final class NativeHttpClient(
         else
           for {
             encodings <- contentEncodingList(response.headers)
+            _ <- enforceContentEncodingStageLimit(encodings)
             result <-
               if encodings.isEmpty then
                 for {
@@ -1396,8 +1397,10 @@ private[client] final class NativeHttpClient(
   /** Automatically decompress a response body from its ordered Content-Encoding list.
     *
     * Codings are collected from every `Content-Encoding` field value in received order (RFC 9110
-    * Section 5.3) and decoded in reverse applied order (RFC 9110 Section 8.4.1). `Identity` entries
-    * are no-ops. Any `Compress`, custom, or runtime-unavailable `Brotli` coding fails with
+    * Section 5.3) and decoded in reverse applied order (RFC 9110 Section 8.4.1). A combined list
+    * with more than `maxContentEncodingStages` entries fails with `HttpError.ProtocolError` before
+    * any unsupported-coding check or decompressor creation. `Identity` entries are no-ops. Any
+    * `Compress`, custom, or runtime-unavailable `Brotli` coding fails with
     * `HttpError.UnsupportedContentEncoding` naming the first unsupported coding before the body is
     * delivered. Each decode step is bounded by `maxDecompressedBytes`. `Content-Encoding` is
     * removed only after the full list decodes; for `Body.Text` and `Body.Binary` a present
@@ -1406,51 +1409,66 @@ private[client] final class NativeHttpClient(
     */
   private def decompressResponse(response: Response[Body]): Eru[HttpError, Response[Body]] =
     contentEncodingList(response.headers).flatMap { encodings =>
-      if encodings.isEmpty then Eru.succeed(response)
-      else
-        unsupportedContentEncoding(encodings) match {
-          case Some(coding) => Eru.fail(HttpError.UnsupportedContentEncoding(coding.value))
-          case None =>
-            val decodedHeaders = response.headers.remove(HeaderNames.ContentEncoding)
-            response.body match {
-              case Body.Empty =>
-                Eru.succeed(response.copy(headers = decodedHeaders))
+      enforceContentEncodingStageLimit(encodings).flatMap { _ =>
+        if encodings.isEmpty then Eru.succeed(response)
+        else
+          unsupportedContentEncoding(encodings) match {
+            case Some(coding) => Eru.fail(HttpError.UnsupportedContentEncoding(coding.value))
+            case None =>
+              val decodedHeaders = response.headers.remove(HeaderNames.ContentEncoding)
+              response.body match {
+                case Body.Empty =>
+                  Eru.succeed(response.copy(headers = decodedHeaders))
 
-              case Body.Text(text, mediaType, charset) =>
-                val bytes = Bytes.fromString(text, charset)
-                decompressBytesList(bytes, encodings).flatMap { decompressed =>
-                  val decompressedText = decompressed.asString(charset)
-                  updateContentLengthIfPresent(response.headers, decodedHeaders, decompressed.length).map { headers =>
-                    response.copy(
-                      headers = headers,
-                      body = Body.Text(decompressedText, mediaType, charset)
-                    )
+                case Body.Text(text, mediaType, charset) =>
+                  val bytes = Bytes.fromString(text, charset)
+                  decompressBytesList(bytes, encodings).flatMap { decompressed =>
+                    val decompressedText = decompressed.asString(charset)
+                    updateContentLengthIfPresent(response.headers, decodedHeaders, decompressed.length).map { headers =>
+                      response.copy(
+                        headers = headers,
+                        body = Body.Text(decompressedText, mediaType, charset)
+                      )
+                    }
                   }
-                }
 
-              case Body.Binary(bytes, mediaType) =>
-                decompressBytesList(bytes, encodings).flatMap { decompressed =>
-                  updateContentLengthIfPresent(response.headers, decodedHeaders, decompressed.length).map { headers =>
-                    response.copy(
-                      headers = headers,
-                      body = Body.Binary(decompressed, mediaType)
-                    )
+                case Body.Binary(bytes, mediaType) =>
+                  decompressBytesList(bytes, encodings).flatMap { decompressed =>
+                    updateContentLengthIfPresent(response.headers, decodedHeaders, decompressed.length).map { headers =>
+                      response.copy(
+                        headers = headers,
+                        body = Body.Binary(decompressed, mediaType)
+                      )
+                    }
                   }
-                }
 
-              case Body.Stream(chunks, _, mediaType) =>
-                chunks.flatMap { stream =>
-                  decompressStreamList(stream, encodings).map { decompressedStream =>
-                    val headers = decodedHeaders.remove(HeaderNames.ContentLength)
-                    response.copy(
-                      headers = headers,
-                      body = Body.Stream(Eru.succeed(decompressedStream), None, mediaType)
-                    )
+                case Body.Stream(chunks, _, mediaType) =>
+                  chunks.flatMap { stream =>
+                    decompressStreamList(stream, encodings).map { decompressedStream =>
+                      val headers = decodedHeaders.remove(HeaderNames.ContentLength)
+                      response.copy(
+                        headers = headers,
+                        body = Body.Stream(Eru.succeed(decompressedStream), None, mediaType)
+                      )
+                    }
                   }
-                }
-            }
-        }
+              }
+          }
+      }
     }
+
+  /** Rejects a combined `Content-Encoding` list with more entries than the configured stage cap. */
+  private def enforceContentEncodingStageLimit(
+    encodings: List[ContentEncoding]
+  ): Eru[HttpError, Unit] =
+    if encodings.size > config.maxContentEncodingStages then
+      Eru.fail(
+        HttpError.ProtocolError(
+          s"Content-Encoding list has ${encodings.size} coding stages, exceeds maxContentEncodingStages=${config.maxContentEncodingStages}",
+          "RFC 9110 Section 8.4"
+        )
+      )
+    else Eru.unit
 
   /** Parses every `Content-Encoding` field value as an ordered RFC 9110 Section 5.3 list.
     *

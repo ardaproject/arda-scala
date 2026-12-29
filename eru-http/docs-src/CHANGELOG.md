@@ -134,9 +134,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ServerSentEvent.parse`, `parseChunks`, and `parseStream`; they are not `HttpClientConfig` fields.
 - `HttpError.UnsupportedContentEncoding(coding: String)` — typed failure naming the unsupported
   `Content-Encoding` coding with the reference `RFC 9110 Section 8.4`.
+- `HttpClientConfig.maxContentEncodingStages` — trailing config field after `tlsConfig` (default 4;
+  zero or negative throws `IllegalArgumentException`) with builder
+  `withMaxContentEncodingStages(max: Int)` and scaladoc. When `automaticDecompression = true`, the
+  client counts every parsed entry in the combined `Content-Encoding` list, including `Identity`
+  and unsupported entries, before decode-order filtering; a list with more entries than this limit
+  fails with `HttpError.ProtocolError` naming the actual count and
+  `maxContentEncodingStages=<limit>` and `RFC 9110 Section 8.4` before body pull, before the
+  unsupported-coding check, and before any decompressor is created. Lists within the cap keep the
+  existing behavior; with `automaticDecompression = false` the cap is not enforced and headers and
+  body pass through unchanged.
 
 ### Changed
 
+- **`Content-Encoding` stage cap and decompression bounds** — long coding lists now fail with the
+  `maxContentEncodingStages` `ProtocolError` in both `send` and `withStreamingResponse`, including
+  lists that also contain an unsupported coding (the stage cap wins); a short list with `compress`
+  still returns `HttpError.UnsupportedContentEncoding("compress")`. `maxDecompressedBytes` remains
+  a per-stage cap: each decoding stage's output is bounded, aggregate decompressed output is bounded
+  by `maxContentEncodingStages` × `maxDecompressedBytes`, and an intermediate stage can fail while
+  the final output would be under the cap. Decompressor-chain cleanup on failure, early return,
+  callback failure, and cancellation is verified for three- and four-stage chains with connection
+  removal and bounded resource deltas (`HttpClientStreamingSpec`, `HttpClientConfigSpec`,
+  `CompressionIntegrationSpec`, and the hostile-gated `ContentEncodingHostileSpec`).
 - **SSE parser limits** — `ServerSentEvent.parse`, `parseChunks`, and `parseStream` accept a trailing
   defaulted `limits: SseParserLimits = SseParserLimits.default` parameter after `decoding`, so
   existing positional and named call sites keep compiling. Both `SseDecoding.Replace` and
