@@ -344,7 +344,7 @@ class H2ResponseHeadersSpec extends FunSuite {
     }
   }
 
-  test("Response.withSSE over HTTP/2 still fails closed with 500 and no forbidden headers") {
+  test("Response.withSSE over HTTP/2 streams 200 and filters forbidden headers") {
     val calls = new AtomicInteger(0)
     val handler: RequestHandler = _ => {
       calls.incrementAndGet(): Unit
@@ -358,24 +358,23 @@ class H2ResponseHeadersSpec extends FunSuite {
 
     val resp = performGet(handler)
 
-    assertEquals(resp.status, Some(500), s"expected 500; frames: ${describe(resp.frames)}")
+    assertEquals(resp.status, Some(200), s"expected 200; frames: ${describe(resp.frames)}")
     assertEquals(
       resp.header("content-type"),
-      Some("text/plain; charset=utf-8"),
+      Some("text/event-stream"),
       s"unexpected content-type; headers: ${resp.decodedHeaders}"
     )
-    assertEquals(
-      resp.header("content-length"),
-      Some("Internal Server Error".getBytes(UTF_8).length.toString),
-      s"content-length must match the error body; headers: ${resp.decodedHeaders}"
-    )
-    assertEquals(resp.bodyText, "Internal Server Error")
-    assert(!resp.bodyText.contains("data: hello"), s"SSE DATA reached the client: ${resp.bodyText}")
+    assertEquals(resp.header("cache-control"), Some("no-cache"))
+    assertEquals(resp.bodyText, "data: hello\n\n")
     assert(
-      !resp.regularHeaders.exists { case (name, value) =>
-        forbiddenNames.contains(name.toLowerCase(java.util.Locale.ROOT)) || value.contains("event-stream")
+      !resp.headersFrame.exists(frame => (frame.flags & FlagEndStream) != 0),
+      s"streaming HEADERS must not carry END_STREAM; frames: ${describe(resp.frames)}"
+    )
+    assert(
+      !resp.regularHeaders.exists { case (name, _) =>
+        forbiddenNames.contains(name.toLowerCase(java.util.Locale.ROOT))
       },
-      s"500 response kept forbidden or streaming headers: ${resp.decodedHeaders}"
+      s"streaming response kept forbidden headers: ${resp.decodedHeaders}"
     )
     assertEquals(calls.get(), 1, "handler must run exactly once")
   }
