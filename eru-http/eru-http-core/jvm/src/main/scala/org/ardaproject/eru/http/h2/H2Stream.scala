@@ -260,7 +260,6 @@ final class H2Stream private (
                     promise.await.eru
                       .flatMap(_ => windowWaitersRef.update(_.filterNot(_ eq promise)))
                       .map(_ => ())
-                      .ensure(windowWaitersRef.update(_.filterNot(_ eq promise)).map(_ => ()))
                   }
                 }
               }

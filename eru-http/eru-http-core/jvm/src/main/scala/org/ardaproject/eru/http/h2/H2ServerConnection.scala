@@ -217,17 +217,23 @@ final class H2ServerConnection private (
     )
   }
 
-  /** Acquire the connection write lock, run the write effect, and release the lock immediately on
-    * typed success or failure. Finalizers registered with `ensure` can defer to fiber completion in
-    * Eru, so release is explicit to keep one-frame critical sections short.
+  /** Acquire the connection write lock, run the write effect in a child fiber whose finalizer
+    * releases the permit when that child completes, and await its exit. The finalizer drains at
+    * child-fiber completion, so interruption and defects release the permit without accumulating
+    * one deferred finalizer per frame on the writer fiber.
     */
   private def withWriteLock[A](effect: => Eru[H2Error, A]): Eru[H2Error, A] =
     writeLock.acquire.eru.flatMap { _ =>
-      effect.attempt.flatMap {
-        case Result.Success(value) =>
-          writeLock.release.eru.map(_ => value)
-        case Result.Failure(error) =>
-          writeLock.release.eru.flatMap(_ => Eru.fail(error))
+      runtime.fork(effect.ensure(writeLock.release.eru)).flatMap { child =>
+        child.await.flatMap {
+          case Exit.Success(value) => Eru.succeed(value)
+          case Exit.Failure(error) => Eru.fail(error)
+          case Exit.Die(throwable) => Eru.defect(throwable)
+          case Exit.Interrupt(_, cause) =>
+            Eru.interruptibleBlocking {
+              throw new InterruptedException(cause.toString)
+            }
+        }
       }
     }
 
@@ -1228,7 +1234,7 @@ final class H2ServerConnection private (
               if state == H2StreamState.Closed || goingAway || (streamWindow > 0 && connWindow > 0) then {
                 promise.succeed(()).eru.flatMap(_ => cleanup)
               } else {
-                promise.await.eru.flatMap(_ => cleanup).ensure(cleanup)
+                promise.await.eru.flatMap(_ => cleanup)
               }
           } yield result
         }
@@ -1378,48 +1384,43 @@ final class H2ServerConnection private (
           h2log("sendChunks: done (offset >= data.length)")
           Eru.unit
         } else {
-          for {
-            streamWindow <- stream.sendWindow
-            connWindow <- connection.connectionSendWindow
-            remaining = data.length - offset
-            allowedByFlow = math.min(math.max(0, streamWindow), math.max(0, connWindow))
-            chunkSize = math.min(math.min(remaining, maxDataSize), allowedByFlow)
-            _ = h2log(
-              s"sendChunks: offset=$offset, streamWindow=$streamWindow, connWindow=$connWindow, chunkSize=$chunkSize"
-            )
-            result <-
-              if chunkSize <= 0 then {
-                h2log("sendChunks: window exhausted, waiting for window signal")
-                val waitEffect = if streamWindow <= 0 && connWindow <= 0 then {
-                  stream.waitForWindowAvailable.eru
-                } else if streamWindow <= 0 then {
-                  stream.waitForWindowAvailable.eru
+          checkStreamActive(stream).flatMap { _ =>
+            for {
+              streamWindow <- stream.sendWindow
+              connWindow <- connection.connectionSendWindow
+              remaining = data.length - offset
+              allowedByFlow = math.min(math.max(0, streamWindow), math.max(0, connWindow))
+              chunkSize = math.min(math.min(remaining, maxDataSize), allowedByFlow)
+              _ = h2log(
+                s"sendChunks: offset=$offset, streamWindow=$streamWindow, connWindow=$connWindow, chunkSize=$chunkSize"
+              )
+              result <-
+                if chunkSize <= 0 then {
+                  h2log("sendChunks: window exhausted, waiting for window signal")
+                  waitForWriterProgress(stream).flatMap { _ =>
+                    h2log("sendChunks: window signal received, retrying")
+                    sendChunks(offset)
+                  }
                 } else {
-                  connection.waitForConnectionWindowAvailable.eru
-                }
-                waitEffect.flatMap { _ =>
-                  h2log("sendChunks: window signal received, retrying")
-                  sendChunks(offset)
-                }
-              } else {
-                val isLast = offset + chunkSize >= data.length
-                val chunk = java.util.Arrays.copyOfRange(data, offset, offset + chunkSize)
-                h2log(s"sendChunks: sending $chunkSize bytes, isLast=$isLast")
+                  val isLast = offset + chunkSize >= data.length
+                  val chunk = java.util.Arrays.copyOfRange(data, offset, offset + chunkSize)
+                  h2log(s"sendChunks: sending $chunkSize bytes, isLast=$isLast")
 
-                reserveSendWindows(stream, chunkSize).flatMap { reserved =>
-                  if !reserved then sendChunks(offset)
-                  else {
-                    val dataFrame = H2FrameCodec.dataFrame(stream.streamId, chunk, endStream = isLast && endStream)
-                    writeFrame(dataFrame).flatMap { _ =>
-                      h2log("sendChunks: DATA frame sent")
-                      stream.sendData(isLast && endStream).flatMap { _ =>
-                        sendChunks(offset + chunkSize)
+                  reserveSendWindows(stream, chunkSize).flatMap { reserved =>
+                    if !reserved then sendChunks(offset)
+                    else {
+                      val dataFrame = H2FrameCodec.dataFrame(stream.streamId, chunk, endStream = isLast && endStream)
+                      writeFrame(dataFrame).flatMap { _ =>
+                        h2log("sendChunks: DATA frame sent")
+                        stream.sendData(isLast && endStream).flatMap { _ =>
+                          sendChunks(offset + chunkSize)
+                        }
                       }
                     }
                   }
                 }
-              }
-          } yield result
+            } yield result
+          }
         }
       }
 

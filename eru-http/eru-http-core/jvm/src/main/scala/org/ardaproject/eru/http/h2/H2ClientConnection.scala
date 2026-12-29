@@ -30,7 +30,8 @@ import org.ardaproject.eru.http.{Bytes, ChunkStream, HttpError}
   */
 final class H2ClientConnection private (
   channel: WritableByteChannel & ReadableByteChannel,
-  val connection: H2Connection
+  val connection: H2Connection,
+  private val runtime: EruRuntime
 ) {
 
   /** Read buffer for incoming frames (large enough for max frame + header). */
@@ -316,13 +317,65 @@ final class H2ClientConnection private (
     }
   }
 
+  /** Check that the stream still exists and is not Closed, then that the connection is not going
+    * away. Peer reset wins over GOAWAY when both are observed.
+    */
+  private def checkStreamActive(stream: H2Stream): Eru[H2Error, Unit] = {
+    val streamId = stream.streamId
+    connection.getStream(streamId).flatMap {
+      case None =>
+        Eru.fail(H2Error.StreamError(streamId, H2ErrorCode.Cancel, Some("stream reset by peer")))
+      case Some(current) =>
+        current.state.flatMap { state =>
+          if state == H2StreamState.Closed then {
+            Eru.fail(H2Error.StreamError(streamId, H2ErrorCode.Cancel, Some("stream reset by peer")))
+          } else {
+            connection.isGoingAway.flatMap { goingAway =>
+              if goingAway then {
+                connection.goawayErrorCode.flatMap { code =>
+                  Eru.fail(H2Error.ConnectionError(code, Some("connection going away")))
+                }
+              } else {
+                Eru.unit
+              }
+            }
+          }
+        }
+    }
+  }
+
+  /** Wait until both stream and connection send windows are positive, the stream closes, or the
+    * connection is going away. Registers one promise on both waiter lists and re-checks after
+    * registration so a concurrent wakeup (including GOAWAY) is not lost.
+    */
+  private def waitForWriterProgress(stream: H2Stream): Eru[H2Error, Unit] = {
+    Promise.make[Nothing, Unit](using runtime).flatMap { promise =>
+      stream.addWindowWaiter(promise).flatMap { _ =>
+        connection.addConnectionWindowWaiter(promise).flatMap { _ =>
+          val cleanup =
+            stream.removeWindowWaiter(promise).flatMap(_ => connection.removeConnectionWindowWaiter(promise))
+          for {
+            state <- stream.state
+            streamWindow <- stream.sendWindow
+            connWindow <- connection.connectionSendWindow
+            goingAway <- connection.isGoingAway
+            result <-
+              if state == H2StreamState.Closed || goingAway || (streamWindow > 0 && connWindow > 0) then {
+                promise.succeed(()).eru.flatMap(_ => cleanup)
+              } else {
+                promise.await.eru.flatMap(_ => cleanup)
+              }
+          } yield result
+        }
+      }
+    }
+  }
+
   /** Send DATA frames for request body.
     *
     * Implements flow control per RFC 9113 Section 5.2. When the flow control window is exhausted,
     * waits for WINDOW_UPDATE frames to replenish it before continuing. This requires the caller to
-    * ensure frames are being read concurrently (via receiveResponse) to process WINDOW_UPDATE. When
-    * both windows are exhausted, the wait uses the stream window as primary since it is per-stream
-    * and more likely to be the bottleneck.
+    * ensure frames are being read concurrently (via receiveResponse) to process WINDOW_UPDATE.
     *
     * @param stream
     *   the stream to send on
@@ -341,40 +394,35 @@ final class H2ClientConnection private (
         if offset >= data.length then {
           Eru.succeed(stream.streamId)
         } else {
-          for {
-            streamWindow <- stream.sendWindow
-            connWindow <- connection.connectionSendWindow
-            remaining = data.length - offset
-            allowedByFlow = math.min(math.max(0, streamWindow), math.max(0, connWindow))
-            chunkSize = math.min(math.min(remaining, maxDataSize), allowedByFlow)
-            result <-
-              if chunkSize == 0 then {
-                val waitEffect = if streamWindow <= 0 && connWindow <= 0 then {
-                  stream.waitForWindowAvailable.eru
-                } else if streamWindow <= 0 then {
-                  stream.waitForWindowAvailable.eru
+          checkStreamActive(stream).flatMap { _ =>
+            for {
+              streamWindow <- stream.sendWindow
+              connWindow <- connection.connectionSendWindow
+              remaining = data.length - offset
+              allowedByFlow = math.min(math.max(0, streamWindow), math.max(0, connWindow))
+              chunkSize = math.min(math.min(remaining, maxDataSize), allowedByFlow)
+              result <-
+                if chunkSize == 0 then {
+                  waitForWriterProgress(stream).flatMap { _ =>
+                    sendChunks(offset)
+                  }
                 } else {
-                  connection.waitForConnectionWindowAvailable.eru
-                }
-                waitEffect.flatMap { _ =>
-                  sendChunks(offset)
-                }
-              } else {
-                val isLast = offset + chunkSize >= data.length
-                val chunk = java.util.Arrays.copyOfRange(data, offset, offset + chunkSize)
+                  val isLast = offset + chunkSize >= data.length
+                  val chunk = java.util.Arrays.copyOfRange(data, offset, offset + chunkSize)
 
-                connection.consumeConnectionSendWindow(chunkSize).flatMap { _ =>
-                  stream.consumeSendWindow(chunkSize).flatMap { _ =>
-                    val dataFrame = H2FrameCodec.dataFrame(stream.streamId, chunk, endStream = isLast && endStream)
-                    writeFrame(dataFrame).flatMap { _ =>
-                      stream.sendData(isLast && endStream).flatMap { _ =>
-                        sendChunks(offset + chunkSize)
+                  connection.consumeConnectionSendWindow(chunkSize).flatMap { _ =>
+                    stream.consumeSendWindow(chunkSize).flatMap { _ =>
+                      val dataFrame = H2FrameCodec.dataFrame(stream.streamId, chunk, endStream = isLast && endStream)
+                      writeFrame(dataFrame).flatMap { _ =>
+                        stream.sendData(isLast && endStream).flatMap { _ =>
+                          sendChunks(offset + chunkSize)
+                        }
                       }
                     }
                   }
                 }
-              }
-          } yield result
+            } yield result
+          }
         }
       }
 
@@ -1036,9 +1084,9 @@ object H2ClientConnection {
   def apply(
     channel: WritableByteChannel & ReadableByteChannel,
     localSettings: H2Settings = defaultLocalSettings
-  )(using EruRuntime): Eru[Nothing, H2ClientConnection] = {
+  )(using runtime: EruRuntime): Eru[Nothing, H2ClientConnection] = {
     H2Connection.client(localSettings.withEnablePush(false)).map { connection =>
-      new H2ClientConnection(channel, connection)
+      new H2ClientConnection(channel, connection, runtime)
     }
   }
 

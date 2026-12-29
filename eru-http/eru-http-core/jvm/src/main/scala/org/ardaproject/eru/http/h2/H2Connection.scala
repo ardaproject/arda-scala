@@ -424,7 +424,6 @@ final class H2Connection private (
                     promise.await.eru
                       .flatMap(_ => connectionWindowWaitersRef.update(_.filterNot(_ eq promise)))
                       .map(_ => ())
-                      .ensure(connectionWindowWaitersRef.update(_.filterNot(_ eq promise)).map(_ => ()))
                   }
                 }
               }

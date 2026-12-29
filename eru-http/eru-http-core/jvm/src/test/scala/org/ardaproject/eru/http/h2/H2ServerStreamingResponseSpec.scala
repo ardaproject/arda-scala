@@ -91,6 +91,9 @@ class H2ServerStreamingResponseSpec extends FunSuite {
     assert(condition, s"condition not reached within ${timeoutMillis}ms")
   }
 
+  private def dataBytesWritten(channel: TestChannel): Int =
+    parseFrames(channel.writtenBytes).collect { case data: DataFrame => data.data.length }.sum
+
   test("streaming response sends HEADERS without END_STREAM, chunks immediately, trailing empty END_STREAM") {
     val channel = new TestChannel
     val conn = H2ServerConnection(channel).assertSuccess
@@ -508,5 +511,159 @@ class H2ServerStreamingResponseSpec extends FunSuite {
       assertEquals(payload, expected, s"stream $streamId payload mismatch")
     }
     assertEquals(conn.connection.streamCount.assertSuccess, 0)
+  }
+
+  test("streaming response respects a small stream window with incremental stream and connection updates") {
+    val channel = new TestChannel
+    val conn = H2ServerConnection(channel).assertSuccess
+    conn.connection
+      .applyPeerSettings(List(SettingsEntry(H2Frame.SettingsParam.InitialWindowSize, 8)))
+      .assertSuccess
+    val stream = registerRequest(conn, 1)
+    conn.connection.consumeConnectionSendWindow(65535 - 3).assertSuccess
+
+    val body = Array.tabulate[Byte](64)(i => ('a' + (i % 26)).toByte)
+    val fiber = runtime
+      .fork(conn.sendStreamingResponse(1, 200, Nil, ChunkStream.fromBytes(Bytes.fromArray(body))))
+      .assertSuccess
+
+    val deadline = System.nanoTime() + 4_000_000_000L
+    var replenishments = 0
+    while dataBytesWritten(channel) < body.length && System.nanoTime() < deadline do {
+      if stream.sendWindow.assertSuccess <= 0 then {
+        stream.replenishSendWindow(8).assertSuccess
+        replenishments += 1
+      }
+      if conn.connection.connectionSendWindow.assertSuccess <= 0 then {
+        conn.connection.replenishConnectionSendWindow(8).assertSuccess
+        replenishments += 1
+      }
+      Thread.sleep(1L)
+    }
+
+    awaitExit(fiber, Duration.ofSeconds(5)) match {
+      case Exit.Success(()) => ()
+      case other => fail(s"streaming response did not complete under limited windows: $other")
+    }
+
+    val frames = parseFrames(channel.writtenBytes)
+    val dataFrames = frames.collect { case data: DataFrame => data }
+    assert(dataFrames.nonEmpty, "streaming response emitted no DATA")
+    assertEquals(dataFrames.head.data.length, 3, "first DATA frame must respect the initial 3-byte connection credit")
+    assert(
+      dataFrames.forall(_.data.length <= 8),
+      s"DATA frame exceeded stream credit: ${dataFrames.map(_.data.length)}"
+    )
+    assertEquals(dataFrames.map(_.data.length).sum, body.length)
+    assertEquals(
+      dataFrames.map(frame => new String(frame.data, "UTF-8")).mkString,
+      new String(body, "UTF-8")
+    )
+    assertEquals(dataFrames.count(_.isEndStream), 1, "expected exactly one terminal END_STREAM")
+    assert(replenishments > 0, "test did not exercise window replenishment")
+    assertEquals(conn.connection.streamCount.assertSuccess, 0)
+  }
+
+  test("HEADERS and CONTINUATION frames stay contiguous under concurrent DATA writes on a short-write channel") {
+    val channel = new ShortWriteYieldingChannel(maxPerWrite = 64, delayMillis = 1L)
+    val conn = H2ServerConnection(channel).assertSuccess
+    registerRequest(conn, 1)
+    registerRequest(conn, 3)
+    val largeValue = "~" * (24 * 1024)
+
+    val headerFiber = runtime
+      .fork(
+        conn.sendStreamingResponse(1, 200, List(("x-large", largeValue)), ChunkStream.fromString("one"))
+      )
+      .assertSuccess
+    waitUntil(3000, channel.writtenBytes.nonEmpty)
+    val dataFiber = runtime
+      .fork(
+        conn.sendStreamingResponse(3, 200, Nil, ChunkStream.fromString("B" * 4096))
+      )
+      .assertSuccess
+
+    awaitExit(headerFiber, Duration.ofSeconds(10)) match {
+      case Exit.Success(()) => ()
+      case other => fail(s"header stream did not complete cleanly: $other")
+    }
+    awaitExit(dataFiber, Duration.ofSeconds(10)) match {
+      case Exit.Success(()) => ()
+      case other => fail(s"data stream did not complete cleanly: $other")
+    }
+
+    val frames = parseFrames(channel.writtenBytes)
+    var openHeaderStream: Option[Int] = None
+    var sawSplitHeaderBlock = false
+    frames.foreach {
+      case headers: HeadersFrame if !headers.isEndHeaders =>
+        assert(openHeaderStream.isEmpty, s"HEADERS before END_HEADERS on stream $openHeaderStream")
+        openHeaderStream = Some(headers.streamId)
+        sawSplitHeaderBlock = true
+      case cont: ContinuationFrame =>
+        assertEquals(openHeaderStream, Some(cont.streamId), s"CONTINUATION outside its header block: $cont")
+        if cont.isEndHeaders then openHeaderStream = None
+      case other =>
+        assert(openHeaderStream.isEmpty, s"frame interleaved between HEADERS and CONTINUATION: $other")
+    }
+    assert(openHeaderStream.isEmpty, s"unterminated header block on stream $openHeaderStream")
+    assert(sawSplitHeaderBlock, "test did not produce a split HEADERS/CONTINUATION block")
+
+    val stream1Payload = frames.collect { case data: DataFrame if data.streamId == 1 => data.data }
+      .map(bytes => new String(bytes, "UTF-8"))
+      .mkString
+    val stream3Payload = frames.collect { case data: DataFrame if data.streamId == 3 => data.data }
+      .map(bytes => new String(bytes, "UTF-8"))
+      .mkString
+    assertEquals(stream1Payload, "one")
+    assertEquals(stream3Payload, "B" * 4096)
+    assertEquals(conn.connection.streamCount.assertSuccess, 0)
+  }
+
+  test("sendStreamingResponse fails with ProtocolError StreamError for an unknown stream") {
+    val channel = new TestChannel
+    val conn = H2ServerConnection(channel).assertSuccess
+
+    conn.sendStreamingResponse(1, 200, Nil, ChunkStream.empty).attempt.unsafeRunSync() match {
+      case Result.Failure(H2Error.StreamError(1, H2ErrorCode.ProtocolError, Some(message))) =>
+        assert(message.contains("Unknown stream 1"), message)
+      case other => fail(s"expected ProtocolError StreamError for unknown stream, got $other")
+    }
+    assert(channel.writtenBytes.isEmpty, "unknown stream must not write frames")
+  }
+
+  test("sendStreamingResponse on a closed stream removes the stream, writes no frames, and returns unit") {
+    val channel = new TestChannel
+    val conn = H2ServerConnection(channel).assertSuccess
+    val stream = registerRequest(conn, 1)
+    stream.reset().assertSuccess
+
+    conn.sendStreamingResponse(1, 200, Nil, ChunkStream.empty).assertSuccess
+    assertEquals(conn.connection.streamCount.assertSuccess, 0)
+    assert(channel.writtenBytes.isEmpty, "closed stream must not write frames")
+  }
+
+  private final class ShortWriteYieldingChannel(maxPerWrite: Int, delayMillis: Long)
+      extends WritableByteChannel
+      with ReadableByteChannel {
+    private val written = scala.collection.mutable.ArrayBuffer.empty[Byte]
+    @volatile private var open = true
+
+    def writtenBytes: Array[Byte] = written.synchronized(written.toArray)
+
+    override def read(dst: ByteBuffer): Int = -1
+
+    override def write(src: ByteBuffer): Int = {
+      val count = math.min(maxPerWrite, src.remaining)
+      val bytes = new Array[Byte](count)
+      src.get(bytes)
+      written.synchronized { written ++= bytes }
+      Thread.sleep(delayMillis)
+      count
+    }
+
+    override def isOpen: Boolean = open
+
+    override def close(): Unit = { open = false }
   }
 }

@@ -5,6 +5,7 @@ import munit.FunSuite
 import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
 import java.time.Duration
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import org.ardaproject.eru.*
@@ -108,6 +109,12 @@ class H2ServerConnectionWriterSpec extends FunSuite {
     override def isOpen: Boolean = open
 
     override def close(): Unit = { open = false }
+  }
+
+  private def waitUntil(timeoutMillis: Long, condition: => Boolean): Unit = {
+    val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
+    while !condition && System.nanoTime() < deadline do Thread.sleep(2L)
+    assert(condition, s"condition not reached within ${timeoutMillis}ms")
   }
 
   private def parseStrict(bytes: Array[Byte]): List[H2ParsedFrame] = {
@@ -281,6 +288,135 @@ class H2ServerConnectionWriterSpec extends FunSuite {
     assert(!written.exists { case _: RstStreamFrame => true; case _ => false }, s"unexpected RST_STREAM: $written")
   }
 
+  test("sendResponse parked on a zero stream window fails with StreamError(Cancel) after reset and GOAWAY") {
+    val channel = new RecorderChannel
+    val conn = H2ServerConnection(channel).assertSuccess
+    val stream = conn.connection.registerPeerStream(1).assertSuccess
+    stream.receiveHeaders(endStream = true).assertSuccess
+    stream.consumeSendWindow(65535).assertSuccess
+
+    val fiber = runtime
+      .fork(conn.sendResponse(1, 200, Nil, Some("payload".getBytes("UTF-8"))))
+      .assertSuccess
+    waitUntil(3000, channel.writtenBytes.nonEmpty)
+
+    stream.reset().assertSuccess
+    conn.connection.removeStream(1).assertSuccess
+    conn.connection.receiveGoaway(1, H2ErrorCode.EnhanceYourCalm).assertSuccess
+
+    fiber.await.timeout(Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+      case Result.Success(Exit.Failure(H2Error.StreamError(1, H2ErrorCode.Cancel, Some("stream reset by peer")))) => ()
+      case Result.Success(other) => fail(s"expected StreamError(Cancel) after peer reset, got $other")
+      case Result.Failure(error) =>
+        fail(s"sendResponse did not terminate within 2s after reset and GOAWAY: $error")
+    }
+  }
+
+  test("sendResponse parked on a zero stream window fails with ConnectionError on GOAWAY") {
+    val channel = new RecorderChannel
+    val conn = H2ServerConnection(channel).assertSuccess
+    val stream = conn.connection.registerPeerStream(1).assertSuccess
+    stream.receiveHeaders(endStream = true).assertSuccess
+    stream.consumeSendWindow(65535).assertSuccess
+
+    val fiber = runtime
+      .fork(conn.sendResponse(1, 200, Nil, Some("payload".getBytes("UTF-8"))))
+      .assertSuccess
+    waitUntil(3000, channel.writtenBytes.nonEmpty)
+
+    conn.connection.receiveGoaway(1, H2ErrorCode.EnhanceYourCalm).assertSuccess
+
+    fiber.await.timeout(Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+      case Result.Success(
+            Exit.Failure(
+              H2Error.ConnectionError(H2ErrorCode.EnhanceYourCalm, Some("connection going away"))
+            )
+          ) =>
+        ()
+      case Result.Success(other) => fail(s"expected ConnectionError(EnhanceYourCalm) after GOAWAY, got $other")
+      case Result.Failure(error) => fail(s"sendResponse did not terminate within 2s after GOAWAY: $error")
+    }
+  }
+
+  test("interrupted writer releases the connection write lock for the next writer") {
+    val channel = new BlockingWriteChannel
+    val conn = H2ServerConnection(channel).assertSuccess
+
+    val writer1 = runtime
+      .fork(conn.writeFrame(H2FrameCodec.dataFrame(1, Array[Byte](1, 2, 3, 4))))
+      .assertSuccess
+    assert(channel.entered.await(2, TimeUnit.SECONDS), "first writer did not enter channel write")
+
+    writer1.interrupt(InterruptCause.Cancelled(Some("test interrupt"))).attempt.unsafeRunSync(): Unit
+    channel.release.countDown()
+
+    val writer2 = runtime
+      .fork(conn.writeFrame(H2FrameCodec.dataFrame(3, Array[Byte](5, 6, 7, 8))))
+      .assertSuccess
+    writer2.await.timeout(Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+      case Result.Success(Exit.Success(())) => ()
+      case Result.Success(other) => fail(s"second writer did not complete cleanly: $other")
+      case Result.Failure(error) =>
+        writer2.interrupt(InterruptCause.Cancelled(Some("test cleanup"))).attempt.unsafeRunSync(): Unit
+        fail(s"second writer could not acquire write lock within 2s after interruption: $error")
+    }
+
+    writer1.await.timeout(Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+      case Result.Success(Exit.Interrupt(_, _)) => ()
+      case Result.Success(other) => fail(s"expected first writer to be interrupted, got $other")
+      case Result.Failure(error) => fail(s"first writer did not terminate after unblocking: $error")
+    }
+  }
+
+  test("50k parked connection-window waits retain no per-wait finalizers") {
+    val cycles = 50000
+    val conn = H2Connection.server().assertSuccess
+    conn.consumeConnectionSendWindow(65535).assertSuccess
+    val phase = new AtomicInteger(-1)
+    val subjectThread = new AtomicReference[Option[Thread]](None)
+
+    val replenisher = runtime.fork {
+      def loop(i: Int): Eru[Nothing, Unit] =
+        if i >= cycles then Eru.unit
+        else
+          Eru.effect {
+            var ready = false
+            while !ready do {
+              val thread = subjectThread.get()
+              if phase.get() >= i && thread.exists(_.getState == Thread.State.WAITING) then ready = true
+              else Thread.onSpinWait()
+            }
+          }.attempt
+            .map(_ => ())
+            .flatMap(_ => conn.replenishConnectionSendWindow(1).map(_ => ()).attempt.map(_ => ()))
+            .flatMap(_ => loop(i + 1))
+      loop(0)
+    }.assertSuccess
+
+    val subject: Eru[Nothing, Unit] =
+      Eru.effect { subjectThread.set(Some(Thread.currentThread())); () }.attempt
+        .map(_ => ())
+        .flatMap { _ =>
+          def loop(i: Int): Eru[Nothing, Unit] =
+            if i >= cycles then Eru.unit
+            else
+              Eru.effectTotal { phase.set(i); () }.flatMap { _ =>
+                conn.waitForConnectionWindowAvailable.eru.flatMap { _ =>
+                  conn.consumeConnectionSendWindow(1).map(_ => ()).attempt.map(_ => ()).flatMap(_ => loop(i + 1))
+                }
+              }
+          loop(0)
+        }
+
+    val (exit, finalizers) = Eru.executeWithFinalizers(subject)
+    replenisher.await.timeout(Duration.ofSeconds(5)).attempt.unsafeRunSync() match {
+      case Result.Success(Exit.Success(())) => ()
+      case other => fail(s"replenisher did not complete cleanly: $other")
+    }
+    assertEquals(exit, Exit.Success(()))
+    assertEquals(finalizers.size, 0, s"50k parked waits retained ${finalizers.size} per-wait finalizers")
+  }
+
   test("WINDOW_UPDATE and RST_STREAM for truly idle streams still send GOAWAY(PROTOCOL_ERROR)") {
     val windowChannel = new RecorderChannel
     val windowConn = H2ServerConnection(windowChannel).assertSuccess
@@ -315,5 +451,37 @@ class H2ServerConnectionWriterSpec extends FunSuite {
       },
       s"expected GOAWAY(PROTOCOL_ERROR), got $resetWritten"
     )
+  }
+
+  /** Channel whose first write blocks after signalling entry and only fails after being released
+    * and interrupted, matching a blocked socket write that observes cancellation only when it
+    * unwinds.
+    */
+  private final class BlockingWriteChannel extends WritableByteChannel with ReadableByteChannel {
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    private val firstWrite = new AtomicBoolean(true)
+    @volatile private var open = true
+
+    override def read(dst: ByteBuffer): Int = -1
+
+    override def write(src: ByteBuffer): Int = {
+      if firstWrite.compareAndSet(true, false) then {
+        entered.countDown()
+        var interrupted = false
+        while release.getCount > 0L do {
+          try release.await()
+          catch { case _: InterruptedException => interrupted = true }
+        }
+        if interrupted then throw new InterruptedException("blocked channel write interrupted")
+      }
+      val count = src.remaining
+      src.position(src.limit())
+      count
+    }
+
+    override def isOpen: Boolean = open
+
+    override def close(): Unit = { open = false }
   }
 }
