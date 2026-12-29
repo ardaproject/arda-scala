@@ -6,7 +6,8 @@ import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import javax.net.ssl.{SSLContext, SSLSocket, SSLSocketFactory}
 import scala.util.Try
 
@@ -18,12 +19,16 @@ import org.ardaproject.eru.http.server.*
 import org.ardaproject.eru.http.server.TestHelpers.*
 import org.ardaproject.eru.prelude.*
 
-/** Hostile tests for the HTTP/2 request-body cap (AUDIT C-01).
+/** Hostile tests for the HTTP/2 request-body cap (AUDIT C-01), updated for Phase 7 pull-driven
+  * request streaming.
   *
-  * A peer sends DATA frames whose total exceeds `HttpServerConfig.maxRequestSize`. The server must
-  * reject the stream with `RST_STREAM(ENHANCE_YOUR_CALM)` before appending the offending frame,
-  * must not replenish receive windows for it, and must not dispatch the handler. A body exactly at
-  * the cap must still reach the handler and receive a 200 response.
+  * The handler is dispatched on HEADERS with a pull-driven `Body.Stream`. A body exactly at the cap
+  * is consumed by the handler to a clean end and receives a 200 response. DATA that crosses the cap
+  * is rejected before enqueueing with `RST_STREAM(ENHANCE_YOUR_CALM)` and no receive-window credit
+  * for the offending frame; the handler body stream fails with `HttpError.PayloadTooLarge` and no
+  * response HEADERS is delivered. A declared `Content-Length` above the cap is still rejected at
+  * HEADERS before handler dispatch and before DATA. Accepted frames replenish stream and connection
+  * credit only as the handler pulls them.
   */
 class H2BodyCapSpec extends HostileTestBase {
 
@@ -121,12 +126,35 @@ class H2BodyCapSpec extends HostileTestBase {
     headers.map { case (name, value) => literalHeader(name, value) }.reduce(_ ++ _)
   }
 
-  private def bodyLength(body: Body): Int = body match {
-    case Body.Empty => 0
-    case Body.Text(value, _, _) => value.length
-    case Body.Binary(bytes, _) => bytes.length
-    case Body.Stream(_, _, _) => -1
-    case Body.StreamWithTrailers(_, _, _, _) => -1
+  private def consumingHandler(
+    calls: AtomicInteger,
+    observedAccepted: AtomicInteger,
+    failure: AtomicReference[Option[HttpError]],
+    done: CountDownLatch
+  ): RequestHandler = req => {
+    calls.incrementAndGet(): Unit
+    req.body match {
+      case Body.Stream(chunks, _, _) =>
+        chunks.flatMap { stream =>
+          def loop(current: ChunkStream): Eru[HttpError, Response[Body]] =
+            current.pull.attempt.flatMap {
+              case Result.Success(None) =>
+                done.countDown(): Unit
+                Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Empty))
+              case Result.Success(Some((chunk, rest))) =>
+                observedAccepted.addAndGet(chunk.size): Unit
+                loop(rest)
+              case Result.Failure(error) =>
+                failure.set(Some(error)): Unit
+                done.countDown(): Unit
+                Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Empty))
+            }
+          loop(stream)
+        }
+      case _ =>
+        done.countDown(): Unit
+        Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Empty))
+    }
   }
 
   private def isResponseOrReset(frame: RawFrame): Boolean =
@@ -207,17 +235,13 @@ class H2BodyCapSpec extends HostileTestBase {
     } finally Try(raw.close()): Unit
   }
 
-  private def countingHandler(calls: AtomicInteger, observedBodySize: AtomicInteger): RequestHandler = req => {
-    calls.incrementAndGet(): Unit
-    observedBodySize.set(bodyLength(req.body)): Unit
-    Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Empty))
-  }
-
-  test("HTTP/2 body exactly at maxRequestSize reaches the handler and answers 200") {
+  test("HTTP/2 body exactly at maxRequestSize is consumed by the handler and answers 200") {
     requireHostileMode()
     val calls = new AtomicInteger(0)
-    val observedBodySize = new AtomicInteger(-1)
-    val handler = countingHandler(calls, observedBodySize)
+    val observed = new AtomicInteger(0)
+    val failure = new AtomicReference[Option[HttpError]](None)
+    val done = new CountDownLatch(1)
+    val handler = consumingHandler(calls, observed, failure, done)
 
     withTlsH2Server(handler) { address =>
       withRawH2(address) { (_, out, in) =>
@@ -233,17 +257,21 @@ class H2BodyCapSpec extends HostileTestBase {
         val responseHeaders = frames.find(f => f.streamId == streamId && f.frameType == FrameHeaders)
         assert(responseHeaders.isDefined, s"no response HEADERS received: ${describe(frames)}")
         assertEquals(decodeStatus(responseHeaders.get), Some("200"))
+        assert(done.await(3, TimeUnit.SECONDS), "handler did not observe body completion")
         assertEquals(calls.get(), 1, "handler must run for an at-cap body")
-        assertEquals(observedBodySize.get(), maxRequestSize, "handler must receive the full at-cap body")
+        assertEquals(observed.get(), maxRequestSize, "handler must consume the full at-cap body")
+        assertEquals(failure.get(), None, s"at-cap body stream must not fail: ${failure.get()}")
       }
     }
   }
 
-  test("HTTP/2 DATA frame above maxRequestSize is rejected with RST_STREAM(EnhanceYourCalm)") {
+  test("HTTP/2 DATA frame above maxRequestSize fails the body stream and sends RST_STREAM(EnhanceYourCalm)") {
     requireHostileMode()
     val calls = new AtomicInteger(0)
-    val observedBodySize = new AtomicInteger(-1)
-    val handler = countingHandler(calls, observedBodySize)
+    val observed = new AtomicInteger(0)
+    val failure = new AtomicReference[Option[HttpError]](None)
+    val done = new CountDownLatch(1)
+    val handler = consumingHandler(calls, observed, failure, done)
 
     withTlsH2Server(handler) { address =>
       withRawH2(address) { (_, out, in) =>
@@ -268,16 +296,32 @@ class H2BodyCapSpec extends HostileTestBase {
           !frames.exists(f => f.streamId == streamId && f.frameType == FrameHeaders),
           s"server delivered a response HEADERS frame for an oversized body: ${describe(frames)}"
         )
-        assertEquals(calls.get(), 0, "handler must not run for an oversized body")
+        assert(done.await(3, TimeUnit.SECONDS), "handler did not observe body stream failure")
+        assertEquals(calls.get(), 1, "handler is dispatched on HEADERS for a streaming request")
+        assertEquals(observed.get(), 0, "the offending DATA frame must not be delivered to the handler")
+        assertEquals(
+          failure.get().map(_.message),
+          Some(
+            s"Request payload of ${2 * maxRequestSize} bytes exceeds maximum $maxRequestSize bytes " +
+              "(RFC 9110 Section 15.5.14)"
+          ),
+          "handler body stream must fail with HttpError.PayloadTooLarge"
+        )
+        assert(
+          !frames.exists(_.frameType == FrameWindowUpdate),
+          s"no WINDOW_UPDATE credit may be issued for the offending frame: ${describe(frames)}"
+        )
       }
     }
   }
 
-  test("HTTP/2 body crossing maxRequestSize across frames is rejected on accumulation without window credit") {
+  test("HTTP/2 body crossing maxRequestSize across frames rejects on accumulation with accepted-byte credit only") {
     requireHostileMode()
     val calls = new AtomicInteger(0)
-    val observedBodySize = new AtomicInteger(-1)
-    val handler = countingHandler(calls, observedBodySize)
+    val observed = new AtomicInteger(0)
+    val failure = new AtomicReference[Option[HttpError]](None)
+    val done = new CountDownLatch(1)
+    val handler = consumingHandler(calls, observed, failure, done)
 
     withTlsH2Server(handler) { address =>
       withRawH2(address) { (_, out, in) =>
@@ -287,6 +331,16 @@ class H2BodyCapSpec extends HostileTestBase {
         (1 to 4).foreach { _ =>
           writeFrame(out, FrameData, 0, streamId, new Array[Byte](256))
         }
+        out.flush()
+
+        val deadline = System.nanoTime() + 3_000_000_000L
+        while observed.get() < maxRequestSize && System.nanoTime() < deadline do Thread.sleep(2L)
+        assertEquals(
+          observed.get(),
+          maxRequestSize,
+          "handler must consume the accepted frames before the offending frame"
+        )
+
         writeFrame(out, FrameData, FlagEndStream, streamId, new Array[Byte](maxRequestSize))
         out.flush()
 
@@ -307,6 +361,16 @@ class H2BodyCapSpec extends HostileTestBase {
           !frames.exists(f => f.streamId == streamId && f.frameType == FrameHeaders),
           s"server delivered a response HEADERS frame for an oversized body: ${describe(frames)}"
         )
+        assert(done.await(3, TimeUnit.SECONDS), "handler did not observe body stream failure")
+        assertEquals(calls.get(), 1)
+        assertEquals(observed.get(), maxRequestSize)
+        assertEquals(
+          failure.get().map(_.message),
+          Some(
+            s"Request payload of ${2 * maxRequestSize} bytes exceeds maximum $maxRequestSize bytes " +
+              "(RFC 9110 Section 15.5.14)"
+          )
+        )
 
         def windowIncrement(frame: RawFrame): Long =
           ByteBuffer.wrap(frame.payload).getInt.toLong & 0x7fffffffL
@@ -316,23 +380,24 @@ class H2BodyCapSpec extends HostileTestBase {
         assertEquals(
           streamCredit,
           maxRequestSize.toLong,
-          s"stream receive window must be replenished only for accepted frames; got ${describe(frames)}"
+          s"stream receive window must be replenished only for accepted pulled frames; got ${describe(frames)}"
         )
         assertEquals(
           connectionCredit,
           maxRequestSize.toLong,
-          s"connection receive window must be replenished only for accepted frames; got ${describe(frames)}"
+          s"connection receive window must be replenished only for accepted pulled frames; got ${describe(frames)}"
         )
-        assertEquals(calls.get(), 0, "handler must not run for an oversized body")
       }
     }
   }
 
-  test("HTTP/2 declared Content-Length above maxRequestSize is rejected before DATA buffering") {
+  test("HTTP/2 declared Content-Length above maxRequestSize is rejected before dispatch and DATA") {
     requireHostileMode()
     val calls = new AtomicInteger(0)
-    val observedBodySize = new AtomicInteger(-1)
-    val handler = countingHandler(calls, observedBodySize)
+    val observed = new AtomicInteger(0)
+    val failure = new AtomicReference[Option[HttpError]](None)
+    val done = new CountDownLatch(1)
+    val handler = consumingHandler(calls, observed, failure, done)
 
     withTlsH2Server(handler) { address =>
       withRawH2(address) { (tls, out, in) =>
@@ -370,6 +435,8 @@ class H2BodyCapSpec extends HostileTestBase {
           s"server delivered a response HEADERS frame for an oversized declared body: ${describe(frames)}"
         )
         assertEquals(calls.get(), 0, "handler must not run for an oversized declared body")
+        assertEquals(observed.get(), 0)
+        assert(!done.await(200, TimeUnit.MILLISECONDS), "handler must not run for a rejected declared body")
       }
     }
   }

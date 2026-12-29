@@ -88,12 +88,15 @@ class TlsIntegrationSpec extends FunSuite {
 
     try {
       val handler: RequestHandler = request => {
-        val bodyText = request.body match {
-          case Body.Text(text, _, _) => text
-          case Body.Binary(bytes, _) => new String(bytes.toArray, java.nio.charset.StandardCharsets.UTF_8)
-          case _ => ""
+        val bodyEffect: Eru[HttpError, String] = request.body match {
+          case Body.Text(text, _, _) => Eru.succeed(text)
+          case Body.Binary(bytes, _) =>
+            Eru.succeed(new String(bytes.toArray, java.nio.charset.StandardCharsets.UTF_8))
+          case stream: Body.Stream => stream.asString()
+          case stream: Body.StreamWithTrailers => stream.asString()
+          case Body.Empty => Eru.succeed("")
         }
-        Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.text(s"Received: $bodyText")))
+        bodyEffect.map(bodyText => Response(StatusCode.Ok, Headers.empty, Body.text(s"Received: $bodyText")))
       }
 
       val tlsConfig = TlsConfig.default
