@@ -909,6 +909,7 @@ private[server] final class NativeHttpServer(
     val reader = new org.ardaproject.eru.http.BufferedSocketReader(channel, seedBytes = seed)
 
     def loop(isFirstRequest: Boolean = true): Eru[HttpError, Boolean] = {
+      var parsedMethod: Option[Method] = None
       val requestEffect = for {
         _ <- if !isFirstRequest then Eru.effect(reader.reset()) else Eru.unit
 
@@ -951,7 +952,8 @@ private[server] final class NativeHttpServer(
             .parseRequest(
               reader,
               config.maxRequestSize,
-              onHeaders = continueIfExpected(channel, writeBuffer)
+              onHeaders = continueIfExpected(channel, writeBuffer),
+              onRequestLine = method => Eru.effectTotal { parsedMethod = Some(method); () }
             )
             .mapError {
               // The parser types its own read deadlines as TimeoutError; other failures are
@@ -968,30 +970,42 @@ private[server] final class NativeHttpServer(
             reader.readTimeoutMillis = config.bodyReadTimeout.toMillis.toInt
             Eru.succeed(req)
           case Result.Failure(tooLarge: HttpError.PayloadTooLarge) =>
-            sendPayloadTooLargeResponse(channel, writeBuffer, tooLarge).flatMap(_ =>
-              Eru.fail(HttpError.NetworkError("Connection closed after 413", None))
-            )
+            sendPayloadTooLargeResponse(
+              channel,
+              writeBuffer,
+              tooLarge,
+              isHeadRequest = parsedMethod.contains(Method.HEAD)
+            ).flatMap(_ => Eru.fail(HttpError.NetworkError("Connection closed after 413", None)))
           case Result.Failure(err) =>
-            sendParseErrorResponse(channel, writeBuffer, err).flatMap(_ =>
-              Eru.fail(HttpError.NetworkError("Connection closed after parse error", None))
-            )
+            sendParseErrorResponse(
+              channel,
+              writeBuffer,
+              err,
+              isHeadRequest = parsedMethod.contains(Method.HEAD)
+            ).flatMap(_ => Eru.fail(HttpError.NetworkError("Connection closed after parse error", None)))
         }
 
         validateResult <- parsedRequest.validate.attempt
         validated <- validateResult match {
           case Result.Success(req) => Eru.succeed(req)
           case Result.Failure(invalid) =>
-            sendParseErrorResponse(channel, writeBuffer, HttpError.InvalidRequest(invalid)).flatMap(_ =>
-              Eru.fail(HttpError.NetworkError("Connection closed after validation failure", None))
-            )
+            sendParseErrorResponse(
+              channel,
+              writeBuffer,
+              HttpError.InvalidRequest(invalid),
+              isHeadRequest = parsedRequest.method == Method.HEAD
+            ).flatMap(_ => Eru.fail(HttpError.NetworkError("Connection closed after validation failure", None)))
         }
 
         request <- checkStrictPath(validated) match {
           case None => Eru.succeed(validated)
           case Some(err) =>
-            sendParseErrorResponse(channel, writeBuffer, err).flatMap(_ =>
-              Eru.fail(HttpError.NetworkError("Connection closed after strict-path rejection", None))
-            )
+            sendParseErrorResponse(
+              channel,
+              writeBuffer,
+              err,
+              isHeadRequest = validated.method == Method.HEAD
+            ).flatMap(_ => Eru.fail(HttpError.NetworkError("Connection closed after strict-path rejection", None)))
         }
 
         // Expose the resolved client address on the request (see resolveClientAddress): the same
@@ -1009,7 +1023,13 @@ private[server] final class NativeHttpServer(
               case _: Body.StreamWithTrailers => true
               case _ => false
             }
-            send429Response(channel, writeBuffer, retryAfter, forceClose = hasRequestBodyStream)
+            send429Response(
+              channel,
+              writeBuffer,
+              retryAfter,
+              forceClose = hasRequestBodyStream,
+              isHeadRequest = decorated.method == Method.HEAD
+            )
               .map(_ => !hasRequestBodyStream && shouldKeepAlive(decorated, empty429Response))
           case None =>
             runHandlerAndWrite(decorated, channel, writeBuffer, reader)
@@ -1204,7 +1224,12 @@ private[server] final class NativeHttpServer(
           responseWithConnection.copy(headers = responseWithConnection.headers.remove("X-WebSocket-Handler-Id"))
         else responseWithConnection
 
-      _ <- HttpWriter.writeResponseWithBuffer(channel, responseToSend, writeBuffer, config.responseWriteTimeout)
+      _ <- writeResponseForMethod(
+        channel,
+        responseToSend,
+        writeBuffer,
+        isHeadRequest = handlerRequest.method == Method.HEAD
+      )
 
       keepAlive <-
         if isWebSocketUpgrade then {
@@ -1499,13 +1524,14 @@ private[server] final class NativeHttpServer(
     channel: ReadableByteChannel & WritableByteChannel,
     writeBuffer: java.nio.ByteBuffer,
     retryAfterSeconds: Int,
-    forceClose: Boolean
+    forceClose: Boolean,
+    isHeadRequest: Boolean
   ): Eru[HttpError, Unit] =
     tooManyRequestsResponse(retryAfterSeconds).flatMap { response =>
       val finalResponse =
         if forceClose then withForcedConnectionClose(response) else Eru.succeed(response)
       finalResponse.flatMap { r =>
-        HttpWriter.writeResponseWithBuffer(channel, r, writeBuffer, config.responseWriteTimeout).attempt.map(_ => ())
+        writeResponseForMethod(channel, r, writeBuffer, isHeadRequest).attempt.map(_ => ())
       }
     }
 
@@ -1602,7 +1628,8 @@ private[server] final class NativeHttpServer(
   private def sendPayloadTooLargeResponse(
     channel: ReadableByteChannel & WritableByteChannel,
     writeBuffer: java.nio.ByteBuffer,
-    error: HttpError.PayloadTooLarge
+    error: HttpError.PayloadTooLarge,
+    isHeadRequest: Boolean
   ): Eru[HttpError, Unit] = {
     val body = Body.Text(error.message, None, Charset.UTF8)
     val contentLength = error.message.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
@@ -1618,9 +1645,7 @@ private[server] final class NativeHttpServer(
 
     headersEffect.flatMap { headers =>
       val response = Response(status = StatusCode.ContentTooLarge, headers = headers, body = body)
-      HttpWriter
-        .writeResponseWithBuffer(channel, response, writeBuffer, config.responseWriteTimeout)
-        .attempt
+      writeResponseForMethod(channel, response, writeBuffer, isHeadRequest).attempt
         .map(_ => ())
     }
   }
@@ -1635,7 +1660,8 @@ private[server] final class NativeHttpServer(
   private def sendParseErrorResponse(
     channel: ReadableByteChannel & WritableByteChannel,
     writeBuffer: java.nio.ByteBuffer,
-    error: HttpError
+    error: HttpError,
+    isHeadRequest: Boolean
   ): Eru[HttpError, Unit] =
     errorToResponse(error).flatMap { baseResponse =>
       baseResponse.headers
@@ -1646,12 +1672,26 @@ private[server] final class NativeHttpServer(
           case Result.Failure(_) => baseResponse
         }
         .flatMap { response =>
-          HttpWriter
-            .writeResponseWithBuffer(channel, response, writeBuffer, config.responseWriteTimeout)
-            .attempt
+          writeResponseForMethod(channel, response, writeBuffer, isHeadRequest).attempt
             .map(_ => ())
         }
     }
+
+  /** Write an HTTP/1.1 response, suppressing body serialization for HEAD.
+    *
+    * Header framing is unchanged from GET; a HEAD response writes only the status line and headers,
+    * so no body bytes, chunk-size lines, final zero chunk, or trailer section are emitted, and no
+    * streaming body is pulled or trailer producer evaluated (RFC 9110 Section 9.3.2).
+    */
+  private def writeResponseForMethod(
+    channel: WritableByteChannel,
+    response: Response[Body],
+    writeBuffer: java.nio.ByteBuffer,
+    isHeadRequest: Boolean
+  ): Eru[HttpError, Unit] =
+    if isHeadRequest then
+      HttpWriter.writeResponseHeadersWithBuffer(channel, response, writeBuffer, config.responseWriteTimeout)
+    else HttpWriter.writeResponseWithBuffer(channel, response, writeBuffer, config.responseWriteTimeout)
 
   /** Convert HTTP error to error response
     */

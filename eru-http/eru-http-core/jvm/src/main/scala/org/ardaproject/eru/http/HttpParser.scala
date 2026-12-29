@@ -74,17 +74,25 @@ object HttpParser {
     *   Maximum allowed body size in bytes. Requests with Content-Length exceeding this fail with
     *   HttpError.PayloadTooLarge *before* allocating any body buffer. Default Int.MaxValue (no
     *   limit) preserves backwards compatibility for callers that don't opt in.
+    * @param onHeaders
+    *   callback run after the request line and headers are parsed and framing headers are
+    *   validated, before the body is read (used for `100 Continue`)
+    * @param onRequestLine
+    *   callback run as soon as the request line is parsed and validated; defaults to a no-op.
+    *   `NativeHttpServer` uses it to remember the parsed method for HEAD error responses.
     * @return
     *   An Eru effect containing the parsed request
     */
   def parseRequest(
     reader: BufferedSocketReader,
     maxBodySize: Int = Int.MaxValue,
-    onHeaders: Headers => Eru[HttpError, Unit] = _ => Eru.unit
+    onHeaders: Headers => Eru[HttpError, Unit] = _ => Eru.unit,
+    onRequestLine: Method => Eru[HttpError, Unit] = _ => Eru.unit
   ): Eru[HttpError, Request[Body]] = {
     for {
       requestLine <- readLineBuffered(reader)
       (method, uri, version, isAbsoluteForm) <- parseRequestLine(requestLine)
+      _ <- onRequestLine(method)
       headers <- readHeadersBuffered(reader)
       _ <- validateRequestFramingHeaders(headers)
       // Interim hook: the server writes 100 Continue here when the request asks for it, BEFORE

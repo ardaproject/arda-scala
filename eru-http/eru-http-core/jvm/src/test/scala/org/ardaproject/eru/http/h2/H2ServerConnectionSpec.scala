@@ -4,10 +4,11 @@ import munit.FunSuite
 
 import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import org.ardaproject.eru.http.TestHelpers.*
 import org.ardaproject.eru.http.{ChunkStream, TrailerLimits}
-import org.ardaproject.eru.{Eru, EruRuntime, Result}
+import org.ardaproject.eru.{Eru, EruRuntime, InterruptCause, Result}
 
 /** Tests for HTTP/2 server connection. */
 class H2ServerConnectionSpec extends FunSuite {
@@ -1077,6 +1078,153 @@ class H2ServerConnectionSpec extends FunSuite {
       assertEquals(channel.getWrittenData.length, 0, s"$label must not write header or DATA frames")
       assertEquals(pulls.get(), 0, s"$label must not pull chunks")
       assertEquals(trailerEvaluations.get(), 0, s"$label must not evaluate trailers")
+    }
+  }
+
+  test("sendStreamingResponse trailer length rejection removes the direct-caller stream for both length forms") {
+    val cases: List[(String, Option[Long], List[(String, String)])] = List(
+      ("declared contentLength", Some(5L), Nil),
+      ("explicit Content-Length header", None, List(("Content-Length", "5")))
+    )
+
+    cases.foreach { case (label, length, headers) =>
+      val channel = new MockChannel()
+      val conn = H2ServerConnection(channel).assertSuccess
+      preparedStream(conn)
+      val pulls = new java.util.concurrent.atomic.AtomicInteger(0)
+      val trailerEvaluations = new java.util.concurrent.atomic.AtomicInteger(0)
+      val chunks = ChunkStream.eval(Eru.effectTotal {
+        pulls.incrementAndGet(): Unit
+        ChunkStream.fromString("hello")
+      })
+      val trailers = Eru.effectTotal {
+        trailerEvaluations.incrementAndGet(): Unit
+        List("x-trailer" -> "value")
+      }
+
+      val outcome = conn
+        .sendStreamingResponse(1, 200, headers, chunks, length, Some(trailers))
+        .attempt
+        .unsafeRunSync()
+      outcome match {
+        case Result.Failure(
+              H2Error.StreamError(1, H2ErrorCode.ProtocolError, Some("Response trailers require contentLength = None"))
+            ) =>
+          ()
+        case other => fail(s"$label: expected exact StreamError(PROTOCOL_ERROR), got $other")
+      }
+      assertEquals(channel.getWrittenData.length, 0, s"$label must not write frames")
+      assertEquals(pulls.get(), 0, s"$label must not pull chunks")
+      assertEquals(trailerEvaluations.get(), 0, s"$label must not evaluate trailers")
+      assertEquals(conn.connection.streamCount.assertSuccess, 0, s"$label must remove stream state")
+    }
+  }
+
+  private final class BlockingTailChannel(initialReadData: Array[Byte])
+      extends WritableByteChannel
+      with ReadableByteChannel {
+    private val written = scala.collection.mutable.ArrayBuffer.empty[Byte]
+    private val tailEntered = new CountDownLatch(1)
+    private val readData = initialReadData
+    private var readOffset = 0
+    @volatile private var open = true
+
+    def writtenBytes: Array[Byte] = written.synchronized(written.toArray)
+    def awaitTailEntered(timeoutMillis: Long): Boolean = tailEntered.await(timeoutMillis, TimeUnit.MILLISECONDS)
+
+    override def read(dst: ByteBuffer): Int = {
+      if readOffset < readData.length then {
+        val count = math.min(dst.remaining, readData.length - readOffset)
+        dst.put(readData, readOffset, count)
+        readOffset += count
+        count
+      } else {
+        tailEntered.countDown()
+        var waiting = true
+        while waiting && open do {
+          try Thread.sleep(10)
+          catch { case _: InterruptedException => waiting = false }
+        }
+        -1
+      }
+    }
+
+    override def write(src: ByteBuffer): Int = written.synchronized {
+      val bytes = new Array[Byte](src.remaining)
+      src.get(bytes)
+      written ++= bytes
+      bytes.length
+    }
+
+    override def isOpen: Boolean = open
+
+    override def close(): Unit = { open = false }
+  }
+
+  test("sendStreamingResponse trailer length rejection clears inbound request body and returns connection credit") {
+    val headersBlock = encodeHeaderBlock(
+      List(
+        (":method", "POST"),
+        (":scheme", "https"),
+        (":authority", "localhost"),
+        (":path", "/")
+      )
+    )
+    val frames = encodeFrames(
+      List(
+        H2FrameCodec.headersFrame(1, headersBlock, endStream = false, endHeaders = true),
+        H2FrameCodec.dataFrame(1, "hello".getBytes("UTF-8"), endStream = false)
+      )
+    )
+    val channel = new BlockingTailChannel(frames)
+    val conn = H2ServerConnection(channel).assertSuccess
+    val serverFiber = EruRuntime.shared
+      .fork(conn.serveRequests((_, _, _) => Eru.unit))
+      .assertSuccess
+    try {
+      assert(channel.awaitTailEntered(3000), "server did not consume the request DATA frame")
+      assertEquals(conn.connection.streamCount.assertSuccess, 1)
+      assertEquals(conn.inboundBodyCount.assertSuccess, 1)
+
+      val outcome = conn
+        .sendStreamingResponse(
+          1,
+          200,
+          Nil,
+          ChunkStream.fromString("hello"),
+          contentLength = Some(5L),
+          trailers = Some(Eru.succeed(List("x-trailer" -> "value")))
+        )
+        .attempt
+        .unsafeRunSync()
+      outcome match {
+        case Result.Failure(
+              H2Error.StreamError(1, H2ErrorCode.ProtocolError, Some("Response trailers require contentLength = None"))
+            ) =>
+          ()
+        case other => fail(s"expected exact StreamError(PROTOCOL_ERROR), got $other")
+      }
+      assertEquals(conn.connection.streamCount.assertSuccess, 0, "rejection must remove stream state")
+      assertEquals(conn.inboundBodyCount.assertSuccess, 0, "rejection must remove inbound body state")
+
+      val written = parseFrames(channel.writtenBytes)
+      assert(
+        !written.exists {
+          case _: HeadersFrame | _: DataFrame | _: RstStreamFrame => true
+          case _ => false
+        },
+        s"rejection must not write response frames, got $written"
+      )
+      val windowUpdates = written.collect { case w: WindowUpdateFrame => w }
+      assertEquals(
+        windowUpdates.map(w => (w.streamId, w.windowSizeIncrement)),
+        List((0, 5)),
+        s"expected one connection-level credit return for the buffered chunk, got $written"
+      )
+    } finally {
+      serverFiber.interrupt(InterruptCause.Cancelled(Some("test cleanup"))).attempt.unsafeRunSync(): Unit
+      channel.close()
+      serverFiber.await.unsafeRunSync(): Unit
     }
   }
 

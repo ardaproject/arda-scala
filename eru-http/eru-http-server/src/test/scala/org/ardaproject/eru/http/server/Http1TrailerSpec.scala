@@ -148,14 +148,26 @@ class Http1TrailerSpec extends FunSuite {
     }
   }
 
-  test("HEAD behavior with a trailer body is unchanged") {
-    val expectedBody = "5\r\nhello\r\n0\r\nX-Checksum: abc\r\nX-Trace: 1\r\n\r\n"
-    val head = fetch(Response.ok(trailerBody()), method = "HEAD")
+  test("HEAD response with a trailer body writes headers only and pulls or evaluates nothing") {
+    val pulls = new java.util.concurrent.atomic.AtomicInteger(0)
+    val trailerEvaluations = new java.util.concurrent.atomic.AtomicInteger(0)
+    val chunks = ChunkStream.eval(Eru.effectTotal {
+      pulls.incrementAndGet(): Unit
+      ChunkStream.fromString("hello")
+    })
+    val trailers = Eru.effectTotal {
+      trailerEvaluations.incrementAndGet(): Unit
+      List("X-Checksum" -> "abc", "X-Trace" -> "1")
+    }
+    val head = fetch(Response.ok(trailerBody(chunks = chunks, trailers = trailers)), method = "HEAD")
     val get = fetch(Response.ok(trailerBody()), method = "GET")
     assertEquals(head.statusLine, "HTTP/1.1 200 OK")
     assertEquals(head.header(HeaderNames.TransferEncoding), Some("chunked"))
-    assertEquals(head.body, expectedBody)
-    assertEquals(head.body, get.body)
+    assertEquals(head.header(HeaderNames.ContentLength), None)
+    assertEquals(head.body, "")
+    assertEquals(pulls.get(), 0, "HEAD must not pull the body stream")
+    assertEquals(trailerEvaluations.get(), 0, "HEAD must not evaluate the trailer producer")
+    assertEquals(get.body, "5\r\nhello\r\n0\r\nX-Checksum: abc\r\nX-Trace: 1\r\n\r\n")
   }
 
   test("post-header trailer failures close the connection without a final zero chunk") {
