@@ -175,6 +175,31 @@ object HttpWriter {
     response: Response[Body],
     buffer: ByteBuffer,
     writeTimeout: Duration
+  )(using runtime: EruRuntime): Eru[HttpError, Unit] =
+    writeResponseWithBufferImpl(channel, response, buffer, writeTimeout, includeBody = true)
+
+  /** Write only the status line and headers of an HTTP response under a per-write stalled-progress
+    * deadline.
+    *
+    * Used for responses to HEAD requests (RFC 9110 Section 9.3.2): the same header bytes and
+    * per-write deadline as `writeResponseWithBuffer`, with no body serialization, so a streaming
+    * body is not pulled and a trailer producer is not evaluated. The body field of `response` is
+    * not inspected by this method.
+    */
+  def writeResponseHeadersWithBuffer(
+    channel: WritableByteChannel,
+    response: Response[Body],
+    buffer: ByteBuffer,
+    writeTimeout: Duration
+  )(using runtime: EruRuntime): Eru[HttpError, Unit] =
+    writeResponseWithBufferImpl(channel, response, buffer, writeTimeout, includeBody = false)
+
+  private def writeResponseWithBufferImpl(
+    channel: WritableByteChannel,
+    response: Response[Body],
+    buffer: ByteBuffer,
+    writeTimeout: Duration,
+    includeBody: Boolean
   )(using runtime: EruRuntime): Eru[HttpError, Unit] = {
     val timeout = writeTimeout match {
       case f: FiniteDuration => f
@@ -185,7 +210,7 @@ object HttpWriter {
       fillResponseHeaders(response, buffer)
     }.mapError(e => HttpError.NetworkError(s"Error writing response: ${e.getMessage}", Some(e))).flatMap { _ =>
       writeBuffer(channel, buffer, deadline, "Error writing response")
-        .flatMap(_ => writeBody(channel, response.body, deadline))
+        .flatMap(_ => if includeBody then writeBody(channel, response.body, deadline) else Eru.unit)
     }
   }
 

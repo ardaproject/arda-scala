@@ -7,9 +7,12 @@ import org.ardaproject.eru.http.TlsConfig
 /** Configuration for WebSocket client connections.
   *
   * @param connectTimeout
-  *   Timeout for establishing the TCP connection
+  *   Timeout for establishing the TCP connection (default 30 seconds). Must be positive and finite;
+  *   zero, negative, and non-finite durations throw `IllegalArgumentException` at construction.
   * @param handshakeTimeout
-  *   Timeout for completing the WebSocket handshake (upgrade request/response)
+  *   Timeout for completing the WebSocket handshake (upgrade request/response; default 30 seconds).
+  *   Must be positive and finite; zero, negative, and non-finite durations throw
+  *   `IllegalArgumentException` at construction.
   * @param maxMessageSize
   *   Maximum size of incoming messages (to prevent memory exhaustion)
   * @param maxFrameSize
@@ -26,7 +29,16 @@ final case class WebSocketClientConfig(
   maxFrameSize: Int = 0,
   tlsConfig: Option[TlsConfig] = None,
   subprotocols: List[String] = Nil
-)
+) {
+  require(
+    connectTimeout.isFinite && connectTimeout > Duration.Zero,
+    s"connectTimeout must be a positive finite duration, got $connectTimeout"
+  )
+  require(
+    handshakeTimeout.isFinite && handshakeTimeout > Duration.Zero,
+    s"handshakeTimeout must be a positive finite duration, got $handshakeTimeout"
+  )
+}
 
 object WebSocketClientConfig {
 

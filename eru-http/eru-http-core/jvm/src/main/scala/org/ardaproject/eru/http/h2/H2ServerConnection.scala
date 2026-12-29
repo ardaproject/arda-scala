@@ -1692,6 +1692,11 @@ final class H2ServerConnection private (
     * HEADERS maps to one RST_STREAM(INTERNAL_ERROR) and a StreamError with no message; exception
     * text is not placed in frames, errors, or logs.
     *
+    * When `trailers` is defined together with a declared `contentLength` or an explicit
+    * `Content-Length` header, the call fails before writing any frame with
+    * `StreamError(PROTOCOL_ERROR)`, removes the stream and any inbound request-body state, and
+    * returns buffered request-body credit at the connection level.
+    *
     * The stream is removed from connection state on every terminal path through `ensure`.
     */
   def sendStreamingResponse(
@@ -1705,13 +1710,16 @@ final class H2ServerConnection private (
     val hasDeclaredContentLength = contentLength.isDefined ||
       headers.exists { case (name, _) => name.equalsIgnoreCase("content-length") }
     if trailers.isDefined && hasDeclaredContentLength then {
-      Eru.fail(
-        H2Error.StreamError(
-          streamId,
-          H2ErrorCode.ProtocolError,
-          Some("Response trailers require contentLength = None")
-        )
+      val error = H2Error.StreamError(
+        streamId,
+        H2ErrorCode.ProtocolError,
+        Some("Response trailers require contentLength = None")
       )
+      connection
+        .removeStream(streamId)
+        .flatMap(_ => removeInboundBodyFailure(streamId, error, releaseConnectionCredit = true))
+        .attempt
+        .flatMap(_ => Eru.fail(error))
     } else {
       connection.getStream(streamId).flatMap {
         case None =>
