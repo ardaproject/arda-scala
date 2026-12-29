@@ -23,6 +23,7 @@ class HttpServerConfigSpec extends FunSuite {
     assertEquals(config.maxRequestSize, 10 * 1024 * 1024)
     assertEquals(config.enableHttp2, true)
     assertEquals(config.gracefulShutdownTimeout, 10.seconds)
+    assertEquals(config.responseWriteTimeout, 30.seconds)
   }
 
   test("HttpServerConfig - readHeaderTimeout is shorter than idleTimeout by default") {
@@ -97,6 +98,7 @@ class HttpServerConfigSpec extends FunSuite {
       .withMaxRequestSize(15 * 1024 * 1024)
       .withHttp2(true)
       .withGracefulShutdownTimeout(20.seconds)
+      .withResponseWriteTimeout(5.seconds)
 
     assertEquals(config.host, "192.168.1.1")
     assertEquals(config.port, 3000)
@@ -105,6 +107,28 @@ class HttpServerConfigSpec extends FunSuite {
     assertEquals(config.maxRequestSize, 15 * 1024 * 1024)
     assertEquals(config.enableHttp2, true)
     assertEquals(config.gracefulShutdownTimeout, 20.seconds)
+    assertEquals(config.responseWriteTimeout, 5.seconds)
+  }
+
+  test("HttpServerConfig - responseWriteTimeout validation rejects non-positive and non-finite durations") {
+    val invalid: List[Duration] = List(
+      Duration.Zero,
+      (-1).second,
+      Duration.Inf,
+      Duration.MinusInf
+    )
+    invalid.foreach { timeout =>
+      val error = intercept[IllegalArgumentException] {
+        HttpServerConfig(responseWriteTimeout = timeout)
+      }
+      assert(
+        error.getMessage.contains("responseWriteTimeout"),
+        s"expected responseWriteTimeout validation message, got: ${error.getMessage}"
+      )
+      intercept[IllegalArgumentException] {
+        HttpServerConfig.default.withResponseWriteTimeout(timeout)
+      }
+    }
   }
 
   test("HttpServerConfig - copy with modifications") {

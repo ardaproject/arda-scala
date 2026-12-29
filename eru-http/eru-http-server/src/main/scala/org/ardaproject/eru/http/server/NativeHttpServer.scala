@@ -425,7 +425,8 @@ private[server] final class NativeHttpServer(
       HttpWriter.writeResponseWithBuffer(
         channel,
         Response(StatusCode.Continue, Headers.empty, Body.Empty),
-        writeBuffer
+        writeBuffer,
+        config.responseWriteTimeout
       )
     else Eru.unit
   }
@@ -519,8 +520,11 @@ private[server] final class NativeHttpServer(
     * frames.
     */
   private def handleHttp2Connection(channel: SSLSocketChannel, rawSocket: SocketChannel): Eru[HttpError, Unit] = {
+    val responseWriteTimeout = Some(
+      FiniteDuration(config.responseWriteTimeout.toNanos, scala.concurrent.duration.NANOSECONDS)
+    )
     val connection = H2ServerConnection
-      .accept(channel, H2Settings.default, config.maxRequestSize.toLong)
+      .accept(channel, H2Settings.default, config.maxRequestSize.toLong, responseWriteTimeout)
       .mapError(h2ErrorToHttpError)
     connection.flatMap { h2conn =>
       def loop(): Eru[HttpError, Unit] = {
@@ -1219,7 +1223,7 @@ private[server] final class NativeHttpServer(
           responseWithConnection.copy(headers = responseWithConnection.headers.remove("X-WebSocket-Handler-Id"))
         else responseWithConnection
 
-      _ <- HttpWriter.writeResponseWithBuffer(channel, responseToSend, writeBuffer)
+      _ <- HttpWriter.writeResponseWithBuffer(channel, responseToSend, writeBuffer, config.responseWriteTimeout)
 
       keepAlive <-
         if isWebSocketUpgrade then {
@@ -1520,7 +1524,7 @@ private[server] final class NativeHttpServer(
       val finalResponse =
         if forceClose then withForcedConnectionClose(response) else Eru.succeed(response)
       finalResponse.flatMap { r =>
-        HttpWriter.writeResponseWithBuffer(channel, r, writeBuffer).attempt.map(_ => ())
+        HttpWriter.writeResponseWithBuffer(channel, r, writeBuffer, config.responseWriteTimeout).attempt.map(_ => ())
       }
     }
 
@@ -1633,7 +1637,10 @@ private[server] final class NativeHttpServer(
 
     headersEffect.flatMap { headers =>
       val response = Response(status = StatusCode.ContentTooLarge, headers = headers, body = body)
-      HttpWriter.writeResponseWithBuffer(channel, response, writeBuffer).attempt.map(_ => ())
+      HttpWriter
+        .writeResponseWithBuffer(channel, response, writeBuffer, config.responseWriteTimeout)
+        .attempt
+        .map(_ => ())
     }
   }
 
@@ -1658,7 +1665,10 @@ private[server] final class NativeHttpServer(
           case Result.Failure(_) => baseResponse
         }
         .flatMap { response =>
-          HttpWriter.writeResponseWithBuffer(channel, response, writeBuffer).attempt.map(_ => ())
+          HttpWriter
+            .writeResponseWithBuffer(channel, response, writeBuffer, config.responseWriteTimeout)
+            .attempt
+            .map(_ => ())
         }
     }
 

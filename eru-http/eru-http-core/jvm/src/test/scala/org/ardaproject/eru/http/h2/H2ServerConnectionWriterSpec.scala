@@ -453,10 +453,121 @@ class H2ServerConnectionWriterSpec extends FunSuite {
     )
   }
 
+  test("response write timeout fails a stalled frame write, closes the channel, and removes the stream") {
+    val channel = new StallWriteChannel
+    val timeout = scala.concurrent.duration.FiniteDuration(150, java.util.concurrent.TimeUnit.MILLISECONDS)
+    val conn = H2ServerConnection(channel, H2Settings.default, 10L * 1024 * 1024, Some(timeout)).assertSuccess
+    val stream = conn.connection.registerPeerStream(1).assertSuccess
+    stream.receiveHeaders(endStream = true).assertSuccess
+
+    val fiber = runtime
+      .fork(conn.sendResponse(1, 200, Nil, Some("payload".getBytes("UTF-8"))))
+      .assertSuccess
+    assert(channel.entered.await(2, TimeUnit.SECONDS), "writer did not enter the stalled channel write")
+    fiber.await.timeout(Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+      case Result.Success(Exit.Failure(H2Error.NetworkError(message, _))) =>
+        assert(message.contains("timed out"), s"expected write timeout error, got: $message")
+      case Result.Success(other) => fail(s"expected typed write timeout failure, got: $other")
+      case Result.Failure(error) => fail(s"writer did not terminate within 2s of the write timeout: $error")
+    }
+    assert(channel.closed, "channel must be closed on write timeout")
+    assertEquals(conn.connection.streamCount.assertSuccess, 0, "timed-out stream must be removed")
+  }
+
+  test("send-window wait timeout emits GOAWAY(NoError), clears waiters, and removes the stream") {
+    val channel = new RecorderChannel
+    val timeout = scala.concurrent.duration.FiniteDuration(150, java.util.concurrent.TimeUnit.MILLISECONDS)
+    val conn = H2ServerConnection(channel, H2Settings.default, 10L * 1024 * 1024, Some(timeout)).assertSuccess
+    val stream = conn.connection.registerPeerStream(1).assertSuccess
+    stream.receiveHeaders(endStream = true).assertSuccess
+    stream.consumeSendWindow(65535).assertSuccess
+
+    val fiber = runtime
+      .fork(conn.sendResponse(1, 200, Nil, Some("payload".getBytes("UTF-8"))))
+      .assertSuccess
+    fiber.await.timeout(Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+      case Result.Success(Exit.Failure(H2Error.NetworkError(message, _))) =>
+        assert(message.contains("send-window wait timed out"), s"expected wait timeout error, got: $message")
+      case Result.Success(other) => fail(s"expected typed wait timeout failure, got: $other")
+      case Result.Failure(error) => fail(s"writer did not terminate within 2s of the wait timeout: $error")
+    }
+    val written = parseStrict(channel.writtenBytes)
+    assert(
+      written.exists {
+        case goaway: GoAwayFrame => goaway.errorCode == H2ErrorCode.NoError.value
+        case _ => false
+      },
+      s"expected GOAWAY(NoError), got $written"
+    )
+    assert(!channel.isOpen, "channel must close after the timeout GOAWAY")
+    assertEquals(conn.connection.streamCount.assertSuccess, 0)
+    assertEquals(stream.windowWaiterCount.assertSuccess, 0, "stream window waiter must be removed")
+    assertEquals(
+      conn.connection.connectionWindowWaiterCount.assertSuccess,
+      0,
+      "connection window waiter must be removed"
+    )
+  }
+
+  test("interrupted send-window wait clears stream and connection waiters and removes the stream") {
+    val channel = new RecorderChannel
+    val timeout = scala.concurrent.duration.FiniteDuration(30, java.util.concurrent.TimeUnit.SECONDS)
+    val conn = H2ServerConnection(channel, H2Settings.default, 10L * 1024 * 1024, Some(timeout)).assertSuccess
+    val stream = conn.connection.registerPeerStream(1).assertSuccess
+    stream.receiveHeaders(endStream = true).assertSuccess
+    stream.consumeSendWindow(65535).assertSuccess
+
+    val fiber = runtime
+      .fork(conn.sendResponse(1, 200, Nil, Some("payload".getBytes("UTF-8"))))
+      .assertSuccess
+    waitUntil(
+      2000,
+      stream.windowWaiterCount.assertSuccess == 1 &&
+        conn.connection.connectionWindowWaiterCount.assertSuccess == 1
+    )
+    fiber.interrupt(InterruptCause.Cancelled(Some("test interrupt"))).attempt.unsafeRunSync(): Unit
+    fiber.await.timeout(Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+      case Result.Success(Exit.Interrupt(_, _)) => ()
+      case Result.Success(other) => fail(s"expected interrupted writer, got: $other")
+      case Result.Failure(error) => fail(s"writer did not terminate within 2s of interruption: $error")
+    }
+    assertEquals(stream.windowWaiterCount.assertSuccess, 0, "stream waiter must be removed on interruption")
+    assertEquals(
+      conn.connection.connectionWindowWaiterCount.assertSuccess,
+      0,
+      "connection waiter must be removed on interruption"
+    )
+    assertEquals(conn.connection.streamCount.assertSuccess, 0, "interrupted stream must be removed")
+  }
+
   /** Channel whose first write blocks after signalling entry and only fails after being released
     * and interrupted, matching a blocked socket write that observes cancellation only when it
     * unwinds.
     */
+  /** Channel that blocks in write until interrupted or closed. */
+  private final class StallWriteChannel extends WritableByteChannel with ReadableByteChannel {
+    val entered = new CountDownLatch(1)
+    @volatile var closed = false
+
+    override def read(dst: ByteBuffer): Int = -1
+
+    override def write(src: ByteBuffer): Int = {
+      entered.countDown()
+      while !closed do {
+        try Thread.sleep(25)
+        catch {
+          case _: InterruptedException =>
+            throw new java.nio.channels.ClosedByInterruptException()
+        }
+      }
+      throw new java.nio.channels.ClosedChannelException()
+    }
+
+    override def isOpen: Boolean = !closed
+
+    override def close(): Unit = { closed = true }
+  }
+
   private final class BlockingWriteChannel extends WritableByteChannel with ReadableByteChannel {
     val entered = new CountDownLatch(1)
     val release = new CountDownLatch(1)

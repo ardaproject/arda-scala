@@ -128,6 +128,18 @@ enum ProxyProtocolMode {
   *   in the systemd service unit. A dedicated daemon fiber runs independently of request handlers,
   *   so a stuck handler cannot prevent the watchdog heartbeat. When `None` (default), no watchdog
   *   activity occurs — safe for non-systemd environments.
+  * @param responseWriteTimeout
+  *   Per-pending-write deadline for server response writes: HTTP/1.1 response headers, body chunks,
+  *   trailers, and error responses, and HTTP/2 response frames plus send-window waits when a ready
+  *   chunk or frame is blocked on a zero stream or connection window. A write that consumes bytes
+  *   or completes a frame resets the deadline for the next attempt, so a progressing slow consumer
+  *   is not bounded as a total response duration. Idle gaps in a healthy streaming or SSE response
+  *   start no timer because no write is pending. On expiry the connection closes: HTTP/1.1 closes
+  *   the socket without writing an error response, and HTTP/2 attempts a bounded best-effort
+  *   GOAWAY(NoError) when the write lock is free and then closes the socket unconditionally. The
+  *   handler stops pulling, finalizers run, and stream/window state is removed. Shutdown remains
+  *   bounded by `gracefulShutdownTimeout` and is not extended by this timeout. Must be positive and
+  *   finite; default 30s.
   */
 final case class HttpServerConfig(
   host: String = "0.0.0.0",
@@ -155,8 +167,14 @@ final case class HttpServerConfig(
   proxyHandshakeTimeout: Duration = 10.seconds,
   strictPathValidation: Boolean = true,
   serverObserver: Option[EruObserver] = None,
-  watchdogInterval: Option[Duration] = None
+  watchdogInterval: Option[Duration] = None,
+  responseWriteTimeout: Duration = 30.seconds
 ) {
+
+  require(
+    responseWriteTimeout.isFinite && responseWriteTimeout > Duration.Zero,
+    s"responseWriteTimeout must be positive and finite, got: $responseWriteTimeout"
+  )
 
   /** Creates a copy with modified host.
     */
@@ -245,6 +263,10 @@ final case class HttpServerConfig(
   /** Creates a copy with modified tracked-IP cap. */
   def withTrackedIpCap(cap: Int): HttpServerConfig =
     copy(trackedIpCap = cap)
+
+  /** Creates a copy with a modified response-write deadline (must be positive and finite). */
+  def withResponseWriteTimeout(timeout: Duration): HttpServerConfig =
+    copy(responseWriteTimeout = timeout)
 }
 
 object HttpServerConfig {

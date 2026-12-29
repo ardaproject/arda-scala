@@ -477,6 +477,17 @@ final class SSLSocketChannel private (
     }
   }
 
+  /** Close the underlying socket immediately without attempting a close_notify write.
+    *
+    * Used on a write-deadline expiry when the socket send buffer may be full: `shutdownOutput()`
+    * writes the alert through `writeAll` and could block on the same stalled socket, so the hard
+    * close must bypass it. Unblocks any write blocked in `socket.write`.
+    */
+  private[http] def forceClose(): Unit = {
+    try socket.close()
+    catch { case _: Exception => () }
+  }
+
   /** Close the TLS channel.
     *
     * Sends TLS close_notify alert and closes the underlying socket immediately. Use

@@ -278,6 +278,10 @@ final class H2Stream private (
   private[h2] def removeWindowWaiter(promise: Promise[Nothing, Unit]): Eru[Nothing, Unit] =
     windowWaitersRef.update(_.filterNot(_ eq promise)).map(_ => ())
 
+  /** Number of currently registered stream send-window waiters (test/diagnostics). */
+  private[h2] def windowWaiterCount: Eru[Nothing, Int] =
+    windowWaitersRef.get.map(_.size)
+
   /** Wake all registered waiters without changing stream state. Called on connection GOAWAY. */
   private[h2] def wakeWindowWaiters: Eru[Nothing, Unit] = wakeAllWindowWaiters
 
