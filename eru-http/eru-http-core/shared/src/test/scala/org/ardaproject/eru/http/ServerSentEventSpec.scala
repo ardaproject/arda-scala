@@ -285,6 +285,37 @@ class ServerSentEventSpec extends FunSuite {
     assertEquals(ServerSentEvent.parse("\uFEFF\uFEFFdata: x\n\n").assertSuccess, Nil)
   }
 
+  test("parse with Strict decoding accepts valid UTF-8 text including multi-byte characters (A2)") {
+    assertEquals(
+      ServerSentEvent.parse("data: x\n\n", SseDecoding.Strict).assertSuccess,
+      List(ServerSentEvent.data("x"))
+    )
+    val multiByte = "data: Hello 世界 🌍\n\n"
+    assertEquals(
+      ServerSentEvent.parse(multiByte, SseDecoding.Strict).assertSuccess,
+      List(ServerSentEvent.data("Hello 世界 🌍"))
+    )
+    assertEquals(
+      ServerSentEvent.parse(multiByte, SseDecoding.Replace).assertSuccess,
+      List(ServerSentEvent.data("Hello 世界 🌍"))
+    )
+  }
+
+  test("parse with Strict decoding rejects unpaired UTF-16 surrogates per WHATWG Encoding Standard UTF-8 decode (A2)") {
+    List("data: \uD800\n\n", "\uD800", "data: \uDC00\n\n", "data: x\uD83D\n\n").foreach { text =>
+      val error = ServerSentEvent.parse(text, SseDecoding.Strict).assertFailure
+      assertEquals(error.value, "utf8")
+      assertEquals(error.reason, "unpaired UTF-16 surrogate in input")
+      assertEquals(error.rfc, "WHATWG Encoding Standard UTF-8 decode")
+      assert(error.message.contains("WHATWG Encoding Standard UTF-8 decode"), error.message)
+    }
+    assertEquals(
+      ServerSentEvent.parse("data: \uD800\n\n", SseDecoding.Replace).assertSuccess,
+      List(ServerSentEvent.data("\uD800"))
+    )
+    assertEquals(ServerSentEvent.parse("\uD800", SseDecoding.Replace).assertSuccess, Nil)
+  }
+
   test("parse accepts only ASCII-digit retry values per WHATWG HTML §9.2.6") {
     assertEquals(
       ServerSentEvent.parse("data: x\nretry: 5000\n\n").assertSuccess,

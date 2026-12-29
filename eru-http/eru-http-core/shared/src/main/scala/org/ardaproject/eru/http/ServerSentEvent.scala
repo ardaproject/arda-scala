@@ -2,6 +2,17 @@ package org.ardaproject.eru.http
 
 import org.ardaproject.eru.*
 
+/** Decoding policy for the SSE parsers.
+  *
+  * `Replace` uses the charset decoder replacement contract and matches [[Bytes.asString]]. `Strict`
+  * reports malformed or unmappable input and an incomplete multi-byte sequence at end of input as a
+  * `ParseError` citing `WHATWG Encoding Standard UTF-8 decode`.
+  */
+enum SseDecoding {
+  case Replace
+  case Strict
+}
+
 /** A Server-Sent Event as defined in the HTML5/WHATWG EventSource specification.
   *
   * Server-Sent Events (SSE) provide a standard way to push real-time updates from server to client
@@ -97,6 +108,31 @@ final case class ServerSentEvent(
 
 object ServerSentEvent {
 
+  private val DecodeReference = "WHATWG Encoding Standard UTF-8 decode"
+
+  private def decodeError(reason: String): ParseError =
+    ParseError("utf8", reason, DecodeReference)
+
+  private def decodingError(e: java.nio.charset.CharacterCodingException): ParseError = e match {
+    case _: java.nio.charset.MalformedInputException => decodeError("malformed UTF-8 input")
+    case _: java.nio.charset.UnmappableCharacterException => decodeError("unmappable UTF-8 input")
+    case _ => decodeError("malformed UTF-8 input")
+  }
+
+  private def hasUnpairedSurrogate(text: String): Boolean = {
+    var i = 0
+    var found = false
+    while i < text.length && !found do {
+      val ch = text.charAt(i)
+      if Character.isHighSurrogate(ch) then {
+        if i + 1 < text.length && Character.isLowSurrogate(text.charAt(i + 1)) then i += 2
+        else found = true
+      } else if Character.isLowSurrogate(ch) then found = true
+      else i += 1
+    }
+    found
+  }
+
   /** Parses SSE events from text stream.
     *
     * This is the whole-text reference parser. [[parseChunks]] drives the same state machine over a
@@ -118,7 +154,14 @@ object ServerSentEvent {
     *     UTF-8 decode
     *   - Pending event state at end of input is discarded without dispatching
     *
-    * Errors constructed in this file carry the reference `WHATWG HTML §9.2.6`.
+    * Errors constructed in this file carry the reference `WHATWG HTML §9.2.6` for SSE syntax and
+    * `WHATWG Encoding Standard UTF-8 decode` for strict decoding.
+    *
+    * Decoding mode: `SseDecoding.Replace` (the default) leaves a `String` unchanged.
+    * `SseDecoding.Strict` validates the text for well-formed UTF-16 scalar sequences because
+    * `parse` receives a `String` rather than bytes; a lone high or low surrogate fails before any
+    * event is returned. Byte-level malformed, unmappable, and incomplete-sequence checks apply to
+    * [[parseChunks]] and [[parseStream]].
     *
     * Compatibility decision that differs from WHATWG EventSource: `data`, `event`, `id`, and
     * `retry` reset after each blank line instead of `id`/`retry` persisting for reconnection. The
@@ -126,19 +169,29 @@ object ServerSentEvent {
     *
     * @param text
     *   the SSE text to parse
+    * @param decoding
+    *   decoding mode; `Replace` (default) keeps the input text, `Strict` rejects unpaired UTF-16
+    *   surrogates
     * @return
     *   a list of parsed events or a ParseError
     */
-  def parse(text: String): Eru[ParseError, List[ServerSentEvent]] = {
-    val events = scala.collection.mutable.ListBuffer[ServerSentEvent]()
-    val parser = new SseParser(event => { events += event; true })
-    val result = parser.feed(text) match {
-      case FeedResult.Continue => parser.finish()
-      case other => other
-    }
-    result match {
-      case FeedResult.Continue | FeedResult.Stop => Eru.succeed(events.toList)
-      case FeedResult.Failed(error) => Eru.fail(error)
+  def parse(
+    text: String,
+    decoding: SseDecoding = SseDecoding.Replace
+  ): Eru[ParseError, List[ServerSentEvent]] = {
+    if decoding == SseDecoding.Strict && hasUnpairedSurrogate(text) then
+      Eru.fail(decodeError("unpaired UTF-16 surrogate in input"))
+    else {
+      val events = scala.collection.mutable.ListBuffer[ServerSentEvent]()
+      val parser = new SseParser(event => { events += event; true })
+      val result = parser.feed(text) match {
+        case FeedResult.Continue => parser.finish()
+        case other => other
+      }
+      result match {
+        case FeedResult.Continue | FeedResult.Stop => Eru.succeed(events.toList)
+        case FeedResult.Failed(error) => Eru.fail(error)
+      }
     }
   }
 
@@ -207,8 +260,12 @@ object ServerSentEvent {
     * Pulls one chunk at a time, decodes it incrementally with `charset`, and invokes `onEvent` as
     * soon as a blank line completes an event. Only the current incomplete line and event are
     * buffered; the stream is never materialized. Decoding preserves multi-byte characters split
-    * across chunks and replaces malformed byte sequences using the charset decoder replacement
-    * contract (the same outcome as [[Bytes.asString]]).
+    * across chunks. With `SseDecoding.Replace` (the default), malformed byte sequences are replaced
+    * using the charset decoder replacement contract (the same outcome as [[Bytes.asString]]). With
+    * `SseDecoding.Strict`, malformed or unmappable byte sequences and an incomplete multi-byte
+    * sequence at end of input fail with a `ParseError` citing `WHATWG Encoding Standard UTF-8
+    * decode`. On a strict decode failure the affected chunk's decoded text is discarded, so no
+    * event from that chunk is delivered, while events delivered by earlier chunks remain delivered.
     *
     * Line endings CRLF, LF, and CR are supported, including a CRLF split across chunks. One leading
     * U+FEFF is stripped at stream start, including when it is split across chunks. Field, comment,
@@ -218,9 +275,10 @@ object ServerSentEvent {
     * immediately, discards buffered partial line and event state, does not deliver later events
     * from the current chunk, does not pull another chunk, and returns success.
     *
-    * A `ChunkStream.pull` failure maps to `ParseError("stream", s"stream failed before the end:
-    * ${error.message}", "WHATWG HTML §9.2.6")`; events delivered before the failure remain
-    * delivered. An `id` value containing U+0000 NULL is ignored and parsing continues.
+    * Error channel: `ParseError | HttpError`. A `ChunkStream.pull` failure is returned unchanged as
+    * its original `HttpError`; SSE syntax and strict decoding errors are `ParseError`. SSE syntax
+    * errors cite `WHATWG HTML §9.2.6`; strict decode errors cite `WHATWG Encoding Standard UTF-8
+    * decode`. Events delivered before a failure remain delivered.
     *
     * @param stream
     *   the chunk stream to parse
@@ -228,40 +286,49 @@ object ServerSentEvent {
     *   callback invoked for each completed event; return `true` to continue or `false` to stop
     * @param charset
     *   the character encoding (defaults to UTF-8)
+    * @param decoding
+    *   decoding mode; `Replace` (default) replaces malformed sequences, `Strict` reports them
     * @return
-    *   an Eru effect that succeeds on normal completion or early stop, or fails with ParseError
+    *   an Eru effect that succeeds on normal completion or early stop, or fails with `ParseError`
+    *   or the original `HttpError` from a pull failure
     */
   def parseChunks(
     stream: ChunkStream,
     onEvent: ServerSentEvent => Boolean,
-    charset: Charset = Charset.UTF8
-  ): Eru[ParseError, Unit] = {
+    charset: Charset = Charset.UTF8,
+    decoding: SseDecoding = SseDecoding.Replace
+  ): Eru[ParseError | HttpError, Unit] = {
     val parser = new SseParser(onEvent)
-    val decoder = new IncrementalDecoder(charset)
+    val decoder = new IncrementalDecoder(charset, decoding)
 
-    def finish(result: FeedResult): Eru[ParseError, Unit] = result match {
+    def finish(result: FeedResult): Eru[ParseError | HttpError, Unit] = result match {
       case FeedResult.Continue | FeedResult.Stop => Eru.succeed(())
       case FeedResult.Failed(error) => Eru.fail(error)
     }
 
-    def loop(current: ChunkStream): Eru[ParseError, Unit] = {
-      current.pull
-        .mapError(error =>
-          ParseError("stream", s"stream failed before the end: ${error.message}", "WHATWG HTML §9.2.6")
-        )
-        .flatMap {
-          case None =>
-            parser.feed(decoder.finish()) match {
-              case FeedResult.Continue => finish(parser.finish())
-              case other => finish(other)
-            }
-          case Some((chunk, rest)) =>
-            val text = decoder.decode(chunk.bytes.unsafeArray)
-            parser.feed(text) match {
-              case FeedResult.Continue => loop(rest)
-              case other => finish(other)
-            }
-        }
+    def feed(
+      text: String,
+      onContinue: => Eru[ParseError | HttpError, Unit]
+    ): Eru[ParseError | HttpError, Unit] = {
+      parser.feed(text) match {
+        case FeedResult.Continue => onContinue
+        case other => finish(other)
+      }
+    }
+
+    def loop(current: ChunkStream): Eru[ParseError | HttpError, Unit] = {
+      current.pull.flatMap {
+        case None =>
+          decoder.finish() match {
+            case Left(error) => Eru.fail(error)
+            case Right(text) => feed(text, finish(parser.finish()))
+          }
+        case Some((chunk, rest)) =>
+          decoder.decode(chunk.bytes.unsafeArray) match {
+            case Left(error) => Eru.fail(error)
+            case Right(text) => feed(text, loop(rest))
+          }
+      }
     }
 
     loop(stream)
@@ -273,22 +340,43 @@ object ServerSentEvent {
     * Retained for callers that need a list; use [[parseChunks]] for incremental parsing with
     * per-event delivery and early stop.
     *
+    * Error channel: `ParseError | HttpError`. A `ChunkStream.pull` failure while materializing is
+    * returned unchanged as its original `HttpError`; SSE syntax and strict decoding errors are
+    * `ParseError`. `SseDecoding.Replace` (the default) decodes bytes with the charset replacement
+    * contract. `SseDecoding.Strict` fails malformed, unmappable, or incomplete byte input with a
+    * `ParseError` citing `WHATWG Encoding Standard UTF-8 decode` before returning events. One
+    * leading U+FEFF BOM, including valid UTF-8 BOM bytes, is stripped by [[parse]].
+    *
     * @param stream
     *   the chunk stream to parse
     * @param charset
     *   the character encoding (defaults to UTF-8)
+    * @param decoding
+    *   decoding mode; `Replace` (default) replaces malformed sequences, `Strict` reports them
     * @return
-    *   an Eru effect producing the list of parsed events or a ParseError
+    *   an Eru effect producing the list of parsed events or failing with `ParseError` or the
+    *   original `HttpError` from a pull failure
     */
-  def parseStream(stream: ChunkStream, charset: Charset = Charset.UTF8): Eru[ParseError, List[ServerSentEvent]] = {
-    stream.toBytes.attempt.flatMap {
-      case Result.Success(bytes) =>
-        val text = bytes.asString(charset)
-        parse(text)
-      case Result.Failure(e) =>
-        Eru.fail(
-          ParseError("stream", s"stream failed before the end: ${e.message}", "WHATWG HTML §9.2.6")
-        )
+  def parseStream(
+    stream: ChunkStream,
+    charset: Charset = Charset.UTF8,
+    decoding: SseDecoding = SseDecoding.Replace
+  ): Eru[ParseError | HttpError, List[ServerSentEvent]] = {
+    stream.toBytes.flatMap { bytes =>
+      decoding match {
+        case SseDecoding.Replace =>
+          parse(bytes.asString(charset), SseDecoding.Replace)
+        case SseDecoding.Strict =>
+          val decoder = new IncrementalDecoder(charset, SseDecoding.Strict)
+          decoder.decode(bytes.unsafeArray) match {
+            case Left(error) => Eru.fail(error)
+            case Right(text) =>
+              decoder.finish() match {
+                case Left(error) => Eru.fail(error)
+                case Right(tail) => parse(text + tail, SseDecoding.Strict)
+              }
+          }
+      }
     }
   }
 
@@ -431,15 +519,18 @@ object ServerSentEvent {
     }
   }
 
-  private final class IncrementalDecoder(charset: Charset) {
+  private final class IncrementalDecoder(charset: Charset, decoding: SseDecoding) {
+    private val errorAction =
+      if decoding == SseDecoding.Strict then java.nio.charset.CodingErrorAction.REPORT
+      else java.nio.charset.CodingErrorAction.REPLACE
     private val decoder = java.nio.charset.Charset
       .forName(charset.name)
       .newDecoder()
-      .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
-      .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+      .onMalformedInput(errorAction)
+      .onUnmappableCharacter(errorAction)
     private var leftover = Array.emptyByteArray
 
-    def decode(bytes: Array[Byte]): String = {
+    def decode(bytes: Array[Byte]): Either[ParseError, String] = {
       val input =
         if leftover.isEmpty then java.nio.ByteBuffer.wrap(bytes)
         else {
@@ -448,25 +539,36 @@ object ServerSentEvent {
           combined
         }
       val text = new StringBuilder
-      decodeAvailable(input, endOfInput = false, text)
-      val remaining = input.remaining()
-      leftover =
-        if remaining == 0 then Array.emptyByteArray
-        else {
-          val rest = new Array[Byte](remaining)
-          input.get(rest)
-          rest
-        }
-      text.toString
+      try {
+        decodeAvailable(input, endOfInput = false, text)
+        val remaining = input.remaining()
+        leftover =
+          if remaining == 0 then Array.emptyByteArray
+          else {
+            val rest = new Array[Byte](remaining)
+            input.get(rest)
+            rest
+          }
+        Right(text.toString)
+      } catch {
+        case e: java.nio.charset.CharacterCodingException => Left(decodingError(e))
+      }
     }
 
-    def finish(): String = {
+    def finish(): Either[ParseError, String] = {
+      val hadLeftover = leftover.nonEmpty
       val input = java.nio.ByteBuffer.wrap(leftover)
       leftover = Array.emptyByteArray
       val text = new StringBuilder
-      decodeAvailable(input, endOfInput = true, text)
-      flush(text)
-      text.toString
+      try {
+        decodeAvailable(input, endOfInput = true, text)
+        flush(text)
+        Right(text.toString)
+      } catch {
+        case _: java.nio.charset.MalformedInputException if hadLeftover =>
+          Left(decodeError("incomplete UTF-8 sequence at end of input"))
+        case e: java.nio.charset.CharacterCodingException => Left(decodingError(e))
+      }
     }
 
     private def decodeAvailable(input: java.nio.ByteBuffer, endOfInput: Boolean, text: StringBuilder): Unit = {
