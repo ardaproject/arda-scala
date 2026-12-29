@@ -357,18 +357,28 @@ private[client] final class NativeHttpClient(
     for {
       conn <- pool.acquire(host, port, poolScheme(request))
       result <- useConnection(conn, request).attempt
-      _ <- handleConnectionResult(conn, result)
+      _ <- handleConnectionResult(conn, request, result)
       response <- fromResult(result)
     } yield response
   }
 
   private def handleConnectionResult(
     conn: PooledConnection,
+    request: Request[Body],
     result: Result[HttpError, Response[Bytes]]
   ): Eru[HttpError, Unit] = {
     result match {
+      case Result.Success(response) if response.version == HttpVersion.HTTP_2_0 =>
+        pool.getH2Connection(conn).attempt.flatMap {
+          case Result.Success(Some(h2conn)) =>
+            h2conn.connection.isGoingAway.flatMap { goingAway =>
+              if goingAway then pool.remove(conn) else pool.release(conn)
+            }
+          case _ => pool.remove(conn)
+        }
+
       case Result.Success(response) =>
-        if shouldReuseConnection(response) then pool.release(conn)
+        if shouldReuseConnection(response, request) then pool.release(conn)
         else pool.remove(conn)
 
       case Result.Failure(_) =>
@@ -809,7 +819,7 @@ private[client] final class NativeHttpClient(
             }
           }
         } else {
-          handleStreamingFinalResponse(reader, parsed, state, use)
+          handleStreamingFinalResponse(reader, requestWithFraming, parsed, state, use)
         }
     } yield result
 
@@ -991,6 +1001,7 @@ private[client] final class NativeHttpClient(
 
   private def handleStreamingFinalResponse[B](
     reader: BufferedSocketReader,
+    request: Request[Body],
     parsed: Response[Body],
     state: ScopedState,
     use: Response[Body] => Eru[HttpError, B]
@@ -999,7 +1010,7 @@ private[client] final class NativeHttpClient(
       decodedResponse <- prepareStreamingBody(parsed, state)
       interceptedResponse <- interceptResponse(decodedResponse)
       useOutcome <- use(interceptedResponse).attempt
-      result <- finalizeFinalResponse(reader, decodedResponse, state, useOutcome)
+      result <- finalizeFinalResponse(reader, request, decodedResponse, state, useOutcome)
     } yield result
 
   private def prepareStreamingBody(
@@ -1096,6 +1107,7 @@ private[client] final class NativeHttpClient(
 
   private def finalizeFinalResponse[B](
     reader: BufferedSocketReader,
+    request: Request[Body],
     responseForReuse: Response[Body],
     state: ScopedState,
     useOutcome: Result[HttpError, B]
@@ -1107,7 +1119,7 @@ private[client] final class NativeHttpClient(
       case Result.Failure(_) => false
     }
     val reusable =
-      callbackSucceeded && completedClean && !hasExtraBytes && shouldReuseConnection(responseForReuse)
+      callbackSucceeded && completedClean && !hasExtraBytes && shouldReuseConnection(responseForReuse, request)
     state.closeDecompressor()
     val cleanup: Eru[HttpError, Unit] =
       state.claimConnection() match {
@@ -1427,13 +1439,17 @@ private[client] final class NativeHttpClient(
       case _ => None
     }
 
-  /** Determine if a connection should be reused based on HTTP/1.1 keep-alive semantics.
+  /** Determine whether an HTTP/1.x connection should be reused.
     *
-    * Connection is reused if:
-    *   - Response doesn't have Connection: close
-    *   - HTTP/1.1 (keep-alive is default) OR has Connection: keep-alive
+    * The connection is reused when the response does not carry `Connection: close`, the outgoing
+    * request's `Connection` connection-option list does not contain `close` (RFC 9112 Section 9.6),
+    * and either the response is HTTP/1.1 (keep-alive is the default) or it carries
+    * `Connection: keep-alive`. Request options are parsed as comma-separated case-insensitive
+    * tokens, so `close, foo` and mixed-case `CLOSE` match while substrings such as `x-close` do
+    * not. HTTP/2 reuse is decided separately in `handleConnectionResult` from the cached
+    * `H2ClientConnection` GOAWAY state, because HTTP/2 does not use the `Connection` header.
     */
-  private def shouldReuseConnection(response: Response[?]): Boolean = {
+  private def shouldReuseConnection(response: Response[?], request: Request[?]): Boolean = {
     val connHeader = response.headers
       .getFirst(HeaderNames.Connection)
       .map(_.value.toLowerCase(java.util.Locale.ROOT))
@@ -1442,8 +1458,16 @@ private[client] final class NativeHttpClient(
     val isHttp11 = response.version == HttpVersion.HTTP_1_1
     val hasKeepAlive = connHeader.contains("keep-alive")
 
-    !hasClose && (isHttp11 || hasKeepAlive)
+    !requestRequestsClose(request) && !hasClose && (isHttp11 || hasKeepAlive)
   }
+
+  /** True when any outgoing request `Connection` connection-option token is `close`. */
+  private def requestRequestsClose(request: Request[?]): Boolean =
+    request.headers.get(HeaderNames.Connection).exists { values =>
+      values.exists { value =>
+        value.value.split(',').exists(_.trim.equalsIgnoreCase("close"))
+      }
+    }
 
   /** Wrap socket with TLS/SSL
     *

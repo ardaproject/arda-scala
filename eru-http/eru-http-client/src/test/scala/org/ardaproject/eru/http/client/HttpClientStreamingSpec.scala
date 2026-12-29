@@ -1383,6 +1383,38 @@ class HttpClientStreamingSpec extends FunSuite {
     }
   }
 
+  test("HttpClient - request Connection: close removes the streaming connection and next request is fresh") {
+    val observedConnectionHeaders = new ConcurrentLinkedQueue[String]()
+    val server = new KeepAliveCountingServer((_, request, exchange) => {
+      observedConnectionHeaders.add(request.header("connection").getOrElse("absent"))
+      exchange.write(chunkedHeaders)
+      exchange.writeChunk("ok")
+      exchange.finishChunks()
+    })
+    try {
+      val firstRequest = Request
+        .get(uri(s"http://localhost:${server.port}/request-close"))
+        .copy(headers = Headers.empty.add("Connection", "close").assertSuccess)
+      val secondRequest = Request.get(uri(s"http://localhost:${server.port}/fresh"))
+      val result = runGuarded(HttpClientConfig.default.withMaxConnections(1)) { client =>
+        for {
+          first <- client.withStreamingResponse(firstRequest)(response => streamText(response))
+          second <- client.withStreamingResponse(secondRequest)(response => streamText(response))
+        } yield (first, second)
+      }
+
+      assertEquals(awaitSuccess(result), ("ok", "ok"))
+      assert(
+        server.awaitConnectionClosed(1, 2000),
+        "server did not observe the first connection closed by the client within 2000 ms"
+      )
+      assertEquals(server.connections, 2, "request Connection: close must remove the streaming connection")
+      assertEquals(server.requests, 2)
+      assertEquals(observedConnectionHeaders.toArray.toList, List("close", "keep-alive"))
+      server.assertHealthy()
+    } finally server.close()
+  }
+
   test("HttpClient - extra bytes after a clean chunked body remove the connection and fail with ProtocolError") {
     withRawServer { (request, exchange) =>
       if request.path == "/extra" then {
