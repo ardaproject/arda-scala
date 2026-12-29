@@ -57,7 +57,16 @@ final class TestClockBackend(testClock: TestClock) extends ConcurrencyBackend {
           UnifiedFiber.setThread(activeFiber, Thread.currentThread())
           val exit =
             try Result.toExit(fa.attempt.unsafeRunSync())
-            catch { case t: Throwable => Exit.Die(t) }
+            catch {
+              case _: InterruptedException =>
+                val cause = activeFiber.currentState match {
+                  case UnifiedFiberState.Active(_, _, _, _, _, interruptCauseRef) =>
+                    interruptCauseRef.get().getOrElse(InterruptCause.Cancelled())
+                  case UnifiedFiberState.Completed(_) => InterruptCause.Cancelled()
+                }
+                Exit.Interrupt(fiberId, cause)
+              case t: Throwable => Exit.Die(t)
+            }
           UnifiedFiber.complete(activeFiber, exit)
           observer.foreach(_.onEvent(EruObserver.EruEvent.FiberCompleted(fiberId, exit)))
         }
@@ -182,6 +191,22 @@ final class TestClockBackend(testClock: TestClock) extends ConcurrencyBackend {
 
   /** Races two effects, returning the winner only after the losing participant has terminated and
     * its finalizers have run. Pure values resolve immediately without starting the other side.
+    *
+    * The participant mechanism mirrors `RuntimeBackend.raceImpl` at `RuntimeBackend.scala:428` and
+    * shares its contract: pure values take the `Eru.isPureValue` fast path; an atomic result
+    * compare-and-set keeps the committed winner; each participant stores its thread reference
+    * before checking the cancelled flag so a cancellation arriving before registration is not lost;
+    * the loser is interrupted and awaited including finalizers; repeated interruption while
+    * awaiting re-interrupts both participants and continues waiting; and both participants are
+    * awaited before the outcome is delivered. Typed `Throwable` failures propagate through the
+    * error channel, a defect bypasses `attempt`, `mapError`, and `recover` while `ensure`
+    * finalizers still run, and a losing participant's late failure or defect does not replace a
+    * committed outcome.
+    *
+    * The duplication is kept for this backend because participants run on `TestClockBackend`'s
+    * dedicated virtual-thread executor and this backend does not re-bind parent
+    * `StructuredConcurrency`, `TimerService`, or `EruTrace` contexts on participant threads. The
+    * `TestClockBackendAwaitingCleanupSpec` suite pins the shared contract.
     */
   def raceAwaitingLoser[E1, E2, A, B](fa: Eru[E1, A], fb: Eru[E2, B]): Eru[E1 | E2 | Throwable, Either[A, B]] =
     if (Eru.isPureValue(fa)) {
@@ -290,6 +315,11 @@ final class TestClockBackend(testClock: TestClock) extends ConcurrencyBackend {
 
   /** Timeout as a logical race against a clock-driven deadline, awaiting the losing participant's
     * termination and finalizers before failing.
+    *
+    * The participant mechanism is `raceAwaitingLoser`, which mirrors `RuntimeBackend.raceImpl` at
+    * `RuntimeBackend.scala:428` and shares its contract; see `raceAwaitingLoser` for the contract
+    * points and the reason the duplication is kept. A zero or negative duration fails immediately
+    * without running the effect.
     */
   def timeoutAwaitingCleanup[E, A](duration: Duration)(
     fa: Eru[E, A]
