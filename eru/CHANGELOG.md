@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **TestClockBackend fork interruption** — an interrupted fiber forked on `TestClockBackend` now
+  completes with `Exit.Interrupt` carrying the requested cause instead of `Exit.Die` with the
+  internal interruption exception.
 - **Race interruption propagation** — interrupting a racing fiber directly or through an outer
   `timeout` now interrupts both participants, including an interrupt that arrives before the
   participant thread references are set. The normal-winner path still returns without awaiting the
