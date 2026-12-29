@@ -13,6 +13,43 @@ enum SseDecoding {
   case Strict
 }
 
+/** Size limits for the SSE parser.
+  *
+  * Both limits count decoded characters (UTF-16 code units, matching `String` length). A line of
+  * exactly `maxLineLength` characters succeeds, and the next non-terminator character fails before
+  * it is appended. Pending event data of exactly `maxEventSize` characters succeeds, and a `data`
+  * field value that would exceed it fails before the value is appended. The pending event data
+  * length is the sum of the `data` field value lengths plus one `\n` separator between consecutive
+  * `data` fields, which is the eventual `data` string length. Event state resets after dispatch, so
+  * events are bounded independently. `event`, `id`, and `retry` values are bounded only by
+  * `maxLineLength`.
+  *
+  * Construction throws `IllegalArgumentException` when `maxLineLength` or `maxEventSize` is zero or
+  * negative. The parser reports a violation as `ParseError("limits", reason, "WHATWG HTML §9.2.6")`
+  * with the limit name and configured value in `reason`, in both `SseDecoding.Replace` and
+  * `SseDecoding.Strict` modes. These limits are parser parameters, not `HttpClientConfig` fields.
+  *
+  * @param maxLineLength
+  *   maximum characters buffered in a line, excluding the CR/LF terminator; defaults to
+  *   `SseParserLimits.DefaultMaxLineLength` (64 KiB characters)
+  * @param maxEventSize
+  *   maximum characters in the pending event data; defaults to
+  *   `SseParserLimits.DefaultMaxEventSize` (256 KiB characters)
+  */
+final case class SseParserLimits(
+  maxLineLength: Int = SseParserLimits.DefaultMaxLineLength,
+  maxEventSize: Int = SseParserLimits.DefaultMaxEventSize
+) {
+  require(maxLineLength > 0, s"maxLineLength must be positive, got $maxLineLength")
+  require(maxEventSize > 0, s"maxEventSize must be positive, got $maxEventSize")
+}
+
+object SseParserLimits {
+  val DefaultMaxLineLength: Int = 64 * 1024
+  val DefaultMaxEventSize: Int = 256 * 1024
+  val default: SseParserLimits = SseParserLimits()
+}
+
 /** A Server-Sent Event as defined in the HTML5/WHATWG EventSource specification.
   *
   * Server-Sent Events (SSE) provide a standard way to push real-time updates from server to client
@@ -109,9 +146,17 @@ final case class ServerSentEvent(
 object ServerSentEvent {
 
   private val DecodeReference = "WHATWG Encoding Standard UTF-8 decode"
+  private val SseReference = "WHATWG HTML §9.2.6"
+  private val LimitsValue = "limits"
 
   private def decodeError(reason: String): ParseError =
     ParseError("utf8", reason, DecodeReference)
+
+  private def lineLimitError(limit: Int): ParseError =
+    ParseError(LimitsValue, s"SSE line exceeds maxLineLength=$limit characters", SseReference)
+
+  private def eventLimitError(limit: Int): ParseError =
+    ParseError(LimitsValue, s"SSE event exceeds maxEventSize=$limit characters", SseReference)
 
   private def decodingError(e: java.nio.charset.CharacterCodingException): ParseError = e match {
     case _: java.nio.charset.MalformedInputException => decodeError("malformed UTF-8 input")
@@ -157,6 +202,12 @@ object ServerSentEvent {
     * Errors constructed in this file carry the reference `WHATWG HTML §9.2.6` for SSE syntax and
     * `WHATWG Encoding Standard UTF-8 decode` for strict decoding.
     *
+    * Limits: `maxLineLength` bounds each line (excluding its CR/LF terminator) and `maxEventSize`
+    * bounds the pending event data (the sum of `data` field value lengths plus one `\n` separator
+    * between consecutive `data` fields). A value that would exceed its limit fails before it is
+    * appended, with `ParseError("limits", reason, "WHATWG HTML §9.2.6")` naming the limit and
+    * configured value. Parser state is discarded on failure.
+    *
     * Decoding mode: `SseDecoding.Replace` (the default) leaves a `String` unchanged.
     * `SseDecoding.Strict` validates the text for well-formed UTF-16 scalar sequences because
     * `parse` receives a `String` rather than bytes; a lone high or low surrogate fails before any
@@ -172,18 +223,21 @@ object ServerSentEvent {
     * @param decoding
     *   decoding mode; `Replace` (default) keeps the input text, `Strict` rejects unpaired UTF-16
     *   surrogates
+    * @param limits
+    *   line and event size limits (defaults to `SseParserLimits.default`)
     * @return
     *   a list of parsed events or a ParseError
     */
   def parse(
     text: String,
-    decoding: SseDecoding = SseDecoding.Replace
+    decoding: SseDecoding = SseDecoding.Replace,
+    limits: SseParserLimits = SseParserLimits.default
   ): Eru[ParseError, List[ServerSentEvent]] = {
     if decoding == SseDecoding.Strict && hasUnpairedSurrogate(text) then
       Eru.fail(decodeError("unpaired UTF-16 surrogate in input"))
     else {
       val events = scala.collection.mutable.ListBuffer[ServerSentEvent]()
-      val parser = new SseParser(event => { events += event; true })
+      val parser = new SseParser(event => { events += event; true }, limits)
       val result = parser.feed(text) match {
         case FeedResult.Continue => parser.finish()
         case other => other
@@ -276,9 +330,16 @@ object ServerSentEvent {
     * from the current chunk, does not pull another chunk, and returns success.
     *
     * Error channel: `ParseError | HttpError`. A `ChunkStream.pull` failure is returned unchanged as
-    * its original `HttpError`; SSE syntax and strict decoding errors are `ParseError`. SSE syntax
-    * errors cite `WHATWG HTML §9.2.6`; strict decode errors cite `WHATWG Encoding Standard UTF-8
-    * decode`. Events delivered before a failure remain delivered.
+    * its original `HttpError`; SSE syntax, size-limit, and strict decoding errors are `ParseError`.
+    * SSE syntax and size-limit errors cite `WHATWG HTML §9.2.6`; strict decode errors cite
+    * `WHATWG Encoding Standard UTF-8 decode`. Events delivered before a failure remain delivered.
+    *
+    * Limits: `maxLineLength` bounds each line (excluding its CR/LF terminator) and `maxEventSize`
+    * bounds the pending event data (the sum of `data` field value lengths plus one `\n` separator
+    * between consecutive `data` fields). On a violation the parser stops feeding at that character,
+    * delivers no event after the violation, keeps events delivered before it, pulls no further
+    * chunk, discards parser state, and returns `ParseError("limits", reason, "WHATWG HTML §9.2.6")`
+    * naming the limit and configured value.
     *
     * @param stream
     *   the chunk stream to parse
@@ -288,6 +349,8 @@ object ServerSentEvent {
     *   the character encoding (defaults to UTF-8)
     * @param decoding
     *   decoding mode; `Replace` (default) replaces malformed sequences, `Strict` reports them
+    * @param limits
+    *   line and event size limits (defaults to `SseParserLimits.default`)
     * @return
     *   an Eru effect that succeeds on normal completion or early stop, or fails with `ParseError`
     *   or the original `HttpError` from a pull failure
@@ -296,9 +359,10 @@ object ServerSentEvent {
     stream: ChunkStream,
     onEvent: ServerSentEvent => Boolean,
     charset: Charset = Charset.UTF8,
-    decoding: SseDecoding = SseDecoding.Replace
+    decoding: SseDecoding = SseDecoding.Replace,
+    limits: SseParserLimits = SseParserLimits.default
   ): Eru[ParseError | HttpError, Unit] = {
-    val parser = new SseParser(onEvent)
+    val parser = new SseParser(onEvent, limits)
     val decoder = new IncrementalDecoder(charset, decoding)
 
     def finish(result: FeedResult): Eru[ParseError | HttpError, Unit] = result match {
@@ -341,11 +405,12 @@ object ServerSentEvent {
     * per-event delivery and early stop.
     *
     * Error channel: `ParseError | HttpError`. A `ChunkStream.pull` failure while materializing is
-    * returned unchanged as its original `HttpError`; SSE syntax and strict decoding errors are
-    * `ParseError`. `SseDecoding.Replace` (the default) decodes bytes with the charset replacement
-    * contract. `SseDecoding.Strict` fails malformed, unmappable, or incomplete byte input with a
-    * `ParseError` citing `WHATWG Encoding Standard UTF-8 decode` before returning events. One
-    * leading U+FEFF BOM, including valid UTF-8 BOM bytes, is stripped by [[parse]].
+    * returned unchanged as its original `HttpError`; SSE syntax, size-limit, and strict decoding
+    * errors are `ParseError`. `SseDecoding.Replace` (the default) decodes bytes with the charset
+    * replacement contract. `SseDecoding.Strict` fails malformed, unmappable, or incomplete byte
+    * input with a `ParseError` citing `WHATWG Encoding Standard UTF-8 decode` before returning
+    * events. One leading U+FEFF BOM, including valid UTF-8 BOM bytes, is stripped by [[parse]]. The
+    * `limits` parameter is passed to [[parse]].
     *
     * @param stream
     *   the chunk stream to parse
@@ -353,6 +418,8 @@ object ServerSentEvent {
     *   the character encoding (defaults to UTF-8)
     * @param decoding
     *   decoding mode; `Replace` (default) replaces malformed sequences, `Strict` reports them
+    * @param limits
+    *   line and event size limits (defaults to `SseParserLimits.default`)
     * @return
     *   an Eru effect producing the list of parsed events or failing with `ParseError` or the
     *   original `HttpError` from a pull failure
@@ -360,12 +427,13 @@ object ServerSentEvent {
   def parseStream(
     stream: ChunkStream,
     charset: Charset = Charset.UTF8,
-    decoding: SseDecoding = SseDecoding.Replace
+    decoding: SseDecoding = SseDecoding.Replace,
+    limits: SseParserLimits = SseParserLimits.default
   ): Eru[ParseError | HttpError, List[ServerSentEvent]] = {
     stream.toBytes.flatMap { bytes =>
       decoding match {
         case SseDecoding.Replace =>
-          parse(bytes.asString(charset), SseDecoding.Replace)
+          parse(bytes.asString(charset), SseDecoding.Replace, limits)
         case SseDecoding.Strict =>
           val decoder = new IncrementalDecoder(charset, SseDecoding.Strict)
           decoder.decode(bytes.unsafeArray) match {
@@ -373,7 +441,7 @@ object ServerSentEvent {
             case Right(text) =>
               decoder.finish() match {
                 case Left(error) => Eru.fail(error)
-                case Right(tail) => parse(text + tail, SseDecoding.Strict)
+                case Right(tail) => parse(text + tail, SseDecoding.Strict, limits)
               }
           }
       }
@@ -399,9 +467,10 @@ object ServerSentEvent {
     case Failed(error: ParseError)
   }
 
-  private final class SseParser(onEvent: ServerSentEvent => Boolean) {
+  private final class SseParser(onEvent: ServerSentEvent => Boolean, limits: SseParserLimits) {
     private val currentLine = new StringBuilder
     private val currentData = scala.collection.mutable.ListBuffer[String]()
+    private var currentDataSize = 0
     private var currentEvent: Option[String] = None
     private var currentId: Option[String] = None
     private var currentRetry: Option[Int] = None
@@ -429,21 +498,32 @@ object ServerSentEvent {
     }
 
     def finish(): FeedResult = {
+      clearState()
+      FeedResult.Continue
+    }
+
+    private def clearState(): Unit = {
       pendingCarriageReturn = false
       currentLine.clear()
       currentData.clear()
+      currentDataSize = 0
       currentEvent = None
       currentId = None
       currentRetry = None
-      FeedResult.Continue
+    }
+
+    private def fail(error: ParseError): FeedResult = {
+      clearState()
+      FeedResult.Failed(error)
     }
 
     private def handleChar(ch: Char): FeedResult = {
       if ch == '\r' then {
         val result = finishLine()
-        pendingCarriageReturn = true
+        if result == FeedResult.Continue then pendingCarriageReturn = true
         result
       } else if ch == '\n' then finishLine()
+      else if currentLine.length >= limits.maxLineLength then fail(lineLimitError(limits.maxLineLength))
       else {
         currentLine.append(ch)
         FeedResult.Continue
@@ -470,8 +550,14 @@ object ServerSentEvent {
 
         fieldName match {
           case "data" =>
-            currentData += fieldValue
-            FeedResult.Continue
+            val separator = if currentData.nonEmpty then 1L else 0L
+            val nextSize = currentDataSize.toLong + separator + fieldValue.length.toLong
+            if nextSize > limits.maxEventSize.toLong then fail(eventLimitError(limits.maxEventSize))
+            else {
+              currentData += fieldValue
+              currentDataSize = nextSize.toInt
+              FeedResult.Continue
+            }
 
           case "event" =>
             currentEvent = Some(fieldValue)
@@ -509,6 +595,7 @@ object ServerSentEvent {
           )
         else None
       currentData.clear()
+      currentDataSize = 0
       currentEvent = None
       currentId = None
       currentRetry = None

@@ -125,11 +125,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a `ParseError` citing `WHATWG Encoding Standard UTF-8 decode` before the affected frame is
   delivered, and `parse` rejects unpaired UTF-16 surrogates. Events completed in earlier chunks
   remain delivered when a later chunk fails.
+- `SseParserLimits(maxLineLength, maxEventSize)` — bounded SSE parser buffers with
+  `SseParserLimits.default` (`maxLineLength = 64 * 1024` characters, `maxEventSize = 256 * 1024`
+  characters). Both values are positive counts of decoded characters (UTF-16 code units, matching
+  `String`); zero or negative values throw `IllegalArgumentException`. `maxLineLength` excludes the
+  CR/LF terminator and `maxEventSize` is the pending event `data` length including one `\n`
+  separator between consecutive `data` fields. The limits are trailing defaulted parameters on
+  `ServerSentEvent.parse`, `parseChunks`, and `parseStream`; they are not `HttpClientConfig` fields.
 - `HttpError.UnsupportedContentEncoding(coding: String)` — typed failure naming the unsupported
   `Content-Encoding` coding with the reference `RFC 9110 Section 8.4`.
 
 ### Changed
 
+- **SSE parser limits** — `ServerSentEvent.parse`, `parseChunks`, and `parseStream` accept a trailing
+  defaulted `limits: SseParserLimits = SseParserLimits.default` parameter after `decoding`, so
+  existing positional and named call sites keep compiling. Both `SseDecoding.Replace` and
+  `SseDecoding.Strict` enforce identical limits; `parseStream` passes `limits` to `parse` and
+  returns the limit `ParseError`, while an earlier `ChunkStream.pull` `HttpError` is still returned
+  unchanged. A line of exactly `maxLineLength` characters and an event of exactly `maxEventSize`
+  characters succeed; `event`, `id`, and `retry` values remain bounded only by `maxLineLength` and
+  event state resets after dispatch so events are bounded independently.
 - **Monorepo import** — eru-http is imported into `arda-scala` under `eru-http/`. Packages and coordinates move to the `org.ardaproject` group: modules use `org.ardaproject.eru.http` and `org.ardaproject.eru`, the examples package uses `org.ardaproject.eru.http.examples`, and the version is `1.1.0-alpha.2`. The monorepo `eruCore` and `eruRuntime` projects replace the external Eru dependency.
 - **Test determinism** — `WatchdogSpec` deletes its temporary notify socket path directly and
   asserts the socket and temporary directory are gone before returning, replacing a NUL-less FFM
@@ -216,6 +231,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Unbounded SSE parser buffers** — `ServerSentEvent.SseParser` previously appended every
+  non-terminator character to `currentLine` and every `data` field value to `currentData` without
+  a cap, so a hostile stream of endless `data:` lines without a blank line or an endless line
+  without a terminator retained unbounded memory. The parser now fails before appending a character
+  that would exceed `maxLineLength` or a `data` value that would exceed `maxEventSize`, returning
+  `ParseError("limits", s"SSE line exceeds maxLineLength=<limit> characters", "WHATWG HTML §9.2.6")`
+  or `ParseError("limits", s"SSE event exceeds maxEventSize=<limit> characters", "WHATWG HTML
+  §9.2.6")`. On failure it stops feeding at that character, discards parser state, delivers no
+  later event, keeps events delivered earlier, and `parseChunks` pulls no further chunk. Defended by
+  `SseParserLimitsSpec` and the hostile-gated `SseParserHostileSpec`, and recorded in `SECURITY.md`.
 - **HTTP/2 shutdown drain race** — `NativeHttpServer.shutdown` now drains the handler tracker in a
   loop, re-checking the queue after each pass so HTTP/2 handler fibers forked while earlier fibers
   are being interrupted and awaited are also interrupted and awaited before shutdown returns. The
