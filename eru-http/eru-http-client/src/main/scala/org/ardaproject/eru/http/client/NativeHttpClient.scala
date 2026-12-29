@@ -89,11 +89,11 @@ private[client] final class NativeHttpClient(
       )
     } yield responseBytes
 
-  override def withStreamingResponse[A, B](request: Request[A])(
-    use: Response[Body] => Eru[HttpError, B]
-  )(using encoder: BodyEncoder[A]): Eru[HttpError, B] = {
+  override def withStreamingResponse[A, B, E](request: Request[A])(
+    use: Response[Body] => Eru[E, B]
+  )(using encoder: BodyEncoder[A]): Eru[HttpError | E, B] = {
     val state = new ScopedState
-    val program =
+    val program: Eru[HttpError | E, B] =
       for {
         interceptedRequest <- prepareRequest(request)
         result <- sendStreamingInternal(interceptedRequest, redirectCount = 0, state, use)
@@ -734,12 +734,12 @@ private[client] final class NativeHttpClient(
     }
   }
 
-  private def sendStreamingInternal[B](
+  private def sendStreamingInternal[E, B](
     request: Request[Body],
     redirectCount: Int,
     state: ScopedState,
-    use: Response[Body] => Eru[HttpError, B]
-  ): Eru[HttpError, B] =
+    use: Response[Body] => Eru[E, B]
+  ): Eru[HttpError | E, B] =
     for {
       host <- Eru.fromOption(
         request.uri.host,
@@ -750,18 +750,18 @@ private[client] final class NativeHttpClient(
       result <- executeStreamingRequest(host, port, request, requestWithDefaults, redirectCount, state, use)
     } yield result
 
-  private def executeStreamingRequest[B](
+  private def executeStreamingRequest[E, B](
     host: String,
     port: Int,
     originalRequest: Request[Body],
     requestWithDefaults: Request[Body],
     redirectCount: Int,
     state: ScopedState,
-    use: Response[Body] => Eru[HttpError, B]
-  ): Eru[HttpError, B] =
+    use: Response[Body] => Eru[E, B]
+  ): Eru[HttpError | E, B] =
     pool.acquire(host, port, poolScheme(requestWithDefaults)).flatMap { conn =>
       state.beginHop(conn)
-      val hopWork: Eru[HttpError, B] =
+      val hopWork: Eru[HttpError | E, B] =
         for {
           channelAndProtocol <- acquireChannel(conn, requestWithDefaults)
           (channel, isHttp2) = channelAndProtocol
@@ -792,15 +792,15 @@ private[client] final class NativeHttpClient(
         .flatMap(outcome => cleanupHopAfterFailure(state).flatMap(_ => fromResult(outcome)))
     }
 
-  private def runHttp1StreamingHop[B](
+  private def runHttp1StreamingHop[E, B](
     conn: PooledConnection,
     channel: RWChannel,
     originalRequest: Request[Body],
     requestWithDefaults: Request[Body],
     redirectCount: Int,
     state: ScopedState,
-    use: Response[Body] => Eru[HttpError, B]
-  ): Eru[HttpError, B] =
+    use: Response[Body] => Eru[E, B]
+  ): Eru[HttpError | E, B] =
     for {
       requestWithFraming <- prepareHttp1Request(requestWithDefaults)
       isHttps = requestWithDefaults.uri.scheme.contains("https")
@@ -823,15 +823,15 @@ private[client] final class NativeHttpClient(
         }
     } yield result
 
-  private def runH2StreamingHop[B](
+  private def runH2StreamingHop[E, B](
     conn: PooledConnection,
     sslChannel: SSLSocketChannel,
     originalRequest: Request[Body],
     requestWithDefaults: Request[Body],
     redirectCount: Int,
     state: ScopedState,
-    use: Response[Body] => Eru[HttpError, B]
-  ): Eru[HttpError, B] =
+    use: Response[Body] => Eru[E, B]
+  ): Eru[HttpError | E, B] =
     for {
       h2conn <- obtainH2Connection(conn, sslChannel)
       requestWithCookies <- addCookiesIfNeeded(requestWithDefaults)
@@ -903,12 +903,12 @@ private[client] final class NativeHttpClient(
         }
     }
 
-  private def handleH2StreamingFinalResponse[B](
+  private def handleH2StreamingFinalResponse[E, B](
     h2conn: H2ClientConnection,
     parsed: Response[Body],
     state: ScopedState,
-    use: Response[Body] => Eru[HttpError, B]
-  ): Eru[HttpError, B] =
+    use: Response[Body] => Eru[E, B]
+  ): Eru[HttpError | E, B] =
     for {
       decodedResponse <- prepareStreamingBody(parsed, state)
       interceptedResponse <- interceptResponse(decodedResponse)
@@ -957,11 +957,11 @@ private[client] final class NativeHttpClient(
         case Result.Failure(_) => interruptAndAwaitH2Send(fiber).map(_ => None)
       }
 
-  private def finalizeH2FinalResponse[B](
+  private def finalizeH2FinalResponse[E, B](
     h2conn: H2ClientConnection,
     state: ScopedState,
-    useOutcome: Result[HttpError, B]
-  ): Eru[HttpError, B] = {
+    useOutcome: Result[E, B]
+  ): Eru[HttpError | E, B] = {
     val callbackSucceeded = useOutcome match {
       case Result.Success(_) => true
       case Result.Failure(_) => false
@@ -989,23 +989,25 @@ private[client] final class NativeHttpClient(
           else pool.remove(claimedConn).attempt.map(_ => ())
       }
       result <- useOutcome match {
-        case Result.Failure(error) => Eru.fail(error)
+        case Result.Failure(error) => Eru.fail[HttpError | E](error)
         case Result.Success(value) =>
-          sendFailure.orElse(underlyingFailure).orElse(decompressionFailure) match {
-            case Some(error) => Eru.fail(error)
-            case None => Eru.succeed(value)
-          }
+          val failureOrValue: Eru[HttpError, B] =
+            sendFailure.orElse(underlyingFailure).orElse(decompressionFailure) match {
+              case Some(error) => Eru.fail(error)
+              case None => Eru.succeed(value)
+            }
+          failureOrValue
       }
     } yield result
   }
 
-  private def handleStreamingFinalResponse[B](
+  private def handleStreamingFinalResponse[E, B](
     reader: BufferedSocketReader,
     request: Request[Body],
     parsed: Response[Body],
     state: ScopedState,
-    use: Response[Body] => Eru[HttpError, B]
-  ): Eru[HttpError, B] =
+    use: Response[Body] => Eru[E, B]
+  ): Eru[HttpError | E, B] =
     for {
       decodedResponse <- prepareStreamingBody(parsed, state)
       interceptedResponse <- interceptResponse(decodedResponse)
@@ -1151,13 +1153,13 @@ private[client] final class NativeHttpClient(
       case None => decompressionFailure(error)
     }
 
-  private def finalizeFinalResponse[B](
+  private def finalizeFinalResponse[E, B](
     reader: BufferedSocketReader,
     request: Request[Body],
     responseForReuse: Response[Body],
     state: ScopedState,
-    useOutcome: Result[HttpError, B]
-  ): Eru[HttpError, B] = {
+    useOutcome: Result[E, B]
+  ): Eru[HttpError | E, B] = {
     val completedClean = state.isUnderlyingClean
     val hasExtraBytes = completedClean && reader.hasBufferedData
     val callbackSucceeded = useOutcome match {
@@ -1179,15 +1181,15 @@ private[client] final class NativeHttpClient(
             pool.remove(claimedConn).attempt.map(_ => ())
           }
       }
-    cleanup.flatMap { _ =>
+    cleanup.flatMap[HttpError | E, B] { _ =>
       if hasExtraBytes then
-        Eru.fail(
+        Eru.fail[HttpError | E](
           HttpError.ProtocolError(
             "Unexpected bytes after the response body; the connection cannot be reused",
             "RFC 9112 Section 6"
           )
         )
-      else fromResult(useOutcome)
+      else fromResult[HttpError | E, B](useOutcome)
     }
   }
 

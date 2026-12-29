@@ -17,10 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   path/query/fragment character and percent-encoding checks, with raw control characters accepted in
   the path as the documented exception and rejected in the query and fragment. `parseEither` needs
   no `Eru` runtime or effect execution and catches no defects.
-- `HttpClient.withStreamingResponse[A, B](Request[A])(Response[Body] => Eru[HttpError, B])` — scoped,
+- `HttpClient.withStreamingResponse[A, B, E](Request[A])(Response[Body] => Eru[E, B]): Eru[HttpError | E, B]` — scoped,
   headers-first streaming response API for HTTP/1.1 and HTTPS HTTP/2 (ALPN `h2`). The trait default
   delegates to `send` and materializes `Body.Binary` for source compatibility; `NativeHttpClient`
-  overrides it with live HTTP/1.1 and HTTP/2 paths. Chunked and fixed `Content-Length` HTTP/1.1
+  overrides it with live HTTP/1.1 and HTTP/2 paths. A typed callback failure `E` surfaces unchanged
+  in `HttpError | E` and removes the connection; a callback success after clean stream consumption
+  keeps the reuse rules below, and an unconsumed success removes the connection. Chunked and fixed
+  `Content-Length` HTTP/1.1
   responses deliver a live `Body.Stream` after headers before body bytes are pulled; fixed streams
   report `contentLength = Some(declared)` and `mediaType = None`, pull bounded chunks of available
   bytes, end cleanly only after exactly the declared bytes, map truncation to

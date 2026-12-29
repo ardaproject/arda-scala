@@ -44,6 +44,11 @@ trait HttpClient {
     * live path for HTTP/1.1 and HTTPS HTTP/2 (ALPN `h2`), so external implementations keep source
     * compatibility.
     *
+    * A typed callback failure surfaces as `E` unchanged in the `HttpError | E` result error and
+    * counts as a failed scope for reuse. A clean callback success after consuming the stream keeps
+    * the reuse rules below; a callback success that leaves the stream unconsumed removes the
+    * connection. A callback defect (`Exit.Die`) stays an Eru defect.
+    *
     * In the live path:
     *
     *   - Request preparation matches [[send]]: standard headers, validation (`InvalidRequest`),
@@ -116,12 +121,14 @@ trait HttpClient {
     *   Request body type
     * @tparam B
     *   Scoped result type
+    * @tparam E
+    *   Callback error type
     * @return
-    *   An Eru effect containing the callback result or an HTTP error
+    *   An Eru effect containing the callback result or an `HttpError | E` error
     */
-  def withStreamingResponse[A, B](request: Request[A])(
-    use: Response[Body] => Eru[HttpError, B]
-  )(using encoder: BodyEncoder[A]): Eru[HttpError, B] =
+  def withStreamingResponse[A, B, E](request: Request[A])(
+    use: Response[Body] => Eru[E, B]
+  )(using encoder: BodyEncoder[A]): Eru[HttpError | E, B] =
     send(request).flatMap { response =>
       use(response.copy(body = Body.Binary(response.body)))
     }
