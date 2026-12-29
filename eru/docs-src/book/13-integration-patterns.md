@@ -76,9 +76,14 @@ class EruUserService(legacy: LegacyUserService) {
 }
 
 // Usage example
+```
+
+```scala mdoc:silent
 val legacyService = LegacyUserService()
 val eruService = EruUserService(legacyService)
+```
 
+```scala mdoc
 def basicIntegrationExample(): Eru[IntegrationError, String] = {
   for {
     user <- eruService.getUser("user123")
@@ -271,8 +276,13 @@ blockingResult match {
 }
 
 // Database pool example
-val connectionPool = BlockingIntegration.ConnectionPool(3)
+```
 
+```scala mdoc:silent
+val connectionPool = BlockingIntegration.ConnectionPool(3)
+```
+
+```scala mdoc
 def databaseExample(): Eru[String, List[String]] = {
   val queries = List("SELECT * FROM users", "SELECT * FROM orders", "SELECT * FROM products")
 
@@ -750,7 +760,7 @@ object MigrationStrategies {
     // New audit logging functionality
     def auditLog(action: String, orderId: String): Eru[String, Unit] = {
       Eru.effect {
-        println(s"AUDIT: $action for order $orderId at ${System.currentTimeMillis()}")
+        println(s"AUDIT: $action for order $orderId")
       }.mapError(_.getMessage)
     }
 
@@ -896,8 +906,12 @@ object PerformanceIntegration {
   // Example usage of performance patterns
   def performanceExample(): Eru[String, String] = {
     // Resource pool
+    var nextResourceId = 0
     val resourcePool = new ResourcePool(
-      () => ExpensiveResource(s"resource-${System.currentTimeMillis() % 1000}"),
+      () => {
+        nextResourceId += 1
+        ExpensiveResource(s"resource-$nextResourceId")
+      },
       maxSize = 5
     )
 

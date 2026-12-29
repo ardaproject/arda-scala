@@ -269,6 +269,7 @@ lazy val eruDocs = project
     // The book uses indentation-based Scala 3 and stub parameters.
     Compile / scalacOptions -= "-no-indent",
     Compile / scalacOptions -= "-Wunused:all",
+    Compile / semanticdbEnabled := false,
     mdocIn := (ThisBuild / baseDirectory).value / "eru" / "docs-src",
     mdocOut := (ThisBuild / baseDirectory).value / "eru",
     mdocVariables := Map(

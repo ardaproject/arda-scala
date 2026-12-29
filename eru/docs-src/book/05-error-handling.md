@@ -151,13 +151,18 @@ enum BusinessError:
 def networkCall(): Eru[NetworkError, String] = 
   Eru.fail(NetworkError.Timeout)
 
+```
+
+```scala mdoc:silent
 // Transform network errors into business errors
 val businessOperation = networkCall().mapError {
   case NetworkError.Timeout => BusinessError.ExternalServiceError
   case NetworkError.Disconnected => BusinessError.ExternalServiceError  
   case NetworkError.InvalidResponse => BusinessError.ProcessingError
 }
+```
 
+```scala mdoc
 val transformedError = businessOperation.attempt.unsafeRunSync()
 println(s"Transformed: $transformedError")
 ```
@@ -196,12 +201,17 @@ def validateName(name: String): Eru[String, String] =
   if (name.nonEmpty) Eru.succeed(name) else Eru.fail("Name required")
 
 // Fail-fast: stops at first error
+```
+
+```scala mdoc:silent
 val failFast = for {
   email <- validateEmail("not-email")  // This fails
   age   <- validateAge(16)             // Never executed
   name  <- validateName("")            // Never executed  
 } yield (email, age, name)
+```
 
+```scala mdoc
 val failFastResult = failFast.attempt.unsafeRunSync()
 println(s"Fail-fast: $failFastResult")
 ```
@@ -210,14 +220,20 @@ println(s"Fail-fast: $failFastResult")
 
 Some validations should report every failure, not just the first. Eru ships combinators for this. `accumulateErrors` combines two effects and, if both fail, carries both errors:
 
-```scala mdoc
+```scala mdoc:silent
 // Both succeed: you get the pair
 val bothGood = Eru.succeed(1).accumulateErrors(Eru.succeed(2))
-println(s"Both good: ${bothGood.unsafeRunSync()}")
 
 // Both fail: the errors accumulate
 val bothBad = Eru.fail("first error").accumulateErrors(Eru.fail("second error"))
-println(s"Both bad: ${bothBad.attempt.unsafeRunSync()}")
+```
+
+```scala mdoc
+println(s"Both good: ${bothGood.unsafeRunSync()}")
+bothBad.attempt.unsafeRunSync() match {
+  case org.ardaproject.eru.Result.Failure(acc) => println(s"Both bad: ${acc.allErrors}")
+  case other => println(s"Unexpected: $other")
+}
 ```
 
 `validate` runs any number of checks against a value and accumulates their failures:
@@ -228,13 +244,21 @@ def checkEmail(email: String): Eru[String, Unit] =
 
 def checkLength(text: String): Eru[String, Unit] =
   if (text.length > 3) Eru.succeed(()) else Eru.fail("Too short")
+```
 
+```scala mdoc:silent
 val allChecks = Eru.succeed("not-an-email")
   .validate(checkEmail, checkLength)
   .attempt
   .unsafeRunSync()
+```
 
-println(s"Validation: $allChecks")
+```scala mdoc
+allChecks match {
+  case org.ardaproject.eru.Result.Failure(acc) =>
+    println(s"Validation: ${acc.allErrors}")
+  case org.ardaproject.eru.Result.Success(value) => println(s"Validation passed: $value")
+}
 ```
 
 `EruRuntime.zipParAll` and `parSequenceAll` (Chapter 10) run such lists of checks in parallel with the same accumulate-all semantics.
@@ -247,11 +271,8 @@ println(s"Validation: $allChecks")
 case class CircuitBreakerState(failures: Int, isOpen: Boolean)
 
 def callExternalService(): Eru[String, String] = {
-  // Simulate unreliable service
-  if (scala.util.Random.nextBoolean()) 
-    Eru.succeed("Service response")
-  else 
-    Eru.fail("Service down")
+  // Simulate a service response
+  Eru.succeed("Service response")
 }
 
 def withCircuitBreaker(state: CircuitBreakerState): Eru[String, String] = {
@@ -277,13 +298,15 @@ Eru ships this pattern: `withCircuitBreaker` on `Eru` takes a `patterns.ErrorHan
 
 ### Retries with backoff
 
-```scala mdoc
-def flakyOperation(): Eru[String, String] = {
-  if (scala.util.Random.nextDouble() > 0.7) 
-    Eru.succeed("Success!")
-  else 
-    Eru.fail("Temporary failure")
-}
+```scala mdoc:silent
+var attemptCount = 0
+
+def flakyOperation(): Eru[String, String] =
+  Eru.defer {
+    attemptCount += 1
+    if (attemptCount < 3) Eru.fail("Temporary failure")
+    else Eru.succeed("Success!")
+  }
 
 def retry[E, A](operation: Eru[E, A], attempts: Int): Eru[E, A] = {
   if (attempts <= 1) {
@@ -296,6 +319,9 @@ def retry[E, A](operation: Eru[E, A], attempts: Int): Eru[E, A] = {
 }
 
 val retriedOperation = retry(flakyOperation(), 3)
+```
+
+```scala mdoc
 val retryResult = retriedOperation.attempt.unsafeRunSync()
 println(s"Retry result: $retryResult")
 ```

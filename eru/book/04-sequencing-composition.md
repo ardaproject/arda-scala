@@ -72,19 +72,16 @@ val profile = userProfile.unsafeRunSync()
 // profile: String = "Profile for User-123"
 println(profile)
 // Profile for User-123
+```
 
+```scala
 // Error propagation with flatMap
 val invalidProfile = fetchUser(-1).flatMap { user =>
   fetchUserProfile(user)
 }
-// invalidProfile: Eru[String, String] = Chain(
-//   source = Fail("Invalid ID"),
-//   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000e9bde98@21ec2103,
-//     next = End()
-//   )
-// )
+```
 
+```scala
 val errorResult = invalidProfile.attempt.unsafeRunSync()
 // errorResult: Result[String, String] = Failure("Invalid ID")
 println(s"Error result: $errorResult")
@@ -140,16 +137,16 @@ val tuple = combined.unsafeRunSync()
 // tuple: Tuple2[String, Int] = ("Hello", 42)
 println(s"Combined: $tuple")
 // Combined: (Hello,42)
+```
 
+```scala
 // zip and then map for custom combination
 val customCombined = leftSide.zip(rightSide).map { (str, num) =>
   s"$str + $num = ${str.length + num}"
 }
-// customCombined: Eru[Nothing, String] = MapChain(
-//   source = Zip(left = Succeed("Hello"), right = Succeed(42)),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000e9c0450@1f058486
-// )
+```
 
+```scala
 val custom = customCombined.unsafeRunSync()
 // custom: String = "Hello + 42 = 47"
 println(custom)
@@ -207,17 +204,9 @@ val earlyFailure = Eru.fail("Early error")
   .map(_ => println("This won't print"))
   .map(_ => println("Neither will this"))
   .flatMap(_ => Eru.succeed("Never reached"))
-// earlyFailure: Eru[String, String] = Chain(
-//   source = MapChain(
-//     source = Fail("Early error"),
-//     f = scala.Function1$$Lambda/0x000000000e9a07e0@600b13c2
-//   ),
-//   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000e9c36d0@1318c3f,
-//     next = End()
-//   )
-// )
+```
 
+```scala
 val earlyResult = earlyFailure.attempt.unsafeRunSync()
 // earlyResult: Result[String, String] = Failure("Early error")
 println(s"Early failure: $earlyResult")
@@ -272,14 +261,12 @@ val config = Eru.succeed("production")
 // config: Eru[Nothing, String] = Succeed("production")
 val version = Eru.succeed("1.0.0")
 // version: Eru[Nothing, String] = Succeed("1.0.0")
+```
 
+```scala
 val appInfo = config.zip(version).map { (env, ver) =>
   s"App running in $env environment, version $ver"
 }
-// appInfo: Eru[Nothing, String] = MapChain(
-//   source = Zip(left = Succeed("production"), right = Succeed("1.0.0")),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000e9c5000@4a689bb4
-// )
 ```
 
 ## Advanced composition patterns
@@ -350,19 +337,17 @@ val step3 = Eru.succeed("Final step")
 // step3: Eru[Nothing, String] = Succeed("Final step")
 
 // Error in the middle stops the chain
+```
+
+```scala
 val errorChain = for {
   a <- step1
   b <- step2  // This fails
   c <- step3  // Never reached
 } yield (a, b, c)
-// errorChain: Eru[String, Tuple3[Int, Nothing, String]] = Chain(
-//   source = Fail("Something went wrong"),
-//   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000e9ca4b8@24bd7d98,
-//     next = End()
-//   )
-// )
+```
 
+```scala
 val errorChainResult = errorChain.attempt.unsafeRunSync()
 // errorChainResult: Result[String, Tuple3[Int, Nothing, String]] = Failure(
 //   "Something went wrong"

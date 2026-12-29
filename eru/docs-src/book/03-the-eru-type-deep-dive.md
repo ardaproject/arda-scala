@@ -6,7 +6,7 @@ Now that you've written your first Eru programs, this chapter examines how `Eru[
 
 At its heart, `Eru[E, A]` is a data structure that describes a computation. It is a blueprint: a description of what should happen when executed.
 
-```scala mdoc
+```scala mdoc:silent
 import org.ardaproject.eru.prelude.*
 
 // This creates a description, not a side effect
@@ -14,7 +14,9 @@ val program = Eru.effect {
   println("This won't print yet!")
   42
 }
+```
 
+```scala mdoc
 println("Program created, but effect hasn't run")
 
 // Only when we execute does the effect occur
@@ -63,6 +65,9 @@ val safe: Eru[Nothing, Int] = Eru.succeed(42)
 // A program that might fail with String, might produce Int  
 val risky: Eru[String, Int] = Eru.fail("Something went wrong")
 
+```
+
+```scala mdoc:silent
 // A program that might fail with Throwable, might produce String
 val effectful: Eru[Throwable, String] = Eru.effect {
   "Hello from a side effect!"
@@ -107,15 +112,18 @@ val computed = Eru.succeed {
 
 ### Suspending effects
 
-```scala mdoc
+```scala mdoc:silent
 import scala.util.Random
 
 // Suspend a side effect - captured for later execution
+val generator = new Random(42)
 val suspended = Eru.effect {
   println("Random number generation")
-  Random.nextInt(100)
+  generator.nextInt(100)
 }
+```
 
+```scala mdoc
 // Each execution gets a fresh random number
 val first = suspended.unsafeRunSync()
 val second = suspended.unsafeRunSync()
@@ -124,7 +132,7 @@ println(s"First: $first, Second: $second")
 
 ### From other types
 
-```scala mdoc
+```scala mdoc:silent
 import scala.util.Try
 
 // From Try
@@ -132,7 +140,9 @@ val fromTry: Eru[Throwable, Int] = Eru.fromTry(Try(10 / 2))
 
 // From Option  
 val fromOption: Eru[String, Int] = Eru.fromOption(Some(42), "Not found")
+```
 
+```scala mdoc
 // From Either
 val fromEither: Eru[String, Int] = Eru.fromEither(Right(42))
 ```

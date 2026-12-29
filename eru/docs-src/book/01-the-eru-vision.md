@@ -400,7 +400,7 @@ The API steers developers toward correct solutions by making the safe pattern th
 
 Resource safety by design: `bracket` and `ensure` encode acquisition, use, and release, so cleanup is part of the pattern rather than an afterthought.
 
-```scala mdoc
+```scala mdoc:silent
 import java.nio.file.*
 
 // Resource management that guarantees cleanup

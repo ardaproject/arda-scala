@@ -8,7 +8,7 @@ A fiber is an Eru program running concurrently on its own virtual thread. Forked
 
 On the JVM, fibers run on Java virtual threads (a JDK 21 feature; Eru targets JDK 25).
 
-```scala mdoc
+```scala mdoc:silent
 import org.ardaproject.eru.prelude.*
 import org.ardaproject.eru.prelude.given
 
@@ -27,7 +27,9 @@ val fiberProgram = for {
   _      <- Eru.effect(println("Task forked, continuing..."))
   result <- fiber.await
 } yield result
+```
 
+```scala mdoc
 // Run the program
 val fiberResult = fiberProgram.attempt.unsafeRunSync()
 fiberResult match {
@@ -48,7 +50,7 @@ Notice how `fork` returns immediately while the task runs in the background, and
 
 Understanding the fiber lifecycle helps you use them effectively:
 
-```scala mdoc
+```scala mdoc:silent
 def demonstrateLifecycle(): Eru[String, String] = {
   for {
     // 1. Creation - fiber is created and starts running
@@ -75,6 +77,9 @@ def demonstrateLifecycle(): Eru[String, String] = {
 }
 
 val lifecycleResult = demonstrateLifecycle().unsafeRunSync()
+```
+
+```scala mdoc
 println(lifecycleResult)
 ```
 
@@ -352,17 +357,17 @@ println(resourceResult)
 ### Fire-and-forget pattern
 
 ```scala mdoc
-def backgroundLogging(message: String): Eru[String, Unit] = {
+def backgroundWork(message: String): Eru[String, Unit] = {
   Eru.effect {
-    // Immediate logging for demonstration
-    println(s"LOG: $message")
+    // Background work executed off the main flow
+    if (message.isEmpty) throw new IllegalArgumentException("empty message")
   }.mapError(_.getMessage)
 }
 
 def fireAndForget(): Eru[String, String] = {
   for {
-    // Start background logging but don't wait for it
-    _ <- backgroundLogging("User action performed").forkDaemon
+    // Start background work but don't wait for it
+    _ <- backgroundWork("User action performed").forkDaemon
     
     // Continue with main work
     result <- Eru.succeed("Main work completed")

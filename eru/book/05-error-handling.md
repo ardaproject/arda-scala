@@ -181,18 +181,18 @@ enum BusinessError:
 
 def networkCall(): Eru[NetworkError, String] = 
   Eru.fail(NetworkError.Timeout)
+```
 
+```scala
 // Transform network errors into business errors
 val businessOperation = networkCall().mapError {
   case NetworkError.Timeout => BusinessError.ExternalServiceError
   case NetworkError.Disconnected => BusinessError.ExternalServiceError  
   case NetworkError.InvalidResponse => BusinessError.ProcessingError
 }
-// businessOperation: Eru[BusinessError, String] = MapError(
-//   source = Fail(Timeout),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea08450@7d5ce2de
-// )
+```
 
+```scala
 val transformedError = businessOperation.attempt.unsafeRunSync()
 // transformedError: Result[BusinessError, String] = Failure(
 //   ExternalServiceError
@@ -239,19 +239,17 @@ def validateName(name: String): Eru[String, String] =
   if (name.nonEmpty) Eru.succeed(name) else Eru.fail("Name required")
 
 // Fail-fast: stops at first error
+```
+
+```scala
 val failFast = for {
   email <- validateEmail("not-email")  // This fails
   age   <- validateAge(16)             // Never executed
   name  <- validateName("")            // Never executed  
 } yield (email, age, name)
-// failFast: Eru[String, Tuple3[String, Int, String]] = Chain(
-//   source = Fail("Invalid email"),
-//   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea09b18@7e673525,
-//     next = End()
-//   )
-// )
+```
 
+```scala
 val failFastResult = failFast.attempt.unsafeRunSync()
 // failFastResult: Result[String, Tuple3[String, Int, String]] = Failure(
 //   "Invalid email"
@@ -267,27 +265,19 @@ Some validations should report every failure, not just the first. Eru ships comb
 ```scala
 // Both succeed: you get the pair
 val bothGood = Eru.succeed(1).accumulateErrors(Eru.succeed(2))
-// bothGood: Eru[ErrorAccumulator[Nothing], Tuple2[Int, Int]] = Chain(
-//   source = Attempt(Succeed(1)),
-//   cont = Step(
-//     f = org.ardaproject.eru.internal.Extensions$$$Lambda/0x000000000e9fea70@c19b644,
-//     next = End()
-//   )
-// )
-println(s"Both good: ${bothGood.unsafeRunSync()}")
-// Both good: (1,2)
 
 // Both fail: the errors accumulate
 val bothBad = Eru.fail("first error").accumulateErrors(Eru.fail("second error"))
-// bothBad: Eru[ErrorAccumulator[String], Tuple2[Nothing, Nothing]] = Chain(
-//   source = Attempt(Fail("first error")),
-//   cont = Step(
-//     f = org.ardaproject.eru.internal.Extensions$$$Lambda/0x000000000e9fea70@316c6071,
-//     next = End()
-//   )
-// )
-println(s"Both bad: ${bothBad.attempt.unsafeRunSync()}")
-// Both bad: Failure(ErrorAccumulator(List(ErrorWithContext(second error, 2026-12-27T13:12:27.666281685Z, 2, Map()), ErrorWithContext(first error, 2026-12-27T13:12:27.666216245Z, 1, Map()))))
+```
+
+```scala
+println(s"Both good: ${bothGood.unsafeRunSync()}")
+// Both good: (1,2)
+bothBad.attempt.unsafeRunSync() match {
+  case org.ardaproject.eru.Result.Failure(acc) => println(s"Both bad: ${acc.allErrors}")
+  case other => println(s"Unexpected: $other")
+}
+// Both bad: List(first error, second error)
 ```
 
 `validate` runs any number of checks against a value and accumulates their failures:
@@ -298,17 +288,22 @@ def checkEmail(email: String): Eru[String, Unit] =
 
 def checkLength(text: String): Eru[String, Unit] =
   if (text.length > 3) Eru.succeed(()) else Eru.fail("Too short")
+```
 
+```scala
 val allChecks = Eru.succeed("not-an-email")
   .validate(checkEmail, checkLength)
   .attempt
   .unsafeRunSync()
-// allChecks: Result[ErrorAccumulator[String], String] = Failure(
-//   ErrorAccumulator(List(ErrorWithContext(Invalid email, 2026-12-27T13:12:27.667848387Z, 1, Map())))
-// )
+```
 
-println(s"Validation: $allChecks")
-// Validation: Failure(ErrorAccumulator(List(ErrorWithContext(Invalid email, 2026-12-27T13:12:27.667848387Z, 1, Map()))))
+```scala
+allChecks match {
+  case org.ardaproject.eru.Result.Failure(acc) =>
+    println(s"Validation: ${acc.allErrors}")
+  case org.ardaproject.eru.Result.Success(value) => println(s"Validation passed: $value")
+}
+// Validation: List(Invalid email)
 ```
 
 `EruRuntime.zipParAll` and `parSequenceAll` (Chapter 10) run such lists of checks in parallel with the same accumulate-all semantics.
@@ -321,11 +316,8 @@ println(s"Validation: $allChecks")
 case class CircuitBreakerState(failures: Int, isOpen: Boolean)
 
 def callExternalService(): Eru[String, String] = {
-  // Simulate unreliable service
-  if (scala.util.Random.nextBoolean()) 
-    Eru.succeed("Service response")
-  else 
-    Eru.fail("Service down")
+  // Simulate a service response
+  Eru.succeed("Service response")
 }
 
 def withCircuitBreaker(state: CircuitBreakerState): Eru[String, String] = {
@@ -354,12 +346,14 @@ Eru ships this pattern: `withCircuitBreaker` on `Eru` takes a `patterns.ErrorHan
 ### Retries with backoff
 
 ```scala
-def flakyOperation(): Eru[String, String] = {
-  if (scala.util.Random.nextDouble() > 0.7) 
-    Eru.succeed("Success!")
-  else 
-    Eru.fail("Temporary failure")
-}
+var attemptCount = 0
+
+def flakyOperation(): Eru[String, String] =
+  Eru.defer {
+    attemptCount += 1
+    if (attemptCount < 3) Eru.fail("Temporary failure")
+    else Eru.succeed("Success!")
+  }
 
 def retry[E, A](operation: Eru[E, A], attempts: Int): Eru[E, A] = {
   if (attempts <= 1) {
@@ -372,10 +366,9 @@ def retry[E, A](operation: Eru[E, A], attempts: Int): Eru[E, A] = {
 }
 
 val retriedOperation = retry(flakyOperation(), 3)
-// retriedOperation: Eru[String, String] = RecoverWith(
-//   source = Succeed("Success!"),
-//   pf = <function1>
-// )
+```
+
+```scala
 val retryResult = retriedOperation.attempt.unsafeRunSync()
 // retryResult: Result[String, String] = Success("Success!")
 println(s"Retry result: $retryResult")

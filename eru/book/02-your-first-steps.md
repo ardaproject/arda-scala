@@ -80,22 +80,22 @@ Real programs need to interact with the outside world. Use `Eru.effect` to safel
 import scala.util.Random
 
 // Suspend a side effect - it won't run until the program executes
+val generator = new Random(42)
 val randomProgram: Eru[Throwable, Int] = Eru.effect {
   println("Generating random number...")
-  Random.nextInt(100)
+  generator.nextInt(100)
 }
-// randomProgram: Eru[Throwable, Int] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@674a8513
-// )
+```
 
+```scala
 println("Program created (no side effect yet)")
 // Program created (no side effect yet)
 
 val number = randomProgram.unsafeRunSync()
 // Generating random number...
-// number: Int = 24
+// number: Int = 30
 println(s"Generated: $number")
-// Generated: 24
+// Generated: 30
 ```
 
 The `println` inside `Eru.effect` happens only when the program runs.
@@ -123,14 +123,9 @@ val welcomeProgram: Eru[Throwable, String] = for {
   greeting <- greetUser(name)
   _        <- logMessage(greeting)
 } yield greeting
-// welcomeProgram: Eru[Throwable, String] = Chain(
-//   source = Effect(org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@23b6b17e),
-//   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000e99c4f0@4f131720,
-//     next = End()
-//   )
-// )
+```
 
+```scala
 val finalMessage = welcomeProgram.unsafeRunSync()
 // What's your name?
 // LOG: Welcome, Eru User! Ready to learn Eru?
@@ -147,18 +142,15 @@ Error handling works similarly to `Either` - you can handle errors explicitly ra
 
 ```scala
 val riskyOperation: Eru[String, Int] = Eru.fail("Something went wrong!")
-// riskyOperation: Eru[String, Int] = Fail("Something went wrong!")
 
 // Convert to a safe program that can't fail
 val safeProgram: Eru[Nothing, String] = riskyOperation.attempt.map(_.fold(
   ifFailure = error => s"Error: $error",
   ifSuccess = value => s"Success: $value"
 ))
-// safeProgram: Eru[Nothing, String] = MapChain(
-//   source = Attempt(Fail("Something went wrong!")),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000e99dbe0@51a7def4
-// )
+```
 
+```scala
 val outcome = safeProgram.unsafeRunSync()
 // outcome: String = "Error: Something went wrong!"
 println(outcome)

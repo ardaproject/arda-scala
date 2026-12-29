@@ -27,21 +27,9 @@ val fiberProgram = for {
   _      <- Eru.effect(println("Task forked, continuing..."))
   result <- fiber.await
 } yield result
-// fiberProgram: Eru[Throwable, Exit[String, String]] = Chain(
-//   source = MapChain(
-//     source = Attempt(
-//       EffectTotal(
-//         org.ardaproject.eru.RuntimeBackend$$$Lambda/0x000000000e9b90d8@e319d21
-//       )
-//     ),
-//     f = org.ardaproject.eru.RuntimeBackend$$$Lambda/0x000000000e9b95c8@4929031b
-//   ),
-//   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000e9b23d0@68a6e559,
-//     next = End()
-//   )
-// )
+```
 
+```scala
 // Run the program
 val fiberResult = fiberProgram.attempt.unsafeRunSync()
 // Task forked, continuing...
@@ -94,9 +82,9 @@ def demonstrateLifecycle(): Eru[String, String] = {
 }
 
 val lifecycleResult = demonstrateLifecycle().unsafeRunSync()
-// Starting background work...
-// Main fiber continues...
-// lifecycleResult: String = "Background work completed successfully"
+```
+
+```scala
 println(lifecycleResult)
 // Background work completed successfully
 ```
@@ -398,17 +386,17 @@ println(resourceResult)
 ### Fire-and-forget pattern
 
 ```scala
-def backgroundLogging(message: String): Eru[String, Unit] = {
+def backgroundWork(message: String): Eru[String, Unit] = {
   Eru.effect {
-    // Immediate logging for demonstration
-    println(s"LOG: $message")
+    // Background work executed off the main flow
+    if (message.isEmpty) throw new IllegalArgumentException("empty message")
   }.mapError(_.getMessage)
 }
 
 def fireAndForget(): Eru[String, String] = {
   for {
-    // Start background logging but don't wait for it
-    _ <- backgroundLogging("User action performed").forkDaemon
+    // Start background work but don't wait for it
+    _ <- backgroundWork("User action performed").forkDaemon
     
     // Continue with main work
     result <- Eru.succeed("Main work completed")
@@ -422,7 +410,6 @@ val fireForgetResult = fireAndForget().unsafeRunSync()
 // fireForgetResult: String = "Main work completed"
 println(fireForgetResult)
 // Main work completed
-// LOG: User action performed
 ```
 
 ### Timeout pattern

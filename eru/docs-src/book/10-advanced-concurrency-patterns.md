@@ -62,7 +62,7 @@ def testCustomParallel(): Eru[String | Throwable, List[String]] = {
 
   customParallelProcessing(items, maxConcurrency = 3) { item =>
     Eru.effect {
-      s"Processed $item at ${System.currentTimeMillis() % 10000}"
+      s"Processed $item"
     }.mapError(_.getMessage)
   }
 }
@@ -191,7 +191,6 @@ def semaphoreExample(): Eru[String | Throwable, List[String]] = {
   def limitedOperation(semaphore: Semaphore)(id: Int): Eru[String | Throwable, String] = {
     semaphore.withPermit {
       Eru.effect {
-        println(s"Operation $id started (concurrent access limited)")
         // Simulate work that uses limited resources
         Thread.sleep(5) // Brief delay for demonstration
         s"Operation $id completed"
@@ -226,8 +225,8 @@ semaphoreResults.foreach(println)
 ```scala mdoc
 // Simulate a connection pool using semaphores and resource management
 case class Connection(id: String) {
-  def execute(query: String): String = s"$id executed: $query"
-  def close(): Unit = println(s"Connection $id returned to pool")
+  def execute(query: String): String = s"executed: $query"
+  def close(): Unit = ()
 }
 
 class ConnectionPool(maxConnections: Int) {
@@ -426,26 +425,14 @@ def producerConsumerDemo(): Eru[String | Throwable, String] = {
     // Producer fiber that adds items to queue
     producer <- Eru.traverse((1 to 5).toList) { i =>
       val item = s"item-$i"
-      queue.put(item).map { _ =>
-        println(s"Produced: $item")
-        s"Produced $item"
-      }.eru
+      queue.put(item).map(_ => s"Produced $item").eru
     }.fork
 
     // Consumer fiber that takes items from queue
     consumer <- (for {
-      item1 <- queue.take.map { item =>
-        println(s"Consumer consumed: $item")
-        item
-      }.eru
-      item2 <- queue.take.map { item =>
-        println(s"Consumer consumed: $item")
-        item
-      }.eru
-      item3 <- queue.take.map { item =>
-        println(s"Consumer consumed: $item")
-        item
-      }.eru
+      item1 <- queue.take.eru
+      item2 <- queue.take.eru
+      item3 <- queue.take.eru
     } yield List(item1, item2, item3)).fork
 
     // Wait for both to complete
@@ -603,7 +590,7 @@ When managing many independent resources (domains in a crawler, tenants in a Saa
 
 A `Ref[Map[K, V]]` requires a global CAS on every update, so updates to unrelated keys contend with each other. `RefMap` uses a `ConcurrentHashMap` internally, so updates to different keys do not share a lock:
 
-```scala mdoc
+```scala mdoc:silent
 import org.ardaproject.eru.prelude.*
 import org.ardaproject.eru.prelude.given
 
@@ -626,8 +613,11 @@ crawlerState.updateOrCreate("new-site.io", DomainState(1, 200)) { s =>
 
 // Read current state
 val state = crawlerState.toMap.unsafeRunSync()
+```
+
+```scala mdoc
 println(s"Tracking ${state.size} domains")
-state.foreach { case (domain, s) =>
+state.toList.sortBy(_._1).foreach { case (domain, s) =>
   println(s"  $domain: ${s.pagesVisited} pages visited")
 }
 ```
@@ -638,7 +628,7 @@ Use `RefMap` instead of `Ref[Map[K, V]]` when you have many keys with independen
 
 A global `Semaphore(10)` limits total concurrency to 10, regardless of which resource is being accessed. `KeyedSemaphore` creates independent semaphores per key, so you can enforce per-host limits without hosts starving each other:
 
-```scala mdoc
+```scala mdoc:silent
 // Per-host concurrency limiter: max 2 concurrent requests per host
 val limiter: KeyedSemaphore[String] = KeyedSemaphore.make[String](2).unsafeRunSync()
 
@@ -661,10 +651,13 @@ val f3 = fetchPage("other.org", "/index").fork.unsafeRunSync()
 val r1 = f1.await.unsafeRunSync()
 val r2 = f2.await.unsafeRunSync()
 val r3 = f3.await.unsafeRunSync()
+```
+
+```scala mdoc
 println(s"Results: $r1, $r2, $r3")
 
 // Inspect active keys
-val activeHosts = limiter.activeKeys.unsafeRunSync()
+val activeHosts = limiter.activeKeys.unsafeRunSync().toList.sorted
 println(s"Active hosts: $activeHosts")
 ```
 

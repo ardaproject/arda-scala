@@ -14,10 +14,9 @@ val program = Eru.effect {
   println("This won't print yet!")
   42
 }
-// program: Eru[Throwable, Int] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@3e488d83
-// )
+```
 
+```scala
 println("Program created, but effect hasn't run")
 // Program created, but effect hasn't run
 
@@ -71,14 +70,13 @@ val safe: Eru[Nothing, Int] = Eru.succeed(42)
 // A program that might fail with String, might produce Int  
 val risky: Eru[String, Int] = Eru.fail("Something went wrong")
 // risky: Eru[String, Int] = Fail("Something went wrong")
+```
 
+```scala
 // A program that might fail with Throwable, might produce String
 val effectful: Eru[Throwable, String] = Eru.effect {
   "Hello from a side effect!"
 }
-// effectful: Eru[Throwable, String] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@5a29c812
-// )
 ```
 
 ### The error type E
@@ -127,23 +125,23 @@ val computed = Eru.succeed {
 import scala.util.Random
 
 // Suspend a side effect - captured for later execution
+val generator = new Random(42)
 val suspended = Eru.effect {
   println("Random number generation")
-  Random.nextInt(100)
+  generator.nextInt(100)
 }
-// suspended: Eru[Throwable, Int] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@387644ab
-// )
+```
 
+```scala
 // Each execution gets a fresh random number
 val first = suspended.unsafeRunSync()
 // Random number generation
-// first: Int = 16
+// first: Int = 30
 val second = suspended.unsafeRunSync()
 // Random number generation
-// second: Int = 91
+// second: Int = 63
 println(s"First: $first, Second: $second")
-// First: 16, Second: 91
+// First: 30, Second: 63
 ```
 
 ### From other types
@@ -153,16 +151,12 @@ import scala.util.Try
 
 // From Try
 val fromTry: Eru[Throwable, Int] = Eru.fromTry(Try(10 / 2))
-// fromTry: Eru[Throwable, Int] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@66cd27a5
-// )
 
 // From Option  
 val fromOption: Eru[String, Int] = Eru.fromOption(Some(42), "Not found")
-// fromOption: Eru[String, Int] = Suspend(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e9a9880@3b7ac22b
-// )
+```
 
+```scala
 // From Either
 val fromEither: Eru[String, Int] = Eru.fromEither(Right(42))
 // fromEither: Eru[String, Int] = Succeed(42)

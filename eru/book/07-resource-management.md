@@ -131,12 +131,19 @@ println(businessResult)
 The next example shows cleanup when the operation fails:
 
 ```scala
+var attempt = 0
+// attempt: Int = 0
+val outcomes = List(true, false, true)
+// outcomes: List[Boolean] = List(true, false, true)
+
 def unreliableResource(): Eru[String, String] = {
   val resource = "important-resource"
   println(s"Acquired: $resource")
   
   // Simulate an operation that might fail
-  val operation = if (scala.util.Random.nextBoolean()) {
+  val succeeds = outcomes(attempt % outcomes.size)
+  attempt += 1
+  val operation = if (succeeds) {
     Eru.succeed("Operation completed")
   } else {
     Eru.fail("Operation failed")
@@ -281,26 +288,16 @@ def pooledOperation(sql: String): Eru[String, String] = {
 }
 
 // Multiple operations sharing the pool
+```
+
+```scala
 val poolResults = for {
   result1 <- pooledOperation("SELECT * FROM users")
   result2 <- pooledOperation("SELECT * FROM orders") 
 } yield List(result1, result2)
-// poolResults: Eru[String, List[String]] = Chain(
-//   source = MapError(
-//     source = Effect(
-//       org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@21324309
-//     ),
-//     f = repl.MdocSession$MdocApp$ConnectionPool$$Lambda/0x000000000ea7ae18@357eaafc
-//   ),
-//   cont = Compose(
-//     first = Step(
-//       f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea7b1e8@193d0b5d,
-//       next = End()
-//     ),
-//     g = repl.MdocSession$MdocApp$$Lambda/0x000000000ea7b5c0@7a4b885c
-//   )
-// )
+```
 
+```scala
 val poolTest = poolResults.unsafeRunSync()
 // Returned conn-2 to pool
 // Returned conn-1 to pool

@@ -118,12 +118,17 @@ println(businessResult)
 The next example shows cleanup when the operation fails:
 
 ```scala mdoc
+var attempt = 0
+val outcomes = List(true, false, true)
+
 def unreliableResource(): Eru[String, String] = {
   val resource = "important-resource"
   println(s"Acquired: $resource")
   
   // Simulate an operation that might fail
-  val operation = if (scala.util.Random.nextBoolean()) {
+  val succeeds = outcomes(attempt % outcomes.size)
+  attempt += 1
+  val operation = if (succeeds) {
     Eru.succeed("Operation completed")
   } else {
     Eru.fail("Operation failed")
@@ -247,11 +252,16 @@ def pooledOperation(sql: String): Eru[String, String] = {
 }
 
 // Multiple operations sharing the pool
+```
+
+```scala mdoc:silent
 val poolResults = for {
   result1 <- pooledOperation("SELECT * FROM users")
   result2 <- pooledOperation("SELECT * FROM orders") 
 } yield List(result1, result2)
+```
 
+```scala mdoc
 val poolTest = poolResults.unsafeRunSync()
 poolTest.foreach(println)
 ```

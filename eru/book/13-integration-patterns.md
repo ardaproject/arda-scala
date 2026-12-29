@@ -76,11 +76,14 @@ class EruUserService(legacy: LegacyUserService) {
 }
 
 // Usage example
-val legacyService = LegacyUserService()
-// legacyService: LegacyUserService = repl.MdocSession$MdocApp$LegacyUserService@2176e9ba
-val eruService = EruUserService(legacyService)
-// eruService: EruUserService = repl.MdocSession$MdocApp$EruUserService@15bfb05f
+```
 
+```scala
+val legacyService = LegacyUserService()
+val eruService = EruUserService(legacyService)
+```
+
+```scala
 def basicIntegrationExample(): Eru[IntegrationError, String] = {
   for {
     user <- eruService.getUser("user123")
@@ -286,9 +289,13 @@ blockingResult match {
 // End o...
 
 // Database pool example
-val connectionPool = BlockingIntegration.ConnectionPool(3)
-// connectionPool: ConnectionPool = repl.MdocSession$MdocApp$BlockingIntegration$ConnectionPool@17853655
+```
 
+```scala
+val connectionPool = BlockingIntegration.ConnectionPool(3)
+```
+
+```scala
 def databaseExample(): Eru[String, List[String]] = {
   val queries = List("SELECT * FROM users", "SELECT * FROM orders", "SELECT * FROM products")
 
@@ -794,7 +801,7 @@ object MigrationStrategies {
     // New audit logging functionality
     def auditLog(action: String, orderId: String): Eru[String, Unit] = {
       Eru.effect {
-        println(s"AUDIT: $action for order $orderId at ${System.currentTimeMillis()}")
+        println(s"AUDIT: $action for order $orderId")
       }.mapError(_.getMessage)
     }
 
@@ -856,16 +863,16 @@ def migrationExample(): Eru[String, String] = {
 }
 
 val migrationResult = migrationExample().unsafeRunSync()
-// AUDIT: PROCESS_START for order ORDER001 at 1798377153231
+// AUDIT: PROCESS_START for order ORDER001
 // Notification: Order ORDER001 completed
-// AUDIT: PROCESS_COMPLETE for order ORDER001 at 1798377153237
-// AUDIT: PROCESS_START for order ORDER002 at 1798377153237
+// AUDIT: PROCESS_COMPLETE for order ORDER001
+// AUDIT: PROCESS_START for order ORDER002
 // Notification: Order ORDER002 completed
-// AUDIT: PROCESS_COMPLETE for order ORDER002 at 1798377153242
-// AUDIT: PROCESS_START for order INVALID003 at 1798377153242
-// AUDIT: PROCESS_START for order ORDER004 at 1798377153242
+// AUDIT: PROCESS_COMPLETE for order ORDER002
+// AUDIT: PROCESS_START for order INVALID003
+// AUDIT: PROCESS_START for order ORDER004
 // Notification: Order ORDER004 completed
-// AUDIT: PROCESS_COMPLETE for order ORDER004 at 1798377153247
+// AUDIT: PROCESS_COMPLETE for order ORDER004
 // migrationResult: String = "Migration completed: 3 successes, 1 failures"
 println(s"Migration result: $migrationResult")
 // Migration result: Migration completed: 3 successes, 1 failures
@@ -952,8 +959,12 @@ object PerformanceIntegration {
   // Example usage of performance patterns
   def performanceExample(): Eru[String, String] = {
     // Resource pool
+    var nextResourceId = 0
     val resourcePool = new ResourcePool(
-      () => ExpensiveResource(s"resource-${System.currentTimeMillis() % 1000}"),
+      () => {
+        nextResourceId += 1
+        ExpensiveResource(s"resource-$nextResourceId")
+      },
       maxSize = 5
     )
 
@@ -992,9 +1003,9 @@ object PerformanceIntegration {
 }
 
 val perfResult = PerformanceIntegration.performanceExample().unsafeRunSync()
-// perfResult: String = "Performance patterns: pool=resource-248 processed: test data, cache=Computed value for key1==Computed value for key1, batches=100"
+// perfResult: String = "Performance patterns: pool=resource-1 processed: test data, cache=Computed value for key1==Computed value for key1, batches=100"
 println(s"Performance integration: $perfResult")
-// Performance integration: Performance patterns: pool=resource-248 processed: test data, cache=Computed value for key1==Computed value for key1, batches=100
+// Performance integration: Performance patterns: pool=resource-1 processed: test data, cache=Computed value for key1==Computed value for key1, batches=100
 ```
 
 ## Key takeaways
