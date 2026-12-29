@@ -1,4 +1,8 @@
+
 # Eru
+
+<img width="128" height="128" alt="Eru" src="https://github.com/user-attachments/assets/f3b3513a-183e-47d1-87e9-4336d342356f" />
+
 
 Eru is an effect system for Scala 3 that runs on Java virtual threads. Every program is a value of type `Eru[E, A]`; `E` is the error channel, and Scala 3 union types keep each possible failure visible at compile time. Operations that may block indefinitely return `Suspending[E, A]`, a type with no synchronous run method, so code that can deadlock does not compile. `bracket` and `ensure` tie resource cleanup to a resource's scope.
 

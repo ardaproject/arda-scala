@@ -414,13 +414,6 @@ val safeFileRead: Eru[Throwable, String] =
   } { reader =>
     Eru.effect(reader.readLine()) // safe usage
   }
-// safeFileRead: Eru[Throwable, String] = Chain(
-//   source = Effect(org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@54243115),
-//   cont = Step(
-//     f = org.ardaproject.eru.Eru$$Lambda/0x000000000e86bb50@d3c8c4e,
-//     next = End()
-//   )
-// )
 ```
 
 Structured concurrency: high-level concurrency primitives take over scheduling and isolation, making correct concurrent code the default.

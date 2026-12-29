@@ -41,7 +41,7 @@ This backend exists for two reasons:
 
 The runtime discovers its backend through `java.util.ServiceLoader`, reading `META-INF/services/org.ardaproject.eru.internal.BackendProvider` from the classpath. The JVM backend registers itself this way; no user configuration is required.
 
-```scala mdoc
+```scala mdoc:silent
 import org.ardaproject.eru.prelude.*
 
 // EruRuntime.create() picks up the registered backend automatically:

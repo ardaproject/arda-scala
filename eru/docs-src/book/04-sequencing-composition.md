@@ -60,12 +60,16 @@ val userProfile = fetchUser(123).flatMap { user =>
 
 val profile = userProfile.unsafeRunSync()
 println(profile)
+```
 
+```scala mdoc:silent
 // Error propagation with flatMap
 val invalidProfile = fetchUser(-1).flatMap { user =>
   fetchUserProfile(user)
 }
+```
 
+```scala mdoc
 val errorResult = invalidProfile.attempt.unsafeRunSync()
 println(s"Error result: $errorResult")
 ```
@@ -107,12 +111,16 @@ val rightSide = Eru.succeed(42)
 val combined = leftSide.zip(rightSide)
 val tuple = combined.unsafeRunSync()
 println(s"Combined: $tuple")
+```
 
+```scala mdoc:silent
 // zip and then map for custom combination
 val customCombined = leftSide.zip(rightSide).map { (str, num) =>
   s"$str + $num = ${str.length + num}"
 }
+```
 
+```scala mdoc
 val custom = customCombined.unsafeRunSync()
 println(custom)
 ```
@@ -158,12 +166,14 @@ println(s"Chain result: $bigChain")
 
 Operations stop as soon as a failure is encountered:
 
-```scala mdoc
+```scala mdoc:silent
 val earlyFailure = Eru.fail("Early error")
   .map(_ => println("This won't print"))
   .map(_ => println("Neither will this"))
   .flatMap(_ => Eru.succeed("Never reached"))
+```
 
+```scala mdoc
 val earlyResult = earlyFailure.attempt.unsafeRunSync()
 println(s"Early failure: $earlyResult")
 ```
@@ -212,7 +222,9 @@ The two sides run sequentially, so `zip` suits cheap computations. For parallel 
 // Independent operations that can be combined
 val config = Eru.succeed("production")
 val version = Eru.succeed("1.0.0")
+```
 
+```scala mdoc:silent
 val appInfo = config.zip(version).map { (env, ver) =>
   s"App running in $env environment, version $ver"
 }
@@ -276,12 +288,17 @@ val step2 = Eru.fail("Something went wrong")
 val step3 = Eru.succeed("Final step")
 
 // Error in the middle stops the chain
+```
+
+```scala mdoc:silent
 val errorChain = for {
   a <- step1
   b <- step2  // This fails
   c <- step3  // Never reached
 } yield (a, b, c)
+```
 
+```scala mdoc
 val errorChainResult = errorChain.attempt.unsafeRunSync()
 println(s"Chain with error: $errorChainResult")
 ```

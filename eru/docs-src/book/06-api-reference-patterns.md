@@ -14,7 +14,9 @@ val success = Eru.succeed(42)
 
 // Pure failure - no effects  
 val failure = Eru.fail("Something went wrong")
+```
 
+```scala mdoc:silent
 // Suspend side effects safely
 val effect = Eru.effect {
   println("This runs when executed")
@@ -27,7 +29,9 @@ val fromOption = Eru.fromOption(Some(42), "Value missing")
 // From Try
 import scala.util.Try
 val fromTry = Eru.fromTry(Try(10 / 2))
+```
 
+```scala mdoc
 // From Either
 val fromEither = Eru.fromEither(Right(42): Either[String, Int])
 ```
@@ -54,7 +58,7 @@ def processFile(path: String): Eru[String, String] =
 
 Use `.attempt.map(_.fold())` for explicit error handling:
 
-```scala mdoc
+```scala mdoc:silent
 val riskyOperation: Eru[String, Int] = Eru.fail("Database error")
 
 // Better - the direct way
@@ -62,7 +66,9 @@ val handled = riskyOperation.attempt.map(_.fold(
   ifFailure = error => s"Error: $error",
   ifSuccess = value => s"Success: $value"
 ))
+```
 
+```scala mdoc
 val result = handled.unsafeRunSync()
 println(result)
 ```
@@ -119,13 +125,18 @@ enum BusinessError:
 
 val networkCall: Eru[NetworkError, String] = Eru.fail(NetworkError.Timeout)
 
+```
+
+```scala mdoc:silent
 // Transform error types
 val businessCall = networkCall.mapError {
   case NetworkError.Timeout => BusinessError.ServiceUnavailable
   case NetworkError.ConnectionFailed => BusinessError.ServiceUnavailable
   case NetworkError.InvalidResponse => BusinessError.InvalidData
 }
+```
 
+```scala mdoc
 val transformedResult = businessCall.attempt.unsafeRunSync()
 println(transformedResult)
 ```
@@ -161,20 +172,28 @@ println(pipelineResult)
 val config = Eru.succeed("production")
 val version = Eru.succeed("1.0.0")
 val features = Eru.succeed(List("auth", "api"))
+```
 
+```scala mdoc:silent
 // Combine independent computations
 val appInfo = config.zip(version).zip(features).map {
   case ((env, ver), feats) => s"App $ver in $env with ${feats.mkString(",")}"
 }
+```
 
+```scala mdoc
 val appResult = appInfo.unsafeRunSync()
 println(appResult)
+```
 
+```scala mdoc:silent
 // Zip with custom combination
 val customZip = config.zip(version).map { (env, ver) =>
   s"Environment: $env, Version: $ver"
 }
+```
 
+```scala mdoc
 val customResult = customZip.unsafeRunSync()
 println(customResult)
 ```
@@ -230,7 +249,7 @@ println(resourceResult)
 
 ### The `ensure` Pattern
 
-```scala mdoc
+```scala mdoc:silent
 val computation = Eru.effect {
   println("Doing important work...")
   "Work complete"
@@ -240,7 +259,9 @@ val computation = Eru.effect {
 val withCleanup = computation.ensure(Eru.effect {
   println("Cleanup performed")
 })
+```
 
+```scala mdoc
 val ensureResult = withCleanup.unsafeRunSync()
 ```
 
@@ -248,19 +269,21 @@ val ensureResult = withCleanup.unsafeRunSync()
 
 ### Tapping into Program Flow
 
-```scala mdoc
+```scala mdoc:silent
 val debuggedProgram = Eru.succeed(42)
   .tap(value => Eru.effect(println(s"Debug: Processing $value")))
   .map(_ * 2)
   .tap(value => Eru.effect(println(s"Debug: Result is $value")))
+```
 
+```scala mdoc
 val debugResult = debuggedProgram.unsafeRunSync()
 println(s"Final: $debugResult")
 ```
 
 ### Timing Operations
 
-```scala mdoc
+```scala mdoc:silent
 def simulateWork(): Eru[Throwable, String] = Eru.effect {
   Thread.sleep(100) // Don't do this in real code - use TestClock for tests
   "Work done"
@@ -292,13 +315,15 @@ println(parseResult)
 
 ### Advanced Retry Pattern
 
-```scala mdoc
-def unreliableOperation(): Eru[String, String] = {
-  if (scala.util.Random.nextDouble() > 0.7) 
-    Eru.succeed("Success")
-  else 
-    Eru.fail("Temporary failure")
-}
+```scala mdoc:silent
+var attempts = 0
+
+def unreliableOperation(): Eru[String, String] =
+  Eru.defer {
+    attempts += 1
+    if (attempts < 3) Eru.fail("Temporary failure")
+    else Eru.succeed("Success")
+  }
 
 // A more sophisticated retry combinator that can be customized
 def retryWithPolicy[E, A](
@@ -334,7 +359,9 @@ val selectiveRetry = retryWithPolicy(
     case _ => true
   }
 )
+```
 
+```scala mdoc
 val retryResult = basicRetry.attempt.unsafeRunSync()
 println(s"Retry result: $retryResult")
 ```
@@ -446,11 +473,16 @@ class MockDatabaseService(responses: Map[Int, Either[String, String]]) extends D
 }
 
 // Usage in tests
+```
+
+```scala mdoc:silent
 val mockDb = MockDatabaseService(Map(
   1 -> Right("Alice"),
   2 -> Left("Database error")
 ))
+```
 
+```scala mdoc
 val mockResult1 = mockDb.findUser(1).unsafeRunSync()
 val mockResult2 = mockDb.findUser(2).attempt.unsafeRunSync()
 println(s"Mock success: $mockResult1")

@@ -291,7 +291,7 @@ object CommunityPatterns {
     }
 
     def healthCheck(): Eru[String, String] = {
-      Eru.succeed(s"Service healthy at ${System.currentTimeMillis()}")
+      Eru.succeed("Service healthy")
     }
   }
 

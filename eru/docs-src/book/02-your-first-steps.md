@@ -70,15 +70,18 @@ The type system makes failure explicit and trackable.
 
 Real programs need to interact with the outside world. Use `Eru.effect` to safely suspend side effects:
 
-```scala mdoc
+```scala mdoc:silent
 import scala.util.Random
 
 // Suspend a side effect - it won't run until the program executes
+val generator = new Random(42)
 val randomProgram: Eru[Throwable, Int] = Eru.effect {
   println("Generating random number...")
-  Random.nextInt(100)
+  generator.nextInt(100)
 }
+```
 
+```scala mdoc
 println("Program created (no side effect yet)")
 
 val number = randomProgram.unsafeRunSync()
@@ -91,7 +94,7 @@ The `println` inside `Eru.effect` happens only when the program runs.
 
 Eru programs can be combined. Let's build a program step by step:
 
-```scala mdoc
+```scala mdoc:silent
 def getUserInput(prompt: String): Eru[Throwable, String] = Eru.effect {
   println(prompt)
   "Eru User" // Simulating user input
@@ -110,7 +113,9 @@ val welcomeProgram: Eru[Throwable, String] = for {
   greeting <- greetUser(name)
   _        <- logMessage(greeting)
 } yield greeting
+```
 
+```scala mdoc
 val finalMessage = welcomeProgram.unsafeRunSync()
 println(s"Result: $finalMessage")
 ```
@@ -121,7 +126,7 @@ Notice how we combined three different programs into one, with different error t
 
 Error handling works similarly to `Either` - you can handle errors explicitly rather than letting them propagate:
 
-```scala mdoc
+```scala mdoc:silent
 val riskyOperation: Eru[String, Int] = Eru.fail("Something went wrong!")
 
 // Convert to a safe program that can't fail
@@ -129,7 +134,9 @@ val safeProgram: Eru[Nothing, String] = riskyOperation.attempt.map(_.fold(
   ifFailure = error => s"Error: $error",
   ifSuccess = value => s"Success: $value"
 ))
+```
 
+```scala mdoc
 val outcome = safeProgram.unsafeRunSync()
 println(outcome)
 ```

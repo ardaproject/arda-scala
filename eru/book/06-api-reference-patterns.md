@@ -16,29 +16,24 @@ val success = Eru.succeed(42)
 // Pure failure - no effects  
 val failure = Eru.fail("Something went wrong")
 // failure: Eru[String, Nothing] = Fail("Something went wrong")
+```
 
+```scala
 // Suspend side effects safely
 val effect = Eru.effect {
   println("This runs when executed")
   scala.util.Random.nextInt(100)
 }
-// effect: Eru[Throwable, Int] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@684c1e94
-// )
 
 // From Option
 val fromOption = Eru.fromOption(Some(42), "Value missing")
-// fromOption: Eru[String, Int] = Suspend(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e9a9880@590bdaf5
-// )
 
 // From Try
 import scala.util.Try
 val fromTry = Eru.fromTry(Try(10 / 2))
-// fromTry: Eru[Throwable, Int] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@bec4f9f
-// )
+```
 
+```scala
 // From Either
 val fromEither = Eru.fromEither(Right(42): Either[String, Int])
 // fromEither: Eru[String, Int] = Succeed(42)
@@ -68,18 +63,15 @@ Use `.attempt.map(_.fold())` for explicit error handling:
 
 ```scala
 val riskyOperation: Eru[String, Int] = Eru.fail("Database error")
-// riskyOperation: Eru[String, Int] = Fail("Database error")
 
 // Better - the direct way
 val handled = riskyOperation.attempt.map(_.fold(
   ifFailure = error => s"Error: $error",
   ifSuccess = value => s"Success: $value"
 ))
-// handled: Eru[Nothing, String] = MapChain(
-//   source = Attempt(Fail("Database error")),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea3ce30@360fd6d5
-// )
+```
 
+```scala
 val result = handled.unsafeRunSync()
 // result: String = "Error: Database error"
 println(result)
@@ -161,18 +153,18 @@ enum BusinessError:
 
 val networkCall: Eru[NetworkError, String] = Eru.fail(NetworkError.Timeout)
 // networkCall: Eru[NetworkError, String] = Fail(Timeout)
+```
 
+```scala
 // Transform error types
 val businessCall = networkCall.mapError {
   case NetworkError.Timeout => BusinessError.ServiceUnavailable
   case NetworkError.ConnectionFailed => BusinessError.ServiceUnavailable
   case NetworkError.InvalidResponse => BusinessError.InvalidData
 }
-// businessCall: Eru[BusinessError, String] = MapError(
-//   source = Fail(Timeout),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea40b68@78e83ffe
-// )
+```
 
+```scala
 val transformedResult = businessCall.attempt.unsafeRunSync()
 // transformedResult: Result[BusinessError, String] = Failure(
 //   ServiceUnavailable
@@ -220,33 +212,30 @@ val version = Eru.succeed("1.0.0")
 // version: Eru[Nothing, String] = Succeed("1.0.0")
 val features = Eru.succeed(List("auth", "api"))
 // features: Eru[Nothing, List[String]] = Succeed(List("auth", "api"))
+```
 
+```scala
 // Combine independent computations
 val appInfo = config.zip(version).zip(features).map {
   case ((env, ver), feats) => s"App $ver in $env with ${feats.mkString(",")}"
 }
-// appInfo: Eru[Nothing, String] = MapChain(
-//   source = Zip(
-//     left = Zip(left = Succeed("production"), right = Succeed("1.0.0")),
-//     right = Succeed(List("auth", "api"))
-//   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea42a58@797d4066
-// )
+```
 
+```scala
 val appResult = appInfo.unsafeRunSync()
 // appResult: String = "App 1.0.0 in production with auth,api"
 println(appResult)
 // App 1.0.0 in production with auth,api
+```
 
+```scala
 // Zip with custom combination
 val customZip = config.zip(version).map { (env, ver) =>
   s"Environment: $env, Version: $ver"
 }
-// customZip: Eru[Nothing, String] = MapChain(
-//   source = Zip(left = Succeed("production"), right = Succeed("1.0.0")),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea434a8@63315dfb
-// )
+```
 
+```scala
 val customResult = customZip.unsafeRunSync()
 // customResult: String = "Environment: production, Version: 1.0.0"
 println(customResult)
@@ -321,19 +310,14 @@ val computation = Eru.effect {
   println("Doing important work...")
   "Work complete"
 }
-// computation: Eru[Throwable, String] = Effect(
-//   org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@5f4cbf15
-// )
 
 // Guaranteed cleanup regardless of success/failure
 val withCleanup = computation.ensure(Eru.effect {
   println("Cleanup performed")
 })
-// withCleanup: Eru[Throwable, String] = Ensure(
-//   source = Effect(org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@5f4cbf15),
-//   finalizer = org.ardaproject.eru.Eru$$Lambda/0x000000000ea37150@702c6250
-// )
+```
 
+```scala
 val ensureResult = withCleanup.unsafeRunSync()
 // Doing important work...
 // Cleanup performed
@@ -349,19 +333,9 @@ val debuggedProgram = Eru.succeed(42)
   .tap(value => Eru.effect(println(s"Debug: Processing $value")))
   .map(_ * 2)
   .tap(value => Eru.effect(println(s"Debug: Result is $value")))
-// debuggedProgram: Eru[Throwable, Int] = Chain(
-//   source = MapChain(
-//     source = Effect(
-//       org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@571bee92
-//     ),
-//     f = scala.Function1$$Lambda/0x000000000e9a07e0@661d4b3d
-//   ),
-//   cont = Step(
-//     f = org.ardaproject.eru.Eru$$Lambda/0x000000000ea377e8@488ebaac,
-//     next = End()
-//   )
-// )
+```
 
+```scala
 val debugResult = debuggedProgram.unsafeRunSync()
 // Debug: Processing 42
 // Debug: Result is 84
@@ -384,13 +358,6 @@ val timedOperation = for {
   result <- simulateWork()
   end    <- Eru.effect(System.currentTimeMillis())
 } yield s"Operation took ${end - start}ms: $result"
-// timedOperation: Eru[Throwable, String] = Chain(
-//   source = Effect(org.ardaproject.eru.Eru$$$Lambda/0x000000000e86b888@4e1420b),
-//   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea4ab70@760fd3ed,
-//     next = End()
-//   )
-// )
 
 // Note: This example uses Thread.sleep only for demonstration
 // In real applications, use proper async operations
@@ -416,12 +383,14 @@ println(parseResult)
 ### Advanced Retry Pattern
 
 ```scala
-def unreliableOperation(): Eru[String, String] = {
-  if (scala.util.Random.nextDouble() > 0.7) 
-    Eru.succeed("Success")
-  else 
-    Eru.fail("Temporary failure")
-}
+var attempts = 0
+
+def unreliableOperation(): Eru[String, String] =
+  Eru.defer {
+    attempts += 1
+    if (attempts < 3) Eru.fail("Temporary failure")
+    else Eru.succeed("Success")
+  }
 
 // A more sophisticated retry combinator that can be customized
 def retryWithPolicy[E, A](
@@ -447,10 +416,6 @@ def retryWithPolicy[E, A](
 
 // Usage with different retry policies
 val basicRetry = retryWithPolicy(unreliableOperation(), maxAttempts = 3)
-// basicRetry: Eru[String, String] = RecoverWith(
-//   source = Succeed("Success"),
-//   pf = <function1>
-// )
 
 val selectiveRetry = retryWithPolicy(
   unreliableOperation(), 
@@ -461,11 +426,9 @@ val selectiveRetry = retryWithPolicy(
     case _ => true
   }
 )
-// selectiveRetry: Eru[String, String] = RecoverWith(
-//   source = Succeed("Success"),
-//   pf = <function1>
-// )
+```
 
+```scala
 val retryResult = basicRetry.attempt.unsafeRunSync()
 // retryResult: Result[String, String] = Success("Success")
 println(s"Retry result: $retryResult")
@@ -596,12 +559,16 @@ class MockDatabaseService(responses: Map[Int, Either[String, String]]) extends D
 }
 
 // Usage in tests
+```
+
+```scala
 val mockDb = MockDatabaseService(Map(
   1 -> Right("Alice"),
   2 -> Left("Database error")
 ))
-// mockDb: MockDatabaseService = repl.MdocSession$MdocApp$MockDatabaseService@64567a8a
+```
 
+```scala
 val mockResult1 = mockDb.findUser(1).unsafeRunSync()
 // mockResult1: String = "Alice"
 val mockResult2 = mockDb.findUser(2).attempt.unsafeRunSync()

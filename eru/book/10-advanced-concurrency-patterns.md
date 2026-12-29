@@ -77,33 +77,33 @@ def testCustomParallel(): Eru[String | Throwable, List[String]] = {
 
   customParallelProcessing(items, maxConcurrency = 3) { item =>
     Eru.effect {
-      s"Processed $item at ${System.currentTimeMillis() % 10000}"
+      s"Processed $item"
     }.mapError(_.getMessage)
   }
 }
 
 val customResults = testCustomParallel().unsafeRunSync()
 // customResults: List[String] = List(
-//   "Processed task-1 at 1243",
-//   "Processed task-2 at 1243",
-//   "Processed task-3 at 1243",
-//   "Processed task-4 at 1244",
-//   "Processed task-5 at 1244",
-//   "Processed task-6 at 1244",
-//   "Processed task-7 at 1244",
-//   "Processed task-8 at 1244"
+//   "Processed task-1",
+//   "Processed task-2",
+//   "Processed task-3",
+//   "Processed task-4",
+//   "Processed task-5",
+//   "Processed task-6",
+//   "Processed task-7",
+//   "Processed task-8"
 // )
 println(s"Custom parallel processing: ${customResults.size} results")
 // Custom parallel processing: 8 results
 customResults.foreach(println)
-// Processed task-1 at 1243
-// Processed task-2 at 1243
-// Processed task-3 at 1243
-// Processed task-4 at 1244
-// Processed task-5 at 1244
-// Processed task-6 at 1244
-// Processed task-7 at 1244
-// Processed task-8 at 1244
+// Processed task-1
+// Processed task-2
+// Processed task-3
+// Processed task-4
+// Processed task-5
+// Processed task-6
+// Processed task-7
+// Processed task-8
 ```
 
 ## Coordination primitives
@@ -231,7 +231,6 @@ def semaphoreExample(): Eru[String | Throwable, List[String]] = {
   def limitedOperation(semaphore: Semaphore)(id: Int): Eru[String | Throwable, String] = {
     semaphore.withPermit {
       Eru.effect {
-        println(s"Operation $id started (concurrent access limited)")
         // Simulate work that uses limited resources
         Thread.sleep(5) // Brief delay for demonstration
         s"Operation $id completed"
@@ -257,12 +256,6 @@ def semaphoreExample(): Eru[String | Throwable, List[String]] = {
 }
 
 val semaphoreResults = semaphoreExample().unsafeRunSync()
-// Operation 2 started (concurrent access limited)
-// Operation 1 started (concurrent access limited)
-// Operation 3 started (concurrent access limited)
-// Operation 5 started (concurrent access limited)
-// Operation 4 started (concurrent access limited)
-// Operation 6 started (concurrent access limited)
 // semaphoreResults: List[String] = List(
 //   "Operation 1 completed",
 //   "Operation 2 completed",
@@ -287,8 +280,8 @@ semaphoreResults.foreach(println)
 ```scala
 // Simulate a connection pool using semaphores and resource management
 case class Connection(id: String) {
-  def execute(query: String): String = s"$id executed: $query"
-  def close(): Unit = println(s"Connection $id returned to pool")
+  def execute(query: String): String = s"executed: $query"
+  def close(): Unit = ()
 }
 
 class ConnectionPool(maxConnections: Int) {
@@ -338,26 +331,21 @@ def connectionPoolDemo(): Eru[String | Throwable, List[String]] = {
 }
 
 val poolResults = connectionPoolDemo().unsafeRunSync()
-// Connection conn-2 returned to pool
-// Connection conn-1 returned to pool
-// Connection conn-5 returned to pool
-// Connection conn-4 returned to pool
-// Connection conn-3 returned to pool
 // poolResults: List[String] = List(
-//   "conn-1 executed: SELECT * FROM table WHERE id = 1",
-//   "conn-2 executed: SELECT * FROM table WHERE id = 2",
-//   "conn-3 executed: SELECT * FROM table WHERE id = 3",
-//   "conn-4 executed: SELECT * FROM table WHERE id = 4",
-//   "conn-5 executed: SELECT * FROM table WHERE id = 5"
+//   "executed: SELECT * FROM table WHERE id = 1",
+//   "executed: SELECT * FROM table WHERE id = 2",
+//   "executed: SELECT * FROM table WHERE id = 3",
+//   "executed: SELECT * FROM table WHERE id = 4",
+//   "executed: SELECT * FROM table WHERE id = 5"
 // )
 println(s"Connection pool operations: ${poolResults.size} completed")
 // Connection pool operations: 5 completed
 poolResults.foreach(println)
-// conn-1 executed: SELECT * FROM table WHERE id = 1
-// conn-2 executed: SELECT * FROM table WHERE id = 2
-// conn-3 executed: SELECT * FROM table WHERE id = 3
-// conn-4 executed: SELECT * FROM table WHERE id = 4
-// conn-5 executed: SELECT * FROM table WHERE id = 5
+// executed: SELECT * FROM table WHERE id = 1
+// executed: SELECT * FROM table WHERE id = 2
+// executed: SELECT * FROM table WHERE id = 3
+// executed: SELECT * FROM table WHERE id = 4
+// executed: SELECT * FROM table WHERE id = 5
 ```
 
 ## Advanced racing patterns
@@ -521,26 +509,14 @@ def producerConsumerDemo(): Eru[String | Throwable, String] = {
     // Producer fiber that adds items to queue
     producer <- Eru.traverse((1 to 5).toList) { i =>
       val item = s"item-$i"
-      queue.put(item).map { _ =>
-        println(s"Produced: $item")
-        s"Produced $item"
-      }.eru
+      queue.put(item).map(_ => s"Produced $item").eru
     }.fork
 
     // Consumer fiber that takes items from queue
     consumer <- (for {
-      item1 <- queue.take.map { item =>
-        println(s"Consumer consumed: $item")
-        item
-      }.eru
-      item2 <- queue.take.map { item =>
-        println(s"Consumer consumed: $item")
-        item
-      }.eru
-      item3 <- queue.take.map { item =>
-        println(s"Consumer consumed: $item")
-        item
-      }.eru
+      item1 <- queue.take.eru
+      item2 <- queue.take.eru
+      item3 <- queue.take.eru
     } yield List(item1, item2, item3)).fork
 
     // Wait for both to complete
@@ -558,14 +534,6 @@ def producerConsumerDemo(): Eru[String | Throwable, String] = {
 }
 
 val producerConsumerResult = producerConsumerDemo().attempt.unsafeRunSync()
-// Produced: item-1
-// Produced: item-2
-// Produced: item-3
-// Consumer consumed: item-1
-// Produced: item-4
-// Consumer consumed: item-2
-// Produced: item-5
-// Consumer consumed: item-3
 // producerConsumerResult: Result[String | Throwable, String] = Success(
 //   "Produced 5 items, consumed 3 items"
 // )
@@ -733,41 +701,32 @@ import org.ardaproject.eru.prelude.given
 case class DomainState(pagesVisited: Int, lastStatus: Int)
 
 val crawlerState: RefMap[String, DomainState] = RefMap.make[String, DomainState].unsafeRunSync()
-// crawlerState: RefMap[String, DomainState] = org.ardaproject.eru.RefMap$RuntimeRefMap@460d722
 
 // Initialize state for two domains
 crawlerState.put("example.com", DomainState(0, 200)).unsafeRunSync()
-// res16: Option[DomainState] = None
 crawlerState.put("other.org", DomainState(0, 200)).unsafeRunSync()
-// res17: Option[DomainState] = None
 
 // Atomic per-key update — updating "example.com" never contends with "other.org"
 crawlerState.update("example.com")(s => s.copy(pagesVisited = s.pagesVisited + 1)).unsafeRunSync()
-// res18: Option[DomainState] = Some(
-//   DomainState(pagesVisited = 1, lastStatus = 200)
-// )
 
 // updateOrCreate handles the "first visit" case without a separate check
 crawlerState.updateOrCreate("new-site.io", DomainState(1, 200)) { s =>
   s.copy(pagesVisited = s.pagesVisited + 1)
 }.unsafeRunSync()
-// res19: DomainState = DomainState(pagesVisited = 1, lastStatus = 200)
 
 // Read current state
 val state = crawlerState.toMap.unsafeRunSync()
-// state: Map[String, DomainState] = Map(
-//   "other.org" -> DomainState(pagesVisited = 0, lastStatus = 200),
-//   "example.com" -> DomainState(pagesVisited = 1, lastStatus = 200),
-//   "new-site.io" -> DomainState(pagesVisited = 1, lastStatus = 200)
-// )
+```
+
+```scala
 println(s"Tracking ${state.size} domains")
 // Tracking 3 domains
-state.foreach { case (domain, s) =>
+state.toList.sortBy(_._1).foreach { case (domain, s) =>
   println(s"  $domain: ${s.pagesVisited} pages visited")
 }
-//   other.org: 0 pages visited
 //   example.com: 1 pages visited
 //   new-site.io: 1 pages visited
+//   other.org: 0 pages visited
 ```
 
 Use `RefMap` instead of `Ref[Map[K, V]]` when you have many keys with independent update patterns.
@@ -779,7 +738,6 @@ A global `Semaphore(10)` limits total concurrency to 10, regardless of which res
 ```scala
 // Per-host concurrency limiter: max 2 concurrent requests per host
 val limiter: KeyedSemaphore[String] = KeyedSemaphore.make[String](2).unsafeRunSync()
-// limiter: KeyedSemaphore[String] = org.ardaproject.eru.KeyedSemaphore$RuntimeKeyedSemaphore@fc01367
 
 def fetchPage(host: String, path: String): Eru[String | Throwable, String] = {
   limiter.withPermit(host) {
@@ -792,28 +750,25 @@ def fetchPage(host: String, path: String): Eru[String | Throwable, String] = {
 
 // These two share the "example.com" semaphore (max 2 concurrent)
 val f1 = fetchPage("example.com", "/page1").fork.unsafeRunSync()
-// f1: Fiber[String | Throwable, String] = UnifiedFiber(3165453282182712137, active)
 val f2 = fetchPage("example.com", "/page2").fork.unsafeRunSync()
-// f2: Fiber[String | Throwable, String] = UnifiedFiber(3165453282182712138, active)
 
 // This uses a separate "other.org" semaphore — never blocked by example.com
 val f3 = fetchPage("other.org", "/index").fork.unsafeRunSync()
-// f3: Fiber[String | Throwable, String] = UnifiedFiber(3165453282182712139, active)
 
 val r1 = f1.await.unsafeRunSync()
-// r1: Exit[String | Throwable, String] = Success("Fetched example.com/page1")
 val r2 = f2.await.unsafeRunSync()
-// r2: Exit[String | Throwable, String] = Success("Fetched example.com/page2")
 val r3 = f3.await.unsafeRunSync()
-// r3: Exit[String | Throwable, String] = Success("Fetched other.org/index")
+```
+
+```scala
 println(s"Results: $r1, $r2, $r3")
 // Results: Success(Fetched example.com/page1), Success(Fetched example.com/page2), Success(Fetched other.org/index)
 
 // Inspect active keys
-val activeHosts = limiter.activeKeys.unsafeRunSync()
-// activeHosts: Set[String] = Set("other.org", "example.com")
+val activeHosts = limiter.activeKeys.unsafeRunSync().toList.sorted
+// activeHosts: List[String] = List("example.com", "other.org")
 println(s"Active hosts: $activeHosts")
-// Active hosts: Set(other.org, example.com)
+// Active hosts: List(example.com, other.org)
 ```
 
 Use `KeyedSemaphore` instead of a global `Semaphore` when different keys should have independent concurrency limits.

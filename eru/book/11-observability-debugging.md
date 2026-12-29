@@ -13,28 +13,28 @@ import org.ardaproject.eru.prelude.*
 class LoggingObserver extends EruObserver {
   def onEvent(event: EruEvent): Unit = {
     event match {
-      case EruEvent.ProgramStart(scopeId) =>
-        println(s"Program started with scope $scopeId")
+      case EruEvent.ProgramStart(_) =>
+        println(s"Program started")
 
-      case EruEvent.ProgramEnd(scopeId, outcome) =>
+      case EruEvent.ProgramEnd(_, outcome) =>
         val outcomeStr = outcome match {
           case EruObserver.Outcome.Success => "Success"
           case EruObserver.Outcome.TypedFailure(error) => s"TypedFailure($error)"
           case EruObserver.Outcome.Defect(throwable) => s"Defect(${throwable.getMessage})"
         }
-        println(s"Program ended with scope $scopeId: $outcomeStr")
+        println(s"Program ended: $outcomeStr")
 
-      case EruEvent.FiberStarted(fiberId) =>
-        println(s"Fiber $fiberId started")
+      case EruEvent.FiberStarted(_) =>
+        println(s"Fiber started")
 
-      case EruEvent.FiberCompleted(fiberId, exit) =>
-        println(s"Fiber $fiberId completed: $exit")
+      case EruEvent.FiberCompleted(_, exit) =>
+        println(s"Fiber completed: $exit")
 
-      case EruEvent.Step(scopeId, label) =>
-        println(s"Debug step [$scopeId]: $label")
+      case EruEvent.Step(_, label) =>
+        println(s"Debug step: $label")
 
-      case _ => // Handle other event types
-        println(s"Other event: $event")
+      case other => // Handle other event types
+        println(s"Other event: ${other.getClass.getSimpleName}")
     }
   }
 }
@@ -51,14 +51,16 @@ def observableProgram(): Eru[String, String] = {
   } yield result
 }
 
-// Run with observer
 val observer = LoggingObserver()
-// observer: LoggingObserver = repl.MdocSession$MdocApp$LoggingObserver@54b64614
+```
+
+```scala
+// Run with observer
 val observedResult = observableProgram().runWith(observer)
-// Program started with scope 3165186113111391631
-// Debug step [3165186113111391631]: Starting computation
-// Debug step [3165186113111391631]: Computation completed with result: Hello, Observable World!
-// Program ended with scope 3165186113111391631: Success
+// Program started
+// Debug step: Starting computation
+// Debug step: Computation completed with result: Hello, Observable World!
+// Program ended: Success
 // observedResult: String = "Hello, Observable World!"
 println(s"Final result: $observedResult")
 // Final result: Hello, Observable World!
@@ -97,14 +99,14 @@ def lifecycleDemo(): Eru[String, String] = {
 }
 
 val lifecycleResult = lifecycleDemo().runWith(observer)
-// Program started with scope 3165186113111391632
-// Debug step [3165186113111391632]: Phase 1: Initialization
-// Debug step [3165186113111391632]: Configuration phase complete: Configuration loaded
-// Debug step [3165186113111391632]: Phase 2: Processing
-// Debug step [3165186113111391632]: Phase 3: Cleanup
+// Program started
+// Debug step: Phase 1: Initialization
+// Debug step: Configuration phase complete: Configuration loaded
+// Debug step: Phase 2: Processing
+// Debug step: Phase 3: Cleanup
 // Resources cleaned up
-// Debug step [3165186113111391632]: All phases complete
-// Program ended with scope 3165186113111391632: Success
+// Debug step: All phases complete
+// Program ended: Success
 // lifecycleResult: String = "Processing completed successfully"
 println(s"Lifecycle demo result: $lifecycleResult")
 // Lifecycle demo result: Processing completed successfully
@@ -147,19 +149,9 @@ def concurrentObservation(): Eru[String | Throwable, List[String]] = {
 }
 
 val concurrentResults = concurrentObservation().runWith(observer)
-// Program started with scope 3165186113111391633
-// Debug step [3165186113111391633]: Starting concurrent operations
-// Fiber 3165453282182712140 started
-// Fiber 3165453282182712141 started
-// Debug step [3165186113111391633]: All workers forked, awaiting completion
-// Fiber 3165453282182712140 completed: Success(Worker 1 completed)
-// Fiber 3165453282182712141 completed: Success(Worker 2 completed)
-// Debug step [3165186113111391633]: All concurrent work completed with 2 results
-// Program ended with scope 3165186113111391633: Success
-// concurrentResults: List[String] = List(
-//   "Worker 1 completed",
-//   "Worker 2 completed"
-// )
+```
+
+```scala
 println(s"Concurrent observation results: ${concurrentResults.mkString(", ")}")
 // Concurrent observation results: Worker 1 completed, Worker 2 completed
 ```
@@ -221,7 +213,7 @@ def checkCredit(customer: Customer, amount: Double): Eru[String, Unit] = {
 }
 
 def processPayment(order: Order): Eru[String, String] = {
-  Eru.succeed(s"Payment-${order.id}-${System.currentTimeMillis() % 1000}")
+  Eru.succeed(s"Payment-${order.id}")
 }
 
 def updateInventory(order: Order): Eru[String, Unit] = {
@@ -236,18 +228,18 @@ val testOrder = Order("ORD-123", "CUST-456", 750.0)
 //   amount = 750.0
 // )
 val orderResult = processOrder(testOrder).attempt.runWith(observer)
-// Program started with scope 3165186113111391634
-// Debug step [3165186113111391634]: Order processing started: orderId=ORD-123, customerId=CUST-456, amount=750.0
-// Debug step [3165186113111391634]: Validating customer
-// Debug step [3165186113111391634]: Customer validated: name=Customer-CUST-456, creditLimit=1000.0
-// Debug step [3165186113111391634]: Performing credit check
-// Debug step [3165186113111391634]: Credit check passed
-// Debug step [3165186113111391634]: Processing payment
-// Debug step [3165186113111391634]: Payment processed: Payment-ORD-123-244
-// Debug step [3165186113111391634]: Updating inventory
-// Debug step [3165186113111391634]: Inventory updated
-// Debug step [3165186113111391634]: Order processing completed: Order ORD-123 processed successfully
-// Program ended with scope 3165186113111391634: Success
+// Program started
+// Debug step: Order processing started: orderId=ORD-123, customerId=CUST-456, amount=750.0
+// Debug step: Validating customer
+// Debug step: Customer validated: name=Customer-CUST-456, creditLimit=1000.0
+// Debug step: Performing credit check
+// Debug step: Credit check passed
+// Debug step: Processing payment
+// Debug step: Payment processed: Payment-ORD-123
+// Debug step: Updating inventory
+// Debug step: Inventory updated
+// Debug step: Order processing completed: Order ORD-123 processed successfully
+// Program ended: Success
 // orderResult: Result[String, String] = Success(
 //   "Order ORD-123 processed successfully"
 // )
@@ -277,29 +269,29 @@ class PerformanceObserver extends EruObserver {
     event match {
       case EruEvent.ProgramStart(scopeId) =>
         startTimes(s"program-$scopeId") = currentTime
-        println(s"📊 Program started with scope $scopeId")
+        println(s"📊 Program started")
 
       case EruEvent.ProgramEnd(scopeId, outcome) =>
         startTimes.get(s"program-$scopeId").foreach { startTime =>
           val duration = currentTime - startTime
-          metrics(s"program-$scopeId-duration") = duration
-          println(s"📊 Program $scopeId executed in ${duration}ms with outcome: $outcome")
+          metrics(s"program-duration") = duration
+          println(s"📊 Program completed with outcome: $outcome")
         }
 
       case EruEvent.FiberStarted(fiberId) =>
         startTimes(s"fiber-$fiberId") = currentTime
-        println(s"📊 Fiber $fiberId started")
+        println(s"📊 Fiber started")
 
       case EruEvent.FiberCompleted(fiberId, exit) =>
         startTimes.get(s"fiber-$fiberId").foreach { startTime =>
           val duration = currentTime - startTime
-          metrics(s"fiber-$fiberId-duration") = duration
-          println(s"📊 Fiber $fiberId completed in ${duration}ms with exit: $exit")
+          metrics(s"fiber-duration") = duration
+          println(s"📊 Fiber completed: $exit")
         }
 
-      case EruEvent.Step(scopeId, label) =>
+      case EruEvent.Step(_, label) =>
         if (label.contains("performance")) {
-          println(s"🔍 Performance marker [$scopeId]: $label")
+          println(s"🔍 Performance marker: $label")
         }
 
       case _ => // Ignore other events
@@ -311,8 +303,9 @@ class PerformanceObserver extends EruObserver {
 
 // Create performance observer
 val perfObserver = PerformanceObserver()
-// perfObserver: PerformanceObserver = repl.MdocSession$MdocApp$PerformanceObserver@3a9746f4
+```
 
+```scala
 // Program with performance markers
 def performanceTrackedProgram(): Eru[String, String] = {
   for {
@@ -340,28 +333,24 @@ def performanceTrackedProgram(): Eru[String, String] = {
 }
 
 val perfResult = performanceTrackedProgram().runWith(perfObserver)
-// 📊 Program started with scope 3165186113111391635
-// 🔍 Performance marker [3165186113111391635]: performance: Starting heavy computation
-// 🔍 Performance marker [3165186113111391635]: performance: Heavy computation completed with result: Heavy computation result: 100010000
-// 🔍 Performance marker [3165186113111391635]: performance: Starting I/O simulation
-// 🔍 Performance marker [3165186113111391635]: performance: I/O operation completed: I/O operation completed
-// 📊 Program 3165186113111391635 executed in 8ms with outcome: Success
+// 📊 Program started
+// 🔍 Performance marker: performance: Starting heavy computation
+// 🔍 Performance marker: performance: Heavy computation completed with result: Heavy computation result: 100010000
+// 🔍 Performance marker: performance: Starting I/O simulation
+// 🔍 Performance marker: performance: I/O operation completed: I/O operation completed
+// 📊 Program completed with outcome: Success
 // perfResult: String = "Heavy computation result: 100010000 | I/O operation completed"
 println(s"Performance tracked result: $perfResult")
 // Performance tracked result: Heavy computation result: 100010000 | I/O operation completed
 
 // Print collected metrics
-val collectedMetrics = perfObserver.getMetrics
-// collectedMetrics: Map[String, Long] = Map(
-//   "program-3165186113111391635-duration" -> 8L
-// )
 println("\nCollected Performance Metrics:")
 // 
 // Collected Performance Metrics:
-collectedMetrics.foreach { case (key, value) =>
-  println(s"  $key: ${value}ms")
+perfObserver.getMetrics.keys.toList.sorted.foreach { key =>
+  println(s"  $key recorded")
 }
-//   program-3165186113111391635-duration: 8ms
+//   program-duration recorded
 ```
 
 ## Tracing
@@ -410,13 +399,9 @@ def correlatedWork(): Eru[String | Throwable, List[String]] = {
 }
 
 val correlatedResult = correlatedWork().attempt.unsafeRunSync()
-// Fiber 3165453282182712142 started
-// Fiber 3165453282182712142 completed: Success(a)
-// Fiber 3165453282182712143 started
-// Fiber 3165453282182712143 completed: Success(b)
-// correlatedResult: Result[String | Throwable, List[String]] = Success(
-//   List("a", "b")
-// )
+```
+
+```scala
 println(s"Correlated work result: $correlatedResult")
 // Correlated work result: Success(List(a, b))
 ```
@@ -426,15 +411,23 @@ println(s"Correlated work result: $correlatedResult")
 The structured-cleanup event trio is emitted by the observable shutdown path:
 
 ```scala
+// Isolated runtime so the cleanup counts cover only this fiber.
+val cleanupRuntime = EruRuntime.create()
+```
+
+```scala
 // Fork a root fiber, then shut the runtime down observably. The observer receives
 // StructuredCleanupStarted, ChildInterruptionRequested (with the root boundary identity
 // FiberId.Root), and StructuredCleanupCompleted.
-val _ = Eru.effect("tracked root work").mapError(_.getMessage).fork.unsafeRunSync()
+val _ = Eru.effect {
+  Thread.sleep(50)
+  "tracked root work"
+}.mapError(_.getMessage).fork(using cleanupRuntime).unsafeRunSync()
 val (interrupted, alreadyCompleted) =
-  runtime.shutdownRootFibers(Some(observer)).unsafeRunSync()
-// Other event: StructuredCleanupStarted(0,1)
-// Other event: ChildInterruptionRequested(0,3165453282182712144,ParentTerminated(0,Success(())),true)
-// Other event: StructuredCleanupCompleted(0,1,0)
+  cleanupRuntime.shutdownRootFibers(Some(observer)).unsafeRunSync()
+// Other event: StructuredCleanupStarted
+// Other event: ChildInterruptionRequested
+// Other event: StructuredCleanupCompleted
 // interrupted: Int = 1
 // alreadyCompleted: Int = 0
 println(s"Shutdown: $interrupted interrupted, $alreadyCompleted already completed")
@@ -479,8 +472,8 @@ class ErrorContextObserver extends EruObserver {
   }
 
   def printAllErrorContexts(): Unit = {
-    errorContexts.foreach { case (programId, context) =>
-      println(s"\nError context for $programId:")
+    errorContexts.values.foreach { context =>
+      println(s"\nError context:")
       context.foreach(step => println(s"  - $step"))
     }
   }
@@ -488,8 +481,9 @@ class ErrorContextObserver extends EruObserver {
 
 // Create error context observer
 val errorObserver = ErrorContextObserver()
-// errorObserver: ErrorContextObserver = repl.MdocSession$MdocApp$ErrorContextObserver@6797fa3
+```
 
+```scala
 // Program that will fail with detailed context
 def failingProgram(): Eru[String, String] = {
   for {
@@ -532,6 +526,9 @@ println(s"Success result: $successResult")
 println("\n=== Testing Failure Case ===")
 // 
 // === Testing Failure Case ===
+```
+
+```scala
 // Simulate failure by using invalid data
 val failureProgram = for {
   _ <- Eru.succeed(()).debug("Starting data validation")
@@ -541,17 +538,9 @@ val failureProgram = for {
   _ <- Eru.succeed(()).debug("Invalid data detected")
   result <- Eru.fail("Data validation failed: contains invalid content")
 } yield result
-// failureProgram: Eru[String, Nothing] = Chain(
-//   source = Debug(
-//     source = Succeed(()),
-//     label = repl.MdocSession$MdocApp$$Lambda/0x000000000eb643f0@30206ad6
-//   ),
-//   cont = Step(
-//     f = repl.MdocSession$MdocApp$$Lambda/0x000000000eb646b8@e74c37d,
-//     next = End()
-//   )
-// )
+```
 
+```scala
 val failureResult = failureProgram.attempt.runWith(errorObserver)
 // failureResult: Result[String, Nothing] = Failure(
 //   "Data validation failed: contains invalid content"
@@ -559,7 +548,7 @@ val failureResult = failureProgram.attempt.runWith(errorObserver)
 println(s"Failure result: $failureResult")
 // Failure result: Failure(Data validation failed: contains invalid content)
 
-// Error contexts are keyed by the program's scope id. Print them all.
+// Print all recorded error contexts.
 errorObserver.printAllErrorContexts()
 ```
 
@@ -571,18 +560,14 @@ errorObserver.printAllErrorContexts()
 // Integration with structured logging systems
 class StructuredLoggingObserver extends EruObserver {
   def onEvent(event: EruEvent): Unit = {
-    val timestamp = System.currentTimeMillis()
-
     val logEntry = event match {
-      case EruEvent.ProgramStart(scopeId) =>
+      case EruEvent.ProgramStart(_) =>
         Map(
           "event" -> "program.start",
-          "scopeId" -> scopeId.toString,
-          "timestamp" -> timestamp.toString,
           "level" -> "INFO"
         )
 
-      case EruEvent.ProgramEnd(scopeId, outcome) =>
+      case EruEvent.ProgramEnd(_, outcome) =>
         val (level, exitType) = outcome match {
           case EruObserver.Outcome.Success => ("INFO", "success")
           case EruObserver.Outcome.TypedFailure(_) => ("WARN", "failure")
@@ -590,17 +575,13 @@ class StructuredLoggingObserver extends EruObserver {
         }
         Map(
           "event" -> "program.end",
-          "scopeId" -> scopeId.toString,
-          "timestamp" -> timestamp.toString,
           "level" -> level,
           "exitType" -> exitType
         )
 
-      case EruEvent.Step(scopeId, label) =>
+      case EruEvent.Step(_, label) =>
         Map(
           "event" -> "debug",
-          "scopeId" -> scopeId.toString,
-          "timestamp" -> timestamp.toString,
           "step" -> label,
           "level" -> "DEBUG"
         )
@@ -610,14 +591,15 @@ class StructuredLoggingObserver extends EruObserver {
     }
 
     // In production, this would integrate with your logging framework
-    println(s"LOG: ${logEntry.map { case (k, v) => s"$k=$v" }.mkString(" ")}")
+    println(s"LOG: ${logEntry.toList.sortBy(_._1).map { case (k, v) => s"$k=$v" }.mkString(" ")}")
   }
 }
 
 // Example usage with structured logging
 val structuredObserver = StructuredLoggingObserver()
-// structuredObserver: StructuredLoggingObserver = repl.MdocSession$MdocApp$StructuredLoggingObserver@2530bf7c
+```
 
+```scala
 def businessProcess(): Eru[String, String] = {
   for {
     _ <- Eru.succeed(()).debug("business.process.start v1.0")
@@ -627,10 +609,10 @@ def businessProcess(): Eru[String, String] = {
 }
 
 val structuredResult = businessProcess().runWith(structuredObserver)
-// LOG: event=program.start scopeId=3165186113111391638 timestamp=1798377152266 level=INFO
-// LOG: step=business.process.start v1.0 timestamp=1798377152267 event=debug scopeId=3165186113111391638 level=DEBUG
-// LOG: step=business.process.end success timestamp=1798377152267 event=debug scopeId=3165186113111391638 level=DEBUG
-// LOG: timestamp=1798377152267 event=program.end exitType=success scopeId=3165186113111391638 level=INFO
+// LOG: event=program.start level=INFO
+// LOG: event=debug level=DEBUG step=business.process.start v1.0
+// LOG: event=debug level=DEBUG step=business.process.end success
+// LOG: event=program.end exitType=success level=INFO
 // structuredResult: String = "Business logic completed"
 println(s"Structured logging result: $structuredResult")
 // Structured logging result: Business logic completed
@@ -705,20 +687,21 @@ class MetricsObserver extends EruObserver {
   def printMetrics(): Unit = {
     println("=== METRICS REPORT ===")
     println("Counters:")
-    getCounters.foreach { case (name, count) =>
+    getCounters.toList.sortBy(_._1).foreach { case (name, count) =>
       println(s"  $name: $count")
     }
-    println("Timers (avg/min/max ms):")
-    getTimerStats.foreach { case (name, (avg, min, max)) =>
-      println(s"  $name: ${avg.round}/${min}/${max}")
+    println("Timers:")
+    getTimerStats.keys.toList.sorted.foreach { name =>
+      println(s"  $name recorded")
     }
   }
 }
 
 // Test metrics collection
 val metricsObserver = MetricsObserver()
-// metricsObserver: MetricsObserver = repl.MdocSession$MdocApp$MetricsObserver@39c92bec
+```
 
+```scala
 def metricsTestProgram(): Eru[String | Throwable, String] = {
   for {
     _ <- Eru.succeed(()).debug("initialization")
@@ -759,14 +742,14 @@ println(s"Metrics test result: $metricsResult")
 metricsObserver.printMetrics()
 // === METRICS REPORT ===
 // Counters:
-//   debug.steps.coordination: 1
-//   programs.completed: 1
 //   debug.steps.completion: 1
+//   debug.steps.coordination: 1
 //   debug.steps.initialization: 1
+//   programs.completed: 1
 //   programs.started: 1
 //   programs.success: 1
-// Timers (avg/min/max ms):
-//   program.duration: 1/1/1
+// Timers:
+//   program.duration recorded
 ```
 
 ## Key takeaways
