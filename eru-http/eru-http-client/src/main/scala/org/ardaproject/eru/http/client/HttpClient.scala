@@ -5,7 +5,8 @@ import org.ardaproject.eru.http.*
 
 /** HTTP client built on Eru effects.
   *
-  * Operations carry a typed `HttpError` error channel and implement RFC 9110 semantics, with RFC
+  * Operations carry a typed `HttpError` error channel, with `withStreamingResponse` widening it to
+  * `HttpError | E` for the callback error type `E`, and implement RFC 9110 semantics, with RFC
   * 9112/9113 messaging and RFC 10008 QUERY support.
   */
 trait HttpClient {
@@ -78,32 +79,46 @@ trait HttpClient {
     *   - Response interceptors run in FIFO order on the final `Response[Body]` after response
     *     parsing and decompression setup and before `use`. A failing interceptor removes the
     *     connection and `use` is not invoked.
-    *   - Automatic decompression of streaming responses wraps the live stream with
-    *     `Compression.decompressChunks` bounded by `maxDecompressedBytes`; `Content-Encoding` and
-    *     `Content-Length` are removed and the body's `contentLength` becomes `None` before `use`.
-    *     Unsupported encodings, `identity`, and decompression-disabled responses pass through with
-    *     headers preserved and, for HTTP/1.1 fixed bodies, the declared `contentLength` kept;
-    *     HTTP/2 stream bodies report `contentLength = None` in the pass-through case. Raw body
-    *     reads remain bounded by `maxResponseBytes`, with HTTP/1.1 fixed declared lengths and
-    *     HTTP/2 declared lengths checked before `use`.
+    *   - Automatic decompression of streaming responses collects every `Content-Encoding` field
+    *     value in received order, splits each value on commas, and decodes the listed codings in
+    *     reverse applied order with `Identity` as a no-op; each decode stage is bounded by
+    *     `maxDecompressedBytes`. A supported full list removes `Content-Encoding` and
+    *     `Content-Length` and sets the body's `contentLength` to `None` before `use`. When
+    *     `automaticDecompression` is enabled, `Compress`, `Custom`, or runtime-unavailable `Brotli`
+    *     fails before `use` with `HttpError.UnsupportedContentEncoding(coding)` naming the coding
+    *     and `RFC 9110 Section 8.4` and removes the connection; when disabled, the body and headers
+    *     pass through with an HTTP/1.1 fixed body's declared `contentLength` kept and HTTP/2 stream
+    *     bodies reporting `contentLength = None`. Raw body reads remain bounded by
+    *     `maxResponseBytes`, with HTTP/1.1 fixed declared lengths and HTTP/2 declared lengths
+    *     checked before `use`.
     *   - `requestTimeout` bounds each HTTP/1.1 live stream read through the pooled reader's
     *     per-read deadline. For HTTP/2 it bounds response headers, each stream pull, and the final
     *     await of the request send fiber; a timeout maps to `HttpError.TimeoutError`. The HTTP/1.1
     *     reader deadline is restored before a connection returns to the pool; a removed connection
     *     is closed instead.
-    *   - The scope owns the pooled connection and any active decompressor until cleanup completes.
-    *     An HTTP/1.1 connection returns to the pool only when `use` succeeds, the underlying parser
-    *     stream completed cleanly to `None` (or the parser produced a bodyless or zero-length
-    *     response), any decompressor completed, the response is keep-alive eligible, and no unread
-    *     bytes remain. An HTTP/2 connection is released to the pool only when `use` succeeds, the
-    *     underlying stream completed cleanly to `None` (or the response was bodyless), the
-    *     decompressor completed, the request send fiber completed with the expected stream ID, and
-    *     no connection or GOAWAY failure occurred. Every other exit, including callback failure, an
+    *   - The scope owns the pooled connection and every decompressor in the chain until cleanup
+    *     completes. In both the materializing and scoped paths, an HTTP/1.1 connection is reused
+    *     only when the response is keep-alive eligible under the HTTP/1.1 keep-alive rules and the
+    *     outgoing request `Connection` connection-option list has no `close` token
+    *     (comma-separated, case-insensitive; the header is preserved on the wire), and a request
+    *     with `Connection: close` removes and closes the connection after the final response (RFC
+    *     9112 Section 9.6). An HTTP/1.1 scoped connection returns to the pool only when `use`
+    *     succeeds, the underlying parser stream completed cleanly to `None` (or the parser produced
+    *     a bodyless or zero-length response), every decompressor in the chain completed and closed,
+    *     no unread bytes remain in the reader, and no response interceptor left the underlying
+    *     parser stream unconsumed. An HTTP/2 scoped connection is released to the pool only when
+    *     `use` succeeds, the underlying stream completed cleanly to `None` (or the response was
+    *     bodyless), every decompressor in the chain completed and closed, the request send fiber
+    *     completed with the expected stream ID, the cached connection is not going away, and no
+    *     connection or GOAWAY failure occurred. Every other exit, including callback failure, an
     *     early return without consuming the stream, a stream pull failure, a send-fiber failure or
-    *     stream-ID mismatch, a redirect hop, or `Connection: close`, removes and closes the
-    *     connection (sending GOAWAY for HTTP/2) and closes any active decompressor. If a cleanly
-    *     completed HTTP/1.1 body leaves extra bytes in the reader, the scope removes the connection
-    *     and fails with `HttpError.ProtocolError`.
+    *     stream-ID mismatch, a redirect hop, or request or response `Connection: close`, removes
+    *     and closes the connection (sending GOAWAY for HTTP/2) and closes every decompressor in the
+    *     chain. If a cleanly completed HTTP/1.1 body leaves extra bytes in the reader, the scope
+    *     removes the connection and fails with `HttpError.ProtocolError`. In the materializing
+    *     path, an HTTP/2 request reuses the cached connection after a clean response unless the
+    *     connection is going away or was removed; the HTTP/1.1 `Connection` header and version
+    *     rules do not apply to HTTP/2.
     *   - Plain HTTP and HTTPS whose ALPN selects `http/1.1`, or any connection when `enableHttp2`
     *     is false, use the HTTP/1.1 path. HTTPS selected as HTTP/2 by ALPN uses the HTTP/2 path.
     *     Server-side HTTP/2 handler streaming (`Body.Stream` and SSE responses) remains fail-closed

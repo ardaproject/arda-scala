@@ -41,16 +41,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `HttpError.InvalidRequest` before `use`. Request preparation, validation/encoding failures,
   redirects, FIFO interceptors, caps, and timeouts match `send`; live HTTP/1.1 stream reads use the
   pooled reader's per-read timeout, and HTTP/2 headers, per-pull reads, and the final bounded
-  send-fiber await map expiry to `HttpError.TimeoutError`. Automatic decompression wraps streaming
-  responses with `Compression.decompressChunks` bounded by `maxDecompressedBytes`, strips
-  `Content-Encoding` and `Content-Length`, and sets the adapted body's `contentLength` to `None`;
-  raw and decompressed cap failures keep the `maxResponseBytes` and `maxDecompressedBytes` shapes.
-  The scope owns the connection, decompressor, and HTTP/2 send fiber on every exit path, reusing an
-  HTTP/1.1 connection only after a cleanly completed, keep-alive-eligible response and an HTTP/2
-  connection only after clean stream completion, decompressor completion, a successful send fiber
-  with the expected stream ID, and no GOAWAY or protocol failure; callback failure, early return,
-  stream failure, send-fiber failure or stream-ID mismatch, redirect hops, unconsumed interceptor
-  bodies, and `Connection: close` remove the connection and send GOAWAY for HTTP/2. Server-side
+  send-fiber await map expiry to `HttpError.TimeoutError`. Automatic decompression collects every
+  `Content-Encoding` field value in received order, splits each value on commas, and decodes the
+  listed codings in reverse applied order with `Identity` as a no-op; each decode stage is bounded by
+  `maxDecompressedBytes`, a supported full list strips `Content-Encoding` and `Content-Length` and
+  sets the adapted body's `contentLength` to `None`, and raw and decompressed cap failures keep the
+  `maxResponseBytes` and `maxDecompressedBytes` shapes. With `automaticDecompression` enabled, a
+  list containing `Compress`, `Custom`, or runtime-unavailable `Brotli` fails before `use` with
+  `HttpError.UnsupportedContentEncoding(coding)` naming the coding and `RFC 9110 Section 8.4` and
+  removes the connection; with it disabled, the body and headers pass through unchanged.
+  The scope owns the connection, every decompressor in the chain, and the HTTP/2 send fiber on every
+  exit path. An HTTP/1.1 connection is reused only after a cleanly completed, keep-alive-eligible
+  response, no unread bytes, and an outgoing request `Connection` option list without `close`
+  (comma-separated, case-insensitive, header preserved on the wire); an HTTP/2 scoped connection is
+  reused only after clean stream completion, completion and closure of every decompressor in the
+  chain, a successful send fiber with the expected stream ID, a cached connection that is not going
+  away, and no GOAWAY or connection failure. Callback failure, early return, stream failure,
+  send-fiber failure or stream-ID mismatch, redirect hops, unconsumed interceptor bodies, and request
+  or response `Connection: close` remove the connection and send GOAWAY for HTTP/2. Server-side
   HTTP/2 handler streaming (`Body.Stream`, `Response.sse`, `Response.withSSE`) remains fail-closed
   with 500 and no stream DATA.
 - `HttpParser.parseResponseWithReaderStreaming` and `ResponseReader.parseResponseStreaming` — additive
@@ -92,14 +100,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the constructor). Unsupported codecs and unavailable brotli fail in the constructor before any
   source pull. `compressStream` and `decompressStream` remain materializing compatibility APIs that
   point new callers to the chunk methods.
-- `ServerSentEvent.parseChunks(stream, onEvent, charset)` — incremental SSE parsing over
+- `ServerSentEvent.parseChunks(stream, onEvent, charset, decoding)` — incremental SSE parsing over
   `ChunkStream`. Pulls one chunk at a time, decodes UTF-8/`charset` across chunk boundaries, emits
-  each event when its terminating blank line arrives, supports CRLF/LF/CR endings including split
-  CRLF, and stops immediately when `onEvent` returns `false` without pulling another chunk. Stream
-  failures map to `ParseError("stream", ...)` after earlier events; SSE parse errors fail
-  immediately. `parse(text)` now supports WHATWG CRLF/LF/CR endings; `parseStream` remains the
-  whole-stream compatibility API. Data-less blocks still dispatch and `id`/`retry` still reset per
-  event.
+  each event when a blank line completes a block containing at least one `data` field, supports
+  CRLF/LF/CR endings including split CRLF, and stops immediately when `onEvent` returns `false`
+  without pulling another chunk. `parse(text)` supports WHATWG CRLF/LF/CR endings; `parseStream`
+  remains the whole-stream compatibility API. `data`, `event`, `id`, and `retry` reset per block.
+- `SseDecoding` — decoding policy for `ServerSentEvent.parse`, `parseChunks`, and `parseStream`, added
+  after the existing parameters so current call sites stay source-compatible. `Replace` is the
+  default and uses the charset decoder replacement contract matching `Bytes.asString`; `Strict`
+  reports malformed or unmappable byte input and an incomplete multi-byte sequence at end of input as
+  a `ParseError` citing `WHATWG Encoding Standard UTF-8 decode` before the affected frame is
+  delivered, and `parse` rejects unpaired UTF-16 surrogates. Events completed in earlier chunks
+  remain delivered when a later chunk fails.
+- `HttpError.UnsupportedContentEncoding(coding: String)` — typed failure naming the unsupported
+  `Content-Encoding` coding with the reference `RFC 9110 Section 8.4`.
 
 ### Changed
 
@@ -167,6 +182,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `InetAddress.ofLiteral` with no DNS lookup.
 - **Blocking sleeps** — the HTTP/2 GOAWAY path and the accept-failure backoff use the Eru runtime
   sleep instead of `Thread.sleep`, so they do not pin a virtual-thread carrier.
+- **SSE grammar conformance** — `ServerSentEvent.parse` and `parseChunks` process a non-empty line
+  without a colon as a field name with an empty value; ignore an `id` value containing U+0000 NULL
+  and continue parsing; dispatch a blank line only when the block contained at least one `data`
+  field (an explicit empty `data:` still dispatches an event with empty data); discard pending event
+  state at end of input without dispatching; strip one leading U+FEFF at stream start, including a
+  BOM split across chunks; and process `retry` only when its value is non-empty ASCII digits,
+  ignoring invalid values and overflow. `data`, `event`, `id`, and `retry` still reset per block,
+  the only remaining divergence from WHATWG EventSource.
+- **SSE stream error channel** — `ServerSentEvent.parseChunks` and `parseStream` now return
+  `ParseError | HttpError`: a `ChunkStream.pull` failure is returned unchanged as its original typed
+  `HttpError`, while SSE syntax errors remain `ParseError`. `parse` keeps
+  `Eru[ParseError, List[ServerSentEvent]]`.
+- **Unknown `Content-Encoding` policy** — when `automaticDecompression = true`, an ordered
+  `Content-Encoding` list containing `Compress`, `Custom`, or runtime-unavailable `Brotli` fails
+  with `HttpError.UnsupportedContentEncoding(coding)` naming the coding and
+  `RFC 9110 Section 8.4` before the body is delivered (`withStreamingResponse` fails before `use`)
+  and removes the connection. `Identity` is a supported no-op. When
+  `automaticDecompression = false`, the body and `Content-Encoding`/`Content-Length` headers pass
+  through unchanged.
 
 ### Fixed
 
@@ -309,6 +343,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HTTP/1.1 absolute-form `Host` replacement share one scheme-aware default-port rule (`http` 80,
   `https` 443), so `http://host:443` and `https://host:80` retain their explicit ports while true
   scheme defaults are omitted.
+- **HTTP/1.1 request `Connection: close`** — the reuse decision now checks the outgoing request's
+  comma-separated `Connection` connection-option list case-insensitively, so a request carrying
+  `close` (for example `Connection: close` or `Connection: close, foo`) does not reuse the
+  connection and closes it after the final response (RFC 9112 Section 9.6); the header stays intact
+  on the wire, and response `Connection: close` and HTTP/1.0 keep-alive behavior are unchanged.
+- **HTTP/2 connection reuse** — a clean materializing HTTP/2 response now returns the cached
+  connection to the pool unless the connection is going away or was removed, instead of opening a
+  new connection for each request; the HTTP/1.1 `Connection` header and version rules do not apply
+  to HTTP/2 (RFC 9113 Section 8.2.2).
+- **`Content-Encoding` list decoding** — the client now collects every `Content-Encoding` field
+  value in received order (combining multiple field lines per RFC 9110 Section 5.3), splits each
+  value on commas, and decodes the listed codings in reverse applied order on both the materializing
+  and streaming paths; `Identity` entries are no-ops and each decode stage is bounded by
+  `maxDecompressedBytes`. `Content-Encoding` is removed only when the full list decodes; a present
+  `Content-Length` is updated to the decoded byte length for `Body.Text` and `Body.Binary` and
+  removed for streaming bodies; every decompressor in a chain is closed on completion, early return,
+  callback failure, or stream failure, and a terminal stream failure is cached per stream step.
+- **TLS handshake timeout** — the client's TLS handshake, including ALPN negotiation, is now bounded
+  by `HttpClientConfig.connectTimeout`; handshake expiry fails with `HttpError.TimeoutError` and
+  closes the socket so no TLS channel or pooled connection survives. Non-timeout handshake failures
+  keep the `HttpError.NetworkError` shape.
+- **SSE error reference** — SSE syntax `ParseError` values now carry `WHATWG HTML §9.2.6` instead of
+  `RFC 9111`.
 
 ### Build
 
