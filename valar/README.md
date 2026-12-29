@@ -1,3 +1,5 @@
+<img width="128" height="128" alt="valar-icon-small" src="https://github.com/user-attachments/assets/76b1212b-f9a7-4114-ad8b-a0a5c8afa99e" />
+
 # Valar - type-safe validation for Scala 3
 
 [![Maven Central](https://img.shields.io/maven-central/v/org.ardaproject/valar-core_3?label=maven-central&style=flat-square)](https://central.sonatype.com/artifact/org.ardaproject/valar-core_3)
