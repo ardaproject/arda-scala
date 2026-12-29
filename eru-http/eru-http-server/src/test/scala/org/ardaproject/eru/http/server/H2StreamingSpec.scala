@@ -293,24 +293,198 @@ class H2StreamingSpec extends FunSuite {
     }
   }
 
-  test("Body.StreamWithTrailers over HTTP/2 yields 500 before headers and emits no trailers") {
+  test("Body.StreamWithTrailers over HTTP/2 streams chunks then trailer HEADERS carrying END_STREAM") {
+    val trailerEvaluations = Ref.make(0).assertSuccess
+    val chunks = ChunkStream.fromChunks(Chunk.fromString("hello "), Chunk.fromString("world"))
+    val trailers = trailerEvaluations.update(_ + 1).map(_ => List("x-checksum" -> "abc", "x-trace" -> "42"))
+    val handler: RequestHandler =
+      _ => Eru.succeed(Response.ok(Body.StreamWithTrailers(Eru.succeed(chunks), None, None, trailers)))
+
+    val frames = performRaw(handler, path = "/trailers")
+    assertEquals(stream1Status(frames), Some("200"), s"frames: ${describe(frames)}")
+    val headerFrames = headersFramesForStream(frames, 1)
+    assertEquals(headerFrames.length, 2, s"expected initial and trailer HEADERS; frames: ${describe(frames)}")
+    assert(!headerFrames.head.isEndStream, "initial response HEADERS must not set END_STREAM")
+    assert(headerFrames.head.isEndHeaders)
+    val dataFrames = frames.filter(f => f.streamId == 1 && f.frameType == FrameData)
+    assert(dataFrames.nonEmpty, s"expected DATA frames; frames: ${describe(frames)}")
+    assert(dataFrames.forall(!_.isEndStream), "DATA must not end the stream when trailers follow")
+    assertEquals(dataText(frames, 1), "hello world")
+    val trailer = headerFrames(1)
+    assert(trailer.isEndStream, "trailer HEADERS must carry END_STREAM")
+    assert(trailer.isEndHeaders, "trailer block must set END_HEADERS")
+    assertEquals(decodeHeaders(trailer), List("x-checksum" -> "abc", "x-trace" -> "42"))
+    assert(
+      frames.indexOf(trailer) > frames.lastIndexWhere(f => f.frameType == FrameData),
+      s"trailer HEADERS must follow all DATA; frames: ${describe(frames)}"
+    )
+    assert(
+      !frames.exists(f => f.frameType == FrameRstStream || f.frameType == FrameGoAway),
+      s"clean trailer completion must not reset or go away; frames: ${describe(frames)}"
+    )
+    assertEquals(trailerEvaluations.get.assertSuccess, 1)
+  }
+
+  test("HEAD with StreamWithTrailers emits HEADERS END_STREAM and pulls or evaluates nothing") {
     val pulls = Ref.make(0).assertSuccess
     val trailerEvaluations = Ref.make(0).assertSuccess
-    val stream = ChunkStream.eval(pulls.update(_ + 1).map(_ => ChunkStream.fromString("hello")))
-    val trailers = trailerEvaluations.update(_ + 1).map(_ => List("X-Trailer" -> "value"))
+    val stream = ChunkStream.eval(pulls.update(_ + 1).map(_ => ChunkStream.fromString("head trailer body")))
+    val trailers = trailerEvaluations.update(_ + 1).map(_ => List("x-trailer" -> "value"))
     val handler: RequestHandler =
       _ => Eru.succeed(Response.ok(Body.StreamWithTrailers(Eru.succeed(stream), None, None, trailers)))
 
-    val frames = performRaw(handler)
-    assertEquals(stream1Status(frames), Some("500"), s"frames: ${describe(frames)}")
-    assertEquals(dataText(frames, 1), "Internal Server Error")
-    assertEquals(pulls.get.assertSuccess, 0, "rejected trailer body must not pull chunks")
-    assertEquals(trailerEvaluations.get.assertSuccess, 0, "rejected trailer body must not evaluate trailers")
-    assertEquals(
-      frames.count(f => f.streamId == 1 && f.frameType == FrameHeaders),
-      1,
-      s"rejected trailer body must send only the 500 HEADERS; frames: ${describe(frames)}"
+    val frames = performRaw(handler, method = "HEAD")
+    assertEquals(stream1Status(frames), Some("200"), s"frames: ${describe(frames)}")
+    val headerFrames = headersFramesForStream(frames, 1)
+    assertEquals(headerFrames.length, 1, s"HEAD must emit only initial HEADERS; frames: ${describe(frames)}")
+    assert(headerFrames.head.isEndStream, "HEAD HEADERS must carry END_STREAM")
+    assert(
+      !frames.exists(f => f.streamId == 1 && f.frameType == FrameData),
+      s"HEAD must not emit DATA; frames: ${describe(frames)}"
     )
+    assertEquals(pulls.get.assertSuccess, 0, "HEAD trailer body must not pull chunks")
+    assertEquals(trailerEvaluations.get.assertSuccess, 0, "HEAD trailer body must not evaluate trailers")
+  }
+
+  test("204 and 304 carrying StreamWithTrailers yield 500 before headers and evaluate nothing") {
+    List(StatusCode.NoContent -> "204", StatusCode.NotModified -> "304").foreach { case (status, label) =>
+      val pulls = Ref.make(0).assertSuccess
+      val trailerEvaluations = Ref.make(0).assertSuccess
+      val stream = ChunkStream.eval(pulls.update(_ + 1).map(_ => ChunkStream.fromString("x")))
+      val trailers = trailerEvaluations.update(_ + 1).map(_ => List("x-trailer" -> "value"))
+      val handler: RequestHandler =
+        _ =>
+          Eru.succeed(
+            Response(status, Headers.empty, Body.StreamWithTrailers(Eru.succeed(stream), None, None, trailers))
+          )
+
+      val frames = performRaw(handler)
+      assertEquals(stream1Status(frames), Some("500"), s"$label frames: ${describe(frames)}")
+      assertEquals(dataText(frames, 1), "Internal Server Error", s"$label expected 500 body")
+      assertEquals(pulls.get.assertSuccess, 0, s"$label rejected trailer body must not pull chunks")
+      assertEquals(trailerEvaluations.get.assertSuccess, 0, s"$label rejected trailer body must not evaluate trailers")
+      assertEquals(
+        headersFramesForStream(frames, 1).length,
+        1,
+        s"$label must send only the 500 HEADERS; frames: ${describe(frames)}"
+      )
+    }
+  }
+
+  test("HTTP/2 trailer bodies with declared contentLength or explicit Content-Length yield 500 before headers") {
+    val explicitContentLength = Headers.empty.add(HeaderNames.ContentLength, "5").assertSuccess
+    val cases: List[(String, Option[Long], Headers)] = List(
+      ("declared contentLength", Some(5L), Headers.empty),
+      ("explicit Content-Length", None, explicitContentLength)
+    )
+    cases.foreach { case (label, length, headers) =>
+      val pulls = Ref.make(0).assertSuccess
+      val trailerEvaluations = Ref.make(0).assertSuccess
+      val stream = ChunkStream.eval(pulls.update(_ + 1).map(_ => ChunkStream.fromString("hello")))
+      val trailers = trailerEvaluations.update(_ + 1).map(_ => List("x-trailer" -> "value"))
+      val handler: RequestHandler =
+        _ =>
+          Eru.succeed(
+            Response(StatusCode.Ok, headers, Body.StreamWithTrailers(Eru.succeed(stream), length, None, trailers))
+          )
+
+      val frames = performRaw(handler)
+      assertEquals(stream1Status(frames), Some("500"), s"$label frames: ${describe(frames)}")
+      assertEquals(dataText(frames, 1), "Internal Server Error", s"$label expected 500 body")
+      assertEquals(pulls.get.assertSuccess, 0, s"$label must not pull chunks")
+      assertEquals(trailerEvaluations.get.assertSuccess, 0, s"$label must not evaluate trailers")
+      assertEquals(
+        headersFramesForStream(frames, 1).length,
+        1,
+        s"$label must emit only the 500 HEADERS; frames: ${describe(frames)}"
+      )
+    }
+  }
+
+  private def assertTrailerFailure(
+    handler: RequestHandler,
+    expectedRst: H2ErrorCode,
+    label: String
+  ): Unit = {
+    val frames = performRaw(handler)
+    assertEquals(stream1Status(frames), Some("200"), s"$label frames: ${describe(frames)}")
+    val headerFrames = headersFramesForStream(frames, 1)
+    assertEquals(
+      headerFrames.length,
+      1,
+      s"$label must emit no trailer HEADERS; frames: ${describe(frames)}"
+    )
+    assert(!headerFrames.head.isEndStream, s"$label initial HEADERS must not set END_STREAM")
+    val rsts = frames.filter(f => f.streamId == 1 && f.frameType == FrameRstStream)
+    assertEquals(rsts.length, 1, s"$label expected exactly one RST_STREAM; frames: ${describe(frames)}")
+    assertEquals(rsts.head.rstErrorCode, Some(expectedRst.value), s"$label wrong RST code")
+    assertEquals(rsts.head.payload.length, 4, s"$label RST_STREAM must carry only the error code")
+    assert(
+      !frames.exists(f => f.streamId == 1 && f.frameType == FrameData && f.isEndStream),
+      s"$label must not complete the stream with END_STREAM; frames: ${describe(frames)}"
+    )
+    assert(
+      !frames.exists(f => f.frameType == FrameGoAway),
+      s"$label must not tear down the connection; frames: ${describe(frames)}"
+    )
+  }
+
+  test("HTTP/2 trailer producer failure and defect after DATA send one RST_STREAM(INTERNAL_ERROR)") {
+    val failing: RequestHandler = _ =>
+      Eru.succeed(
+        Response.ok(
+          Body.StreamWithTrailers(
+            Eru.succeed(ChunkStream.fromString("hello")),
+            None,
+            None,
+            Eru.fail(HttpError.NetworkError("secret trailer failure text", None))
+          )
+        )
+      )
+    assertTrailerFailure(failing, H2ErrorCode.InternalError, "failing trailer producer")
+    val frames = performRaw(failing)
+    assert(!dataText(frames, 1).contains("secret trailer failure text"), "trailer failure text leaked")
+
+    val defective: RequestHandler = _ =>
+      Eru.succeed(
+        Response.ok(
+          Body.StreamWithTrailers(
+            Eru.succeed(ChunkStream.fromString("hello")),
+            None,
+            None,
+            Eru.defect(new RuntimeException("secret trailer defect text"))
+          )
+        )
+      )
+    assertTrailerFailure(defective, H2ErrorCode.InternalError, "defective trailer producer")
+    assert(!dataText(performRaw(defective), 1).contains("secret trailer defect text"))
+  }
+
+  test("HTTP/2 malformed generated trailers send one RST_STREAM(PROTOCOL_ERROR) with no partial trailer block") {
+    val cases: List[(String, List[(String, String)])] = List(
+      "forbidden field" -> List("Content-Length" -> "5"),
+      "pseudo-header field" -> List(":path" -> "/evil"),
+      "invalid field name" -> List("X Bad" -> "value"),
+      "invalid field value" -> List("x-test" -> "bad\r\nvalue"),
+      "65 fields" -> (1 to 65).toList.map(i => s"x-t$i" -> "v"),
+      "over 8 KiB" -> List("x-big" -> ("a" * 8160))
+    )
+
+    cases.foreach { case (label, fields) =>
+      val handler: RequestHandler = _ =>
+        Eru.succeed(
+          Response.ok(
+            Body.StreamWithTrailers(
+              Eru.succeed(ChunkStream.fromString("hello")),
+              None,
+              None,
+              Eru.succeed(fields)
+            )
+          )
+        )
+      assertTrailerFailure(handler, H2ErrorCode.ProtocolError, label)
+      assertEquals(dataText(performRaw(handler), 1), "hello", s"$label body must be intact before reset")
+    }
   }
 
   test("pre-header handler failure and invalid response keep the 500 mapping") {
@@ -622,6 +796,216 @@ class H2StreamingSpec extends FunSuite {
             assert(elapsedMillis < 2000L, s"shutdown took ${elapsedMillis}ms, expected bounded shutdown")
           case other =>
             fail(s"expected an SSLSocket, got: ${other.getClass.getName}")
+        }
+      } finally Try(client.close()): Unit
+    } finally Try(java.nio.file.Files.deleteIfExists(handle.keystorePath)): Unit
+  }
+
+  test(
+    "client RST_STREAM after DATA while a trailer producer is pending writes no trailer block and runs the finalizer"
+  ) {
+    val trailerStarted = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val gate = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val finalizerRan = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val trailers =
+      signal(trailerStarted)
+        .flatMap(_ => gate.await.eru)
+        .ensure(signal(finalizerRan))
+        .map(_ => List("x-trailer" -> "value"))
+    val handler: RequestHandler = req =>
+      if req.uri.path == "/trailers" then
+        Eru.succeed(
+          Response.ok(
+            Body.StreamWithTrailers(Eru.succeed(ChunkStream.fromString("body")), None, None, trailers)
+          )
+        )
+      else Eru.succeed(Response.ok(Body.text("ok")))
+
+    withTlsH2Server(handler) { address =>
+      withRawH2(address) { (_, out, in) =>
+        sendRequest(out, 1, address, path = "/trailers")
+        out.flush()
+        val initial = readFramesUntil(in)(f => f.streamId == 1 && f.frameType == FrameData && f.payload.nonEmpty)
+        assertEquals(stream1Status(initial), Some("200"), s"frames: ${describe(initial)}")
+        await(trailerStarted.await.eru)
+        writeFrame(out, FrameRstStream, 0, 1, java.nio.ByteBuffer.allocate(4).putInt(H2ErrorCode.Cancel.value).array())
+        out.flush()
+        sleepMillis(150)
+        gate.succeed(()).eru.assertSuccess
+        await(finalizerRan.await.eru)
+
+        sendRequest(out, 3, address, path = "/fixed")
+        out.flush()
+        val rest = readFramesForStreams(in, out, Set(3))
+        val all = initial ++ rest
+        assertEquals(
+          headersFramesForStream(all, 1).length,
+          1,
+          s"no trailer HEADERS after RST; frames: ${describe(all)}"
+        )
+        assert(
+          !all.exists(f => f.streamId == 1 && f.frameType == FrameRstStream),
+          s"server must not answer peer RST with RST_STREAM; frames: ${describe(all)}"
+        )
+        assertEquals(
+          rest
+            .find(f => f.streamId == 3 && f.frameType == FrameHeaders)
+            .map(f => decodeHeaders(f).collectFirst { case (":status", v) => v }),
+          Some(Some("200")),
+          s"frames: ${describe(rest)}"
+        )
+        assertEquals(dataText(rest, 3), "ok")
+      }
+    }
+  }
+
+  test(
+    "peer GOAWAY after DATA while a trailer producer is pending closes without a trailer block and runs the finalizer"
+  ) {
+    val trailerStarted = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val gate = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val finalizerRan = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val trailers =
+      signal(trailerStarted)
+        .flatMap(_ => gate.await.eru)
+        .ensure(signal(finalizerRan))
+        .map(_ => List("x-trailer" -> "value"))
+    val handler: RequestHandler = _ =>
+      Eru.succeed(
+        Response.ok(Body.StreamWithTrailers(Eru.succeed(ChunkStream.fromString("body")), None, None, trailers))
+      )
+
+    withTlsH2Server(handler) { address =>
+      withRawH2(address) { (_, out, in) =>
+        sendRequest(out, 1, address, path = "/trailers")
+        out.flush()
+        val initial = readFramesUntil(in)(f => f.streamId == 1 && f.frameType == FrameData && f.payload.nonEmpty)
+        assertEquals(stream1Status(initial), Some("200"), s"frames: ${describe(initial)}")
+        await(trailerStarted.await.eru)
+
+        val goawayPayload = java.nio.ByteBuffer.allocate(8).putInt(1).putInt(H2ErrorCode.NoError.value).array()
+        writeFrame(out, FrameGoAway, 0, 0, goawayPayload)
+        out.flush()
+        sleepMillis(150)
+        gate.succeed(()).eru.assertSuccess
+        await(finalizerRan.await.eru)
+
+        val frames = scala.collection.mutable.ListBuffer.empty[RawFrame]
+        var eof = false
+        while !eof && frames.length < 64 do {
+          try frames += readFrame(in)
+          catch { case _: EOFException | _: java.io.IOException => eof = true }
+        }
+        val all = initial ++ frames.toList
+        assert(eof, s"server must close after peer GOAWAY; frames: ${describe(all)}")
+        assertEquals(
+          headersFramesForStream(all, 1).length,
+          1,
+          s"no trailer HEADERS after GOAWAY; frames: ${describe(all)}"
+        )
+        assert(
+          !all.exists(f => f.streamId == 1 && f.frameType == FrameRstStream),
+          s"server must not send RST_STREAM on GOAWAY; frames: ${describe(all)}"
+        )
+      }
+    }
+  }
+
+  test("concurrent streaming responses with trailers keep trailer blocks parseable and ordered after DATA") {
+    val expectedA = "A" * 20000
+    val expectedB = "B" * 20000
+    val expectedC = "C" * 20000
+
+    val handler: RequestHandler = req =>
+      Eru.succeed(
+        Response.ok(
+          Body.StreamWithTrailers(
+            Eru.succeed(ChunkStream.fromString(req.uri.path match {
+              case "/a" => expectedA
+              case "/b" => expectedB
+              case _ => expectedC
+            })),
+            None,
+            None,
+            Eru.succeed(List(s"x-path-${req.uri.path.stripPrefix("/")}" -> req.uri.path))
+          )
+        )
+      )
+
+    withTlsH2Server(handler) { address =>
+      withRawH2(address) { (_, out, in) =>
+        sendRequest(out, 1, address, path = "/a")
+        sendRequest(out, 3, address, path = "/b")
+        sendRequest(out, 5, address, path = "/c")
+        out.flush()
+        val frames = readFramesForStreams(in, out, Set(1, 3, 5), maxFrames = 1024, replenishWindows = true)
+        assert(
+          !frames.exists(f => f.frameType == FrameRstStream || f.frameType == FrameGoAway),
+          s"no stream or connection error expected; frames: ${describe(frames)}"
+        )
+        List((1, expectedA, "/a"), (3, expectedB, "/b"), (5, expectedC, "/c")).foreach {
+          case (streamId, expected, path) =>
+            val headers = headersFramesForStream(frames, streamId)
+            assertEquals(headers.length, 2, s"stream $streamId must have initial and trailer HEADERS")
+            assert(!headers.head.isEndStream, s"stream $streamId initial HEADERS must not end")
+            assert(headers(1).isEndStream, s"stream $streamId trailer HEADERS must end")
+            assertEquals(dataText(frames, streamId), expected, s"stream $streamId payload corrupted")
+            assertEquals(
+              trailerFields(frames, streamId),
+              List(s"x-path-${path.stripPrefix("/")}" -> path)
+            )
+            assert(
+              frames.indexOf(headers(1)) > frames.lastIndexWhere(f =>
+                f.streamId == streamId && f.frameType == FrameData
+              ),
+              s"stream $streamId trailer must follow its DATA"
+            )
+        }
+      }
+    }
+  }
+
+  test("graceful shutdown with a blocked trailer producer is bounded and runs the finalizer") {
+    val trailerStarted = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val gate = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val finalizerRan = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val trailers =
+      signal(trailerStarted)
+        .flatMap(_ => gate.await.eru)
+        .ensure(signal(finalizerRan))
+        .map(_ => List("x-trailer" -> "value"))
+    val handler: RequestHandler = _ =>
+      Eru.succeed(
+        Response.ok(Body.StreamWithTrailers(Eru.succeed(ChunkStream.fromString("body")), None, None, trailers))
+      )
+
+    val handle = startTlsH2Server(handler, _.withGracefulShutdownTimeout(2.seconds))
+    try {
+      val client = new Socket(handle.address.host, handle.address.port)
+      try {
+        trustAllSocketFactory.createSocket(client, handle.address.host, handle.address.port, true) match {
+          case tls: SSLSocket =>
+            val params = tls.getSSLParameters
+            params.setApplicationProtocols(Array("h2"))
+            tls.setSSLParameters(params)
+            tls.setSoTimeout(5000)
+            tls.startHandshake()
+            val out = tls.getOutputStream
+            out.write(ClientPreface)
+            writeFrame(out, FrameSettings, 0, 0, settingsPayload(Nil))
+            sendRequest(out, 1, handle.address, path = "/trailers")
+            out.flush()
+            val in = new DataInputStream(tls.getInputStream)
+            val initial = readFramesUntil(in)(f => f.streamId == 1 && f.frameType == FrameData && f.payload.nonEmpty)
+            assertEquals(stream1Status(initial), Some("200"), s"frames: ${describe(initial)}")
+            await(trailerStarted.await.eru)
+
+            val started = System.nanoTime()
+            handle.shutdown()
+            val elapsedMillis = (System.nanoTime() - started) / 1_000_000L
+            await(finalizerRan.await.eru, Duration.ofMillis(100))
+            assert(elapsedMillis < 2500L, s"shutdown took ${elapsedMillis}ms, expected within timeout slack")
+          case other => fail(s"expected an SSLSocket, got: ${other.getClass.getName}")
         }
       } finally Try(client.close()): Unit
     } finally Try(java.nio.file.Files.deleteIfExists(handle.keystorePath)): Unit

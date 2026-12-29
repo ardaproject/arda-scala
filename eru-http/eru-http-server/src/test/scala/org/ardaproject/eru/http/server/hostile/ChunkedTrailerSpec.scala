@@ -311,4 +311,54 @@ class ChunkedTrailerSpec extends HostileTestBase {
       }
       .assertSuccess
   }
+
+  // --------------------------------------------------------------------
+  // Scenario 6: trailer limits enforced by the shared validator
+  // --------------------------------------------------------------------
+
+  private def postChunkedWithTrailers(trailerLines: String): Int = {
+    val req =
+      "POST / HTTP/1.1\r\n" +
+        "Host: x\r\n" +
+        "Transfer-Encoding: chunked\r\n" +
+        "Connection: close\r\n" +
+        "\r\n" +
+        "5\r\nhello\r\n" +
+        "0\r\n" +
+        trailerLines +
+        "\r\n"
+    HttpServer
+      .scoped(cfg)(handler) { server =>
+        server.start.flatMap { address =>
+          Eru.effect {
+            val s = new Socket(address.host, address.port)
+            try {
+              s.setSoTimeout(3000)
+              s.getOutputStream.write(req.getBytes("US-ASCII"))
+              s.getOutputStream.flush()
+              val in = new BufferedReader(new InputStreamReader(s.getInputStream))
+              readOneResponse(in)._1
+            } finally Try(s.close()): Unit
+          }.mapError(e => HttpError.NetworkError(s"test: ${e.getMessage}", Some(e)))
+        }
+      }
+      .assertSuccess
+  }
+
+  test("chunked: 65 request trailer fields are rejected as 400") {
+    requireHostileMode()
+    val trailers = (1 to 65).map(i => s"X-T-$i: v\r\n").mkString
+    assertEquals(postChunkedWithTrailers(trailers), 400)
+  }
+
+  test("chunked: over-8-KiB request trailer section is rejected as 400") {
+    requireHostileMode()
+    val trailers = (1 to 30).map(i => s"X-T-$i: ${"a" * 280}\r\n").mkString
+    assertEquals(postChunkedWithTrailers(trailers), 400)
+  }
+
+  test("chunked: pseudo-header request trailer field is rejected as 400") {
+    requireHostileMode()
+    assertEquals(postChunkedWithTrailers(":path: /evil\r\n"), 400)
+  }
 }

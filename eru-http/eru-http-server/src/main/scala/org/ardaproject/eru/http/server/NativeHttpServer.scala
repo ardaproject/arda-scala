@@ -571,11 +571,12 @@ private[server] final class NativeHttpServer(
     * response answers 500 through `errorToResponse` with valid headers and body. A `Body.Stream`
     * response is written through `sendStreamingResponse` after validation and header writing;
     * errors from that write are post-header failures and never map to a 500. A
-    * `Body.StreamWithTrailers` response is fail-closed over HTTP/2: it answers 500 before headers
-    * with `InvalidResponse("Response trailers are not supported over HTTP/2", "RFC 9113")` and
-    * never pulls chunks or evaluates the trailer effect. HEAD responses, bodyless statuses, and
-    * empty fixed bodies emit HEADERS with END_STREAM and no DATA, and a HEAD response never pulls
-    * its streaming body.
+    * `Body.StreamWithTrailers` response streams chunks and terminates with a trailing HEADERS block
+    * carrying END_STREAM; a declared `contentLength` or explicit `Content-Length` is rejected
+    * before headers with 500 `InvalidResponse` without pulling chunks or evaluating the trailer
+    * effect. HEAD responses, bodyless statuses, and empty fixed bodies emit HEADERS with END_STREAM
+    * and no DATA, and a HEAD response never pulls its streaming body or evaluates its trailer
+    * effect.
     */
   private def handleH2Request(
     h2conn: H2ServerConnection,
@@ -611,18 +612,22 @@ private[server] final class NativeHttpServer(
 
       responseEffect.flatMap { response =>
         val validatedEffect: Eru[HttpError, Response[Body]] =
-          response.body match {
-            case _: Body.StreamWithTrailers =>
-              errorToResponse(
-                HttpError.InvalidResponse(
-                  InvalidResponse("Response trailers are not supported over HTTP/2", "RFC 9113")
-                )
-              )
-            case _ =>
-              response.validate.attempt.flatMap {
-                case Result.Success(valid) => Eru.succeed(valid)
-                case Result.Failure(invalid) => errorToResponse(HttpError.InvalidResponse(invalid))
+          response.validate.attempt.flatMap {
+            case Result.Success(valid) =>
+              valid.body match {
+                case stream: Body.StreamWithTrailers
+                    if stream.contentLength.isDefined || valid.headers.contains(HeaderNames.ContentLength) =>
+                  errorToResponse(
+                    HttpError.InvalidResponse(
+                      InvalidResponse(
+                        "Response trailers require contentLength = None",
+                        "RFC 9113 Section 8.1"
+                      )
+                    )
+                  )
+                case _ => Eru.succeed(valid)
               }
+            case Result.Failure(invalid) => errorToResponse(HttpError.InvalidResponse(invalid))
           }
 
         validatedEffect.flatMap { validated =>
@@ -666,12 +671,20 @@ private[server] final class NativeHttpServer(
                   )
                   .mapError(h2ErrorToHttpError)
 
-            case _: Body.StreamWithTrailers =>
-              Eru.fail(
-                HttpError.InvalidResponse(
-                  InvalidResponse("Response trailers are not supported over HTTP/2", "RFC 9113")
-                )
-              )
+            case stream: Body.StreamWithTrailers =>
+              if bodyless then
+                h2conn.sendResponse(streamId, statusCode, responseHeaders, None).mapError(h2ErrorToHttpError)
+              else
+                h2conn
+                  .sendStreamingResponse(
+                    streamId,
+                    statusCode,
+                    responseHeaders,
+                    safeStreamingBody(stream.chunks),
+                    contentLength = None,
+                    trailers = Some(safeTrailerProducer(stream.trailers))
+                  )
+                  .mapError(h2ErrorToHttpError)
           }
         }
       }
@@ -728,6 +741,25 @@ private[server] final class NativeHttpServer(
         }
       }
     )
+
+  /** Wrap the trailer producer effect so a defect becomes a typed failure. The HTTP/2 writer maps
+    * any producer failure to one RST_STREAM(INTERNAL_ERROR) with no exception text after response
+    * HEADERS have been sent.
+    */
+  private def safeTrailerProducer(
+    effect: Eru[HttpError, List[(String, String)]]
+  ): Eru[H2Error, List[(String, String)]] =
+    runtime.fork(effect).flatMap { fiber =>
+      fiber.await.flatMap {
+        case Exit.Success(fields) => Eru.succeed(fields)
+        case Exit.Failure(_) => Eru.fail(H2Error.NetworkError("Trailer producer failed", None))
+        case Exit.Die(_) => Eru.fail(H2Error.NetworkError("Trailer producer failed", None))
+        case Exit.Interrupt(_, cause) =>
+          Eru.interruptibleBlocking {
+            throw new InterruptedException(cause.toString)
+          }
+      }
+    }
 
   private def hasControlChars(s: String): Boolean =
     s.exists(c => c < 0x20 || c == 0x7f)

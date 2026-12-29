@@ -23,7 +23,7 @@ class H2ResponseValidationSpec extends HostileTestBase {
 
   private def headerBlock(headers: List[(String, String)]): Array[Byte] = {
     val encoder = HpackEncoder()
-    val buffer = ByteBuffer.allocate(4096)
+    val buffer = ByteBuffer.allocate(65536)
     val _ = encoder.encode(headers, buffer).assertSuccess
     buffer.flip()
     val block = new Array[Byte](buffer.remaining)
@@ -113,6 +113,64 @@ class H2ResponseValidationSpec extends HostileTestBase {
         s"expected client GOAWAY after scoped trailer failure, frames=$observed"
       )
     }
+
+  private def wholeBodyTrailerFailure(
+    script: (RawH2Server.Wire, RawH2Server.Handle) => Unit
+  ): Unit =
+    RawH2Server.withInteractiveServer() { (wire, handle) => script(wire, handle) } { handle =>
+      val outcome = HttpClient
+        .scoped(HttpClientConfig.default.withTls(TlsConfig.insecure).withMaxConnections(1)) { client =>
+          for {
+            uri <- Uri.parse(s"https://localhost:${handle.port}/").mapError(HttpError.InvalidUri.apply)
+            result <- client.send(Request.get(uri)).attempt
+          } yield result
+        }
+        .assertSuccess
+      outcome match {
+        case Result.Failure(_: HttpError.ProtocolError) => ()
+        case other => fail(s"expected whole-body ProtocolError, got $other")
+      }
+      def isGoAway(frame: H2ParsedFrame): Boolean = frame match {
+        case _: GoAwayFrame => true
+        case _ => false
+      }
+      val observed = handle.awaitObserved(3000)(_.exists(isGoAway))
+      assert(observed.exists(isGoAway), s"expected client GOAWAY after whole-body trailer failure, frames=$observed")
+    }
+
+  test("whole-body send rejects forbidden, 65-field, over-8-KiB, and missing-END_STREAM trailers") {
+    requireHostileMode()
+    val cases = List(
+      "forbidden" -> (headerBlock(List(("Content-Length", "5"))), true),
+      "65 fields" -> (headerBlock((1 to 65).toList.map(i => s"x-t$i" -> "v")), true),
+      "over 8 KiB" -> (headerBlock(List("x-big" -> ("a" * 8160))), true),
+      "missing END_STREAM" -> (headerBlock(List(("x-trailer", "v"))), false)
+    )
+    cases.foreach { case (_, (trailer, endStream)) =>
+      wholeBodyTrailerFailure { (wire, _) =>
+        wire.headers(1, status200Block, endStream = false)
+        wire.data(1, "body".getBytes(StandardCharsets.UTF_8), endStream = false)
+        wire.headers(1, trailer, endStream = endStream)
+      }
+    }
+  }
+
+  test("scoped streaming rejects forbidden, 65-field, over-8-KiB, and missing-END_STREAM trailers") {
+    requireHostileMode()
+    val cases = List(
+      "forbidden" -> (headerBlock(List(("Content-Length", "5"))), true),
+      "65 fields" -> (headerBlock((1 to 65).toList.map(i => s"x-t$i" -> "v")), true),
+      "over 8 KiB" -> (headerBlock(List("x-big" -> ("a" * 8160))), true),
+      "missing END_STREAM" -> (headerBlock(List(("x-trailer", "v"))), false)
+    )
+    cases.foreach { case (_, (trailer, endStream)) =>
+      scopedTrailerFailure { (wire, _) =>
+        wire.headers(1, status200Block, endStream = false)
+        wire.data(1, "body".getBytes(StandardCharsets.UTF_8), endStream = false)
+        wire.headers(1, trailer, endStream = endStream)
+      }
+    }
+  }
 
   test("a duplicate :status pseudo-header is rejected") {
     requireHostileMode()

@@ -145,9 +145,9 @@ object Body {
     * The chunk stream is consumed as for [[Stream]]. Once the stream reaches clean `None`, the
     * `trailers` effect is evaluated and its fields are validated with [[Trailers.validate]] before
     * any trailer section is written. HTTP/1.1 emits the validated fields only with chunked framing
-    * (RFC 9112 Section 7.1.2): a declared `contentLength` is rejected as fixed-length framing.
-    * HTTP/2 trailer emission is not supported in this increment; the HTTP/2 server rejects this
-    * body before writing response headers.
+    * (RFC 9112 Section 7.1.2), and HTTP/2 emits them as a trailing HEADERS block with END_STREAM
+    * (RFC 9113 Section 8.1). A declared `contentLength` is rejected before response headers as
+    * fixed-length framing.
     *
     * @param chunks
     *   an Eru effect producing a stream of byte chunks

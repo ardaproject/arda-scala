@@ -166,4 +166,64 @@ class H2StreamingWriteHostileSpec extends HostileTestBase {
       assert(delta.openFileDescriptors <= 4, s"sequential stream FD delta ${delta.openFileDescriptors}")
     }
   }
+
+  test("500 sequential streaming trailer responses retain no stream state or large resource deltas") {
+    requireHostileMode()
+
+    val channel = new DiscardingChannel
+    val conn = H2ServerConnection(channel).assertSuccess
+
+    def writeTrailerStream(streamId: Int, fields: List[(String, String)]): Result[H2Error, Unit] = {
+      val stream = conn.connection.registerPeerStream(streamId).assertSuccess
+      stream.receiveHeaders(endStream = true).assertSuccess
+      conn
+        .sendStreamingResponse(
+          streamId,
+          200,
+          Nil,
+          ChunkStream.fromString("ok"),
+          contentLength = None,
+          trailers = Some(Eru.succeed(fields))
+        )
+        .attempt
+        .unsafeRunSync()
+    }
+
+    def assertTrailerStreamOk(streamId: Int): Unit =
+      writeTrailerStream(streamId, List("x-trailer" -> "v")) match {
+        case Result.Success(_) => ()
+        case Result.Failure(error) => fail(s"stream $streamId: unexpected trailer write failure: $error")
+      }
+
+    (1 to 20).foreach(index => assertTrailerStreamOk(2 * index - 1))
+
+    val before = ResourceSnapshot.capture()
+    val startId = 41
+    (0 until 500).foreach { index =>
+      val streamId = startId + 2 * index
+      if index % 2 == 0 then assertTrailerStreamOk(streamId)
+      else
+        writeTrailerStream(streamId, List("Content-Length" -> "5")) match {
+          case Result.Failure(H2Error.StreamError(id, H2ErrorCode.ProtocolError, _)) if id == streamId => ()
+          case other => fail(s"stream $streamId: expected malformed trailer rejection, got $other")
+        }
+      if index % 50 == 0 then assertEquals(conn.connection.streamCount.assertSuccess, 0)
+    }
+    val after = ResourceSnapshot.capture()
+    val delta = after.minus(before)
+    println(s"hostile 500 sequential streaming trailer streams delta: $delta")
+
+    assertEquals(conn.connection.streamCount.assertSuccess, 0)
+    assert(
+      delta.heapUsedBytes < 32L * 1024 * 1024,
+      s"sequential trailer stream heap delta ${delta.heapUsedBytes} bytes"
+    )
+    assert(delta.threadCount <= 8, s"sequential trailer stream thread delta ${delta.threadCount}")
+    if ResourceSnapshot.fdCountSupported then {
+      assert(
+        delta.openFileDescriptors <= 4,
+        s"sequential trailer stream FD delta ${delta.openFileDescriptors}"
+      )
+    }
+  }
 }

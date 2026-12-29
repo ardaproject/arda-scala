@@ -95,6 +95,32 @@ class Http1ClientHostileSpec extends HostileTestBase {
     }
   }
 
+  test("chunked response with 65 trailer fields fails") {
+    requireHostileMode()
+    RawHttp1Server.withServer { conn =>
+      val trailers = (1 to 65).map(i => s"X-T-$i: v\r\n").mkString
+      conn.write(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
+          "0\r\n" + trailers + "\r\n"
+      )
+    } { port =>
+      val _ = failure(send(port), "65 trailer fields")
+    }
+  }
+
+  test("chunked response with an over-8-KiB trailer section fails") {
+    requireHostileMode()
+    RawHttp1Server.withServer { conn =>
+      val trailers = (1 to 30).map(i => s"X-T-$i: ${"a" * 280}\r\n").mkString
+      conn.write(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
+          "0\r\n" + trailers + "\r\n"
+      )
+    } { port =>
+      val _ = failure(send(port), "over-8-KiB trailer section")
+    }
+  }
+
   test("Content-Length longer than the body fails") {
     requireHostileMode()
     RawHttp1Server.withServer { conn =>

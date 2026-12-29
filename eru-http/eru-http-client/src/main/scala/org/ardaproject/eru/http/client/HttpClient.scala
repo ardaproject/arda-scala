@@ -121,9 +121,9 @@ trait HttpClient {
     *     rules do not apply to HTTP/2.
     *   - Plain HTTP and HTTPS whose ALPN selects `http/1.1`, or any connection when `enableHttp2`
     *     is false, use the HTTP/1.1 path. HTTPS selected as HTTP/2 by ALPN uses the HTTP/2 path.
-    *     Server-side HTTP/2 handler streaming (`Body.Stream` and SSE responses) remains fail-closed
-    *     with a 500 response and no stream DATA; this client feature does not change the server
-    *     response-streaming boundary.
+    *     Server-side HTTP/2 handler streaming (`Body.Stream`, SSE, and `Body.StreamWithTrailers`
+    *     responses) writes stream DATA and optional trailing HEADERS; this client feature does not
+    *     change the server response-streaming boundary.
     *   - A connection permit is held for the whole callback duration, so long-lived streams occupy
     *     global and per-host pool slots. Redirect hops briefly acquire their own connections, and
     *     cleanup frees a permit on every exit path.
