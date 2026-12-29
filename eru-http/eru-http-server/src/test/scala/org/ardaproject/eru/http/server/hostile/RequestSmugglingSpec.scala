@@ -305,6 +305,8 @@ class RequestSmugglingSpec extends HostileTestBase {
     req.body match {
       case stream: Body.Stream =>
         stream.asString().map(body => Response(StatusCode.Ok, Headers.empty, Body.Text(body)))
+      case stream: Body.StreamWithTrailers =>
+        stream.asString().map(body => Response(StatusCode.Ok, Headers.empty, Body.Text(body)))
       case t: Body.Text => Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Text(t.value)))
       case Body.Binary(bytes, _) =>
         Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Text(bytes.asString(Charset.UTF8))))

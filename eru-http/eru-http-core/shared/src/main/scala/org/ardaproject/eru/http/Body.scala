@@ -140,6 +140,45 @@ object Body {
     }
   }
 
+  /** Streaming body with trailer fields produced when the body completes.
+    *
+    * The chunk stream is consumed as for [[Stream]]. Once the stream reaches clean `None`, the
+    * `trailers` effect is evaluated and its fields are validated with [[Trailers.validate]] before
+    * any trailer section is written. HTTP/1.1 emits the validated fields only with chunked framing
+    * (RFC 9112 Section 7.1.2): a declared `contentLength` is rejected as fixed-length framing.
+    * HTTP/2 trailer emission is not supported in this increment; the HTTP/2 server rejects this
+    * body before writing response headers.
+    *
+    * @param chunks
+    *   an Eru effect producing a stream of byte chunks
+    * @param contentLength
+    *   the total content length if known ahead of time; trailers require `None`
+    * @param mediaType
+    *   the media type
+    * @param trailers
+    *   an Eru effect producing the trailer fields when the body completes
+    */
+  final case class StreamWithTrailers(
+    chunks: Eru[Nothing, ChunkStream],
+    contentLength: Option[Long] = None,
+    mediaType: Option[MediaType] = None,
+    trailers: Eru[HttpError, List[(String, String)]]
+  ) extends Body {
+    val isEmpty: Boolean = false
+
+    /** Consumes the entire stream into memory, as [[Stream.toBytes]]. */
+    def toBytes: Eru[HttpError, Bytes] = {
+      chunks.flatMap { stream =>
+        stream.toBytes
+      }
+    }
+
+    /** Consumes the entire stream into a string, as [[Stream.asString]]. */
+    def asString(charset: Charset = Charset.UTF8): Eru[HttpError, String] = {
+      toBytes.map(bytes => bytes.asString(charset))
+    }
+  }
+
   /** Creates an empty body.
     *
     * @return
@@ -187,6 +226,26 @@ object Body {
     contentLength: Option[Long] = None,
     mediaType: Option[MediaType] = None
   ): Body = Stream(chunks, contentLength, mediaType)
+
+  /** Creates a streaming body with trailer fields produced when the body completes.
+    *
+    * @param chunks
+    *   an Eru effect producing a chunk stream
+    * @param trailers
+    *   an Eru effect producing the trailer fields when the body completes
+    * @param contentLength
+    *   optional known content length; trailers require `None`
+    * @param mediaType
+    *   optional media type
+    * @return
+    *   a StreamWithTrailers body
+    */
+  def streamWithTrailers(
+    chunks: Eru[Nothing, ChunkStream],
+    trailers: Eru[HttpError, List[(String, String)]],
+    contentLength: Option[Long] = None,
+    mediaType: Option[MediaType] = None
+  ): Body = StreamWithTrailers(chunks, contentLength, mediaType, trailers)
 
   /** Creates a streaming body from a stream of byte chunks.
     *
@@ -677,6 +736,10 @@ object BodyDecoder {
         stream
           .asString()
           .mapError(e => DecodeError(s"Failed to decode stream to string: ${e.message}", None))
+      case stream: Body.StreamWithTrailers =>
+        stream
+          .asString()
+          .mapError(e => DecodeError(s"Failed to decode stream to string: ${e.message}", None))
     }
     def supportedMediaTypes: List[MediaType] = List.empty
   }
@@ -689,6 +752,8 @@ object BodyDecoder {
       case Body.Text(value, _, charset) => Eru.succeed(Bytes.fromString(value, charset))
       case Body.Binary(bytes, _) => Eru.succeed(bytes)
       case stream: Body.Stream =>
+        stream.toBytes.mapError(e => DecodeError(s"Failed to decode stream to bytes: ${e.message}", None))
+      case stream: Body.StreamWithTrailers =>
         stream.toBytes.mapError(e => DecodeError(s"Failed to decode stream to bytes: ${e.message}", None))
     }
     def supportedMediaTypes: List[MediaType] = List.empty

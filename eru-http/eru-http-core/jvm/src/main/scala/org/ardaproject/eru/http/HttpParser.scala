@@ -760,78 +760,50 @@ object HttpParser {
     * }}}
     *
     * We read lines until an empty line is seen. Trailer field values are currently discarded
-    * (eru-http does not yet surface trailers to handlers), but forbidden framing headers are
-    * rejected outright per RFC 9112 §7.1.3 — a trailer-placed Content-Length / Transfer-Encoding /
-    * Host is a classic smuggling vector if an upstream proxy disagrees about its effect.
-    *
-    * Bound: at most 64 non-empty trailer lines and at most the BufferedSocketReader's maxLineLength
-    * per line. This keeps the trailer section O(1) even under a malicious trailer flood.
+    * (eru-http does not surface HTTP/1.1 request or response trailers), and each parsed field is
+    * validated with the shared [[Trailers.validate]] and [[TrailerLimits.default]] rules: 64 fields
+    * and 8 KiB total sized bytes by default, invalid field names/values rejected, and fields
+    * forbidden by RFC 9110 §6.5.1 or RFC 9112 §7.1.3 rejected outright. The BufferedSocketReader's
+    * `maxLineLength` still bounds each individual line.
     */
   private def consumeChunkedTrailers(reader: BufferedSocketReader): Eru[HttpError, Unit] = {
-    val MaxTrailerLines = 64
+    val limits = TrailerLimits.default
 
-    def rejectFlood: Eru[HttpError, Unit] =
-      Eru.fail(
-        HttpError.InvalidRequest(
-          InvalidRequest(s"Chunked trailer section exceeds $MaxTrailerLines fields", "RFC 9112 Section 7.1.2")
-        )
-      )
+    def rejectViolation(violation: Trailers.Violation): Eru[HttpError, Unit] =
+      Eru.fail(HttpError.InvalidRequest(InvalidRequest(violation.reason, violation.rfc)))
 
-    def loop(remaining: Int): Eru[HttpError, Unit] =
+    def loop(collected: List[(String, String)]): Eru[HttpError, Unit] =
       readLineBuffered(reader).flatMap {
-        case "" => Eru.unit
-        case _ if remaining <= 0 => rejectFlood
-        case fieldLine => validateTrailerField(fieldLine).flatMap(_ => loop(remaining - 1))
+        case "" =>
+          Trailers.validate(collected, limits) match {
+            case Left(violation) => rejectViolation(violation)
+            case Right(_) => Eru.unit
+          }
+        case fieldLine =>
+          parseTrailerField(fieldLine).flatMap { field =>
+            val next = collected :+ field
+            Trailers.validate(next, limits) match {
+              case Left(violation) => rejectViolation(violation)
+              case Right(_) => loop(next)
+            }
+          }
       }
 
-    loop(MaxTrailerLines)
+    loop(Nil)
   }
 
-  /** Reject framing-critical fields in a chunked trailer (RFC 9112 §7.1.3). */
-  private def validateTrailerField(line: String): Eru[HttpError, Unit] = {
-    def fail(msg: String, rfc: String): Eru[HttpError, Unit] =
-      Eru.fail(HttpError.InvalidRequest(InvalidRequest(msg, rfc)))
-
+  /** Split one trailer field line at the first colon (RFC 9112 §7.1.2 field-line syntax). */
+  private def parseTrailerField(line: String): Eru[HttpError, (String, String)] =
     line.indexOf(':') match {
       case idx if idx <= 0 =>
-        fail(s"Malformed trailer line: $line", "RFC 9112 Section 7.1.2")
+        Eru.fail(
+          HttpError.InvalidRequest(InvalidRequest(s"Malformed trailer line: $line", "RFC 9112 Section 7.1.2"))
+        )
       case idx =>
-        val name = line.substring(0, idx).trim.toLowerCase(java.util.Locale.ROOT)
-        if ForbiddenTrailerFields.contains(name) then
-          fail(s"Trailer field '$name' is forbidden in the trailer section", "RFC 9112 Section 7.1.3")
-        else Eru.unit
+        val name = line.substring(0, idx).trim
+        val value = line.substring(idx + 1).trim
+        Eru.succeed((name, value))
     }
-  }
-
-  /** Header names that MUST NOT appear in a chunked trailer section. Lower-cased for the
-    * case-insensitive lookup in `validateTrailerField`.
-    */
-  private val ForbiddenTrailerFields: Set[String] = Set(
-    "content-length",
-    "transfer-encoding",
-    "host",
-    "cache-control",
-    "expect",
-    "max-forwards",
-    "pragma",
-    "range",
-    "te",
-    "trailer",
-    "www-authenticate",
-    "authorization",
-    "set-cookie",
-    "cookie",
-    "age",
-    "expires",
-    "date",
-    "location",
-    "retry-after",
-    "vary",
-    "warning",
-    "content-encoding",
-    "content-type",
-    "content-range"
-  )
 
   /** Parse chunk size from hex string (may include chunk extensions)
     */

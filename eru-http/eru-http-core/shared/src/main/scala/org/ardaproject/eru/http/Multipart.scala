@@ -117,6 +117,7 @@ object Part {
             Body.Binary(Bytes.fromString(value, charset), Some(contentType))
           case Body.Binary(value, _) => Body.Binary(value, Some(contentType))
           case stream: Body.Stream => stream.copy(mediaType = Some(contentType))
+          case stream: Body.StreamWithTrailers => stream.copy(mediaType = Some(contentType))
         }
       )
     )
@@ -367,6 +368,10 @@ final case class Multipart(
             Eru.fail(
               HttpError.BodyEncodeError(EncodeError("Streaming parts not yet supported in multipart encoding"))
             )
+          case _: Body.StreamWithTrailers =>
+            Eru.fail(
+              HttpError.BodyEncodeError(EncodeError("Streaming parts not yet supported in multipart encoding"))
+            )
         }
       }
 
@@ -441,6 +446,10 @@ object Multipart {
         case Body.Text(value, _, charset) => Eru.succeed(Bytes.fromString(value, charset))
         case Body.Binary(bytes, _) => Eru.succeed(bytes)
         case stream: Body.Stream =>
+          stream.toBytes.mapError { _ =>
+            HttpError.BodyDecodeError(DecodeError("Failed to read stream for multipart parsing"))
+          }
+        case stream: Body.StreamWithTrailers =>
           stream.toBytes.mapError { _ =>
             HttpError.BodyDecodeError(DecodeError("Failed to read stream for multipart parsing"))
           }

@@ -51,6 +51,9 @@ private[client] final class NativeHttpClient(
         case stream: Body.Stream =>
           collectStreamBounded(stream, config.maxResponseBytes, "maxResponseBytes")
             .map(bytes => Body.Binary(bytes, stream.mediaType))
+        case stream: Body.StreamWithTrailers =>
+          collectStreamWithTrailersBounded(stream, config.maxResponseBytes, "maxResponseBytes")
+            .map(bytes => Body.Binary(bytes, stream.mediaType))
         case other => Eru.succeed(other)
       }
 
@@ -120,7 +123,17 @@ private[client] final class NativeHttpClient(
       ) { (req, interceptor) =>
         req.flatMap(interceptor)
       }
-    } yield interceptedRequest
+
+      requestWithSupportedBody <- interceptedRequest.body match {
+        case _: Body.StreamWithTrailers =>
+          Eru.fail(
+            HttpError.InvalidRequest(
+              InvalidRequest("Request trailers are not supported", "RFC 9112 Section 7.1.2")
+            )
+          )
+        case _ => Eru.succeed(interceptedRequest)
+      }
+    } yield requestWithSupportedBody
 
   /** Apply response interceptors in FIFO order. */
   private def interceptResponse(response: Response[Body]): Eru[HttpError, Response[Body]] =
@@ -277,6 +290,10 @@ private[client] final class NativeHttpClient(
       case Body.Stream(_, _, _) =>
         Eru.fail(
           HttpError.InvalidRequest(InvalidRequest("Streaming bodies not yet supported for HTTP/2", "RFC 9113"))
+        )
+      case _: Body.StreamWithTrailers =>
+        Eru.fail(
+          HttpError.InvalidRequest(InvalidRequest("Request trailers are not supported", "RFC 9112 Section 7.1.2"))
         )
     }
 
@@ -1201,33 +1218,49 @@ private[client] final class NativeHttpClient(
 
       requestWithType <- addContentTypeIfNeeded(requestWithCookies)
 
+      requestWithSupportedBody <- requestWithType.body match {
+        case _: Body.StreamWithTrailers =>
+          Eru.fail(
+            HttpError.InvalidRequest(
+              InvalidRequest("Request trailers are not supported", "RFC 9112 Section 7.1.2")
+            )
+          )
+        case _ => Eru.succeed(requestWithType)
+      }
+
       requestWithContentLength <-
-        if !requestWithType.headers.contains(HeaderNames.ContentLength) then {
-          requestWithType.body match {
-            case Body.Empty => Eru.succeed(requestWithType)
+        if !requestWithSupportedBody.headers.contains(HeaderNames.ContentLength) then {
+          requestWithSupportedBody.body match {
+            case Body.Empty => Eru.succeed(requestWithSupportedBody)
             case t: Body.Text =>
-              requestWithType.headers
+              requestWithSupportedBody.headers
                 .add(HeaderNames.ContentLength, t.bytes.length.toString)
                 .mapError(e => HttpError.InvalidRequest(InvalidRequest(s"Invalid Content-Length: $e", "RFC 9110")))
-                .map(newHeaders => requestWithType.copy(headers = newHeaders))
+                .map(newHeaders => requestWithSupportedBody.copy(headers = newHeaders))
             case Body.Binary(bytes, _) =>
-              requestWithType.headers
+              requestWithSupportedBody.headers
                 .add(HeaderNames.ContentLength, bytes.length.toString)
                 .mapError(e => HttpError.InvalidRequest(InvalidRequest(s"Invalid Content-Length: $e", "RFC 9110")))
-                .map(newHeaders => requestWithType.copy(headers = newHeaders))
+                .map(newHeaders => requestWithSupportedBody.copy(headers = newHeaders))
             case Body.Stream(_, contentLength, _) =>
               contentLength match {
                 case Some(length) =>
-                  requestWithType.headers
+                  requestWithSupportedBody.headers
                     .add(HeaderNames.ContentLength, length.toString)
                     .mapError(e => HttpError.InvalidRequest(InvalidRequest(s"Invalid Content-Length: $e", "RFC 9110")))
-                    .map(newHeaders => requestWithType.copy(headers = newHeaders))
+                    .map(newHeaders => requestWithSupportedBody.copy(headers = newHeaders))
                 case None =>
-                  Eru.succeed(requestWithType)
+                  Eru.succeed(requestWithSupportedBody)
               }
+            case _: Body.StreamWithTrailers =>
+              Eru.fail(
+                HttpError.InvalidRequest(
+                  InvalidRequest("Request trailers are not supported", "RFC 9112 Section 7.1.2")
+                )
+              )
           }
         } else {
-          Eru.succeed(requestWithType)
+          Eru.succeed(requestWithSupportedBody)
         }
 
       requestWithFraming <-
@@ -1452,6 +1485,17 @@ private[client] final class NativeHttpClient(
                       )
                     }
                   }
+
+                case Body.StreamWithTrailers(chunks, _, mediaType, trailers) =>
+                  chunks.flatMap { stream =>
+                    decompressStreamList(stream, encodings).map { decompressedStream =>
+                      val headers = decodedHeaders.remove(HeaderNames.ContentLength)
+                      response.copy(
+                        headers = headers,
+                        body = Body.StreamWithTrailers(Eru.succeed(decompressedStream), None, mediaType, trailers)
+                      )
+                    }
+                  }
               }
           }
       }
@@ -1651,14 +1695,31 @@ private[client] final class NativeHttpClient(
         checked(b)
       case stream: Body.Stream =>
         collectStreamBounded(stream, limit, key).map(bytes => response.copy(body = bytes))
+      case stream: Body.StreamWithTrailers =>
+        collectStreamWithTrailersBounded(stream, limit, key).map(bytes => response.copy(body = bytes))
     }
   }
 
   /** Collect a stream under a byte cap, sharing the error mapping between `send` and `execute`.
     */
   private def collectStreamBounded(stream: Body.Stream, limit: Long, key: String): Eru[HttpError, Bytes] =
-    stream.chunks
-      .flatMap(chunks => collectBounded(chunks, limit, key))
+    collectChunksBounded(stream.chunks, limit, key)
+
+  /** Collect a trailer-carrying stream's chunks under a byte cap without exposing trailers. */
+  private def collectStreamWithTrailersBounded(
+    stream: Body.StreamWithTrailers,
+    limit: Long,
+    key: String
+  ): Eru[HttpError, Bytes] =
+    collectChunksBounded(stream.chunks, limit, key)
+
+  private def collectChunksBounded(
+    chunks: Eru[Nothing, ChunkStream],
+    limit: Long,
+    key: String
+  ): Eru[HttpError, Bytes] =
+    chunks
+      .flatMap(chunkStream => collectBounded(chunkStream, limit, key))
       .mapError {
         case _: HttpError.PayloadTooLarge => bodyTooLarge(key, limit)
         case e: HttpError => e

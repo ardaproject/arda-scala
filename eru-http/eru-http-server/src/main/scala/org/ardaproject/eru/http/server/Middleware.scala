@@ -479,6 +479,29 @@ object Middleware {
               }
           }
         }.mapError(e => Compression.CompressionError(e.toString, None))
+
+      case Body.StreamWithTrailers(chunks, _, mediaType, trailers) =>
+        chunks.flatMap { stream =>
+          Compression.compressStream(stream, encoding).flatMap { compressedStream =>
+            resp
+              .setHeader(HeaderNames.ContentEncoding, encoding.value)
+              .flatMap { r =>
+                val headersWithoutLength = r.headers.remove(HeaderNames.ContentLength)
+                Eru.succeed(
+                  r.copy(
+                    headers = headersWithoutLength,
+                    body = Body.StreamWithTrailers(Eru.succeed(compressedStream), None, mediaType, trailers)
+                  )
+                )
+              }
+              .mapError {
+                case e: HeaderName.InvalidHeaderName =>
+                  Compression.CompressionError(e.message, Some("Invalid header name"))
+                case e: HeaderValue.InvalidHeaderValue =>
+                  Compression.CompressionError(e.message, Some("Invalid header value"))
+              }
+          }
+        }.mapError(e => Compression.CompressionError(e.toString, None))
     }
   }
 }

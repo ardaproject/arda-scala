@@ -377,6 +377,7 @@ class HttpClientStreamingSpec extends FunSuite {
     response.body match {
       case Body.Stream(chunks, _, _) =>
         chunks.flatMap(_.toBytes).map(_.asString(Charset.UTF8))
+      case stream: Body.StreamWithTrailers => stream.toBytes.map(_.asString(Charset.UTF8))
       case Body.Binary(bytes, _) => Eru.succeed(bytes.asString(Charset.UTF8))
       case Body.Text(value, _, _) => Eru.succeed(value)
       case Body.Empty => Eru.succeed("")
@@ -385,6 +386,7 @@ class HttpClientStreamingSpec extends FunSuite {
   private def streamBytes(response: Response[Body]): Eru[HttpError, Bytes] =
     response.body match {
       case Body.Stream(chunks, _, _) => chunks.flatMap(_.toBytes)
+      case stream: Body.StreamWithTrailers => stream.toBytes
       case Body.Binary(bytes, _) => Eru.succeed(bytes)
       case Body.Text(value, _, charset) => Eru.succeed(Bytes.fromString(value, charset))
       case Body.Empty => Eru.succeed(Bytes.empty)
@@ -4737,6 +4739,8 @@ class HttpClientStreamingSpec extends FunSuite {
           .flatMap(_.toBytes)
           .map(bytes => bytes.asString(Charset.UTF8))
           .mapError(_ => ProviderError.StreamFailed)
+      case stream: Body.StreamWithTrailers =>
+        stream.toBytes.map(_.asString(Charset.UTF8)).mapError(_ => ProviderError.StreamFailed)
       case Body.Binary(bytes, _) => Eru.succeed(bytes.asString(Charset.UTF8))
       case Body.Text(value, _, _) => Eru.succeed(value)
       case Body.Empty => Eru.succeed("")
