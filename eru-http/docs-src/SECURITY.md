@@ -117,7 +117,7 @@ does not decode.
 | CONTINUATION flood bounded + GOAWAY | Enforced | `maxHeaderListSize` | `H2ContinuationFloodSpec` | CVE-2024-27316 |
 | Cross-stream CONTINUATION rejected | Enforced | (automatic) | `H2ContinuationFloodSpec` | RFC 9113 §6.10 |
 | Trailer HEADERS across CONTINUATION assembled and validated; interleaved or wrong-stream CONTINUATION and trailer pseudo-headers rejected | Enforced | `maxHeaderListSize` | `H2ServerConnectionSpec`, `H2ClientHostileSpec` | RFC 9113 §§6.10, 8.1 |
-| Rapid-reset budget (100 RST/10s) + GOAWAY(ENHANCE_YOUR_CALM) | Enforced | `H2ServerConnection.Reset{Budget,WindowNanos}` | `H2RapidResetSpec` | CVE-2023-44487 |
+| Rapid-reset budget (100 RST/10s) + GOAWAY(ENHANCE_YOUR_CALM) | Enforced | `H2ServerConnection.Reset{Budget,WindowNanos}` | `H2RapidResetSpec`, `H2StreamingRapidResetSpec` | CVE-2023-44487 |
 | Reset streams removed from state map (not just marked Closed) | Enforced | (automatic) | `H2RapidResetSpec` | CVE-2023-44487 |
 | Max concurrent streams default (128) | Enforced | `H2Settings.maxConcurrentStreams` | `H2StreamExhaustionSpec` | Stream-exhaustion class |
 | SETTINGS flood budget (50/10s) | Enforced | `H2ServerConnection.Settings{Budget,WindowNanos}` | `H2SettingsFloodSpec` | CVE-2019-9515 |
@@ -129,6 +129,14 @@ does not decode.
 | Server rejects client PUSH_PROMISE | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.4 |
 | Client advertises ENABLE_PUSH=0; PUSH_PROMISE and peer-initiated HEADERS are connection errors | Enforced | (automatic) | `H2PhantomDataSpec` | RFC 9113 §§6.6, 8.4 |
 | Content-Length vs DATA mismatch → RST_STREAM | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.1.1 |
+| Server streaming frame writer serialized per connection (one frame or one HEADERS/CONTINUATION block; lock released before window waits) | Enforced | (automatic; `Semaphore(1)`) | `H2ServerConnectionWriterSpec`, `H2StreamingSpec`, `H2StreamingResponseSpec` | RFC 9113 §§6.10, 4.2 |
+| Server streaming outgoing DATA frame size capped at 16 KiB and bounded by peer `maxFrameSize` | Enforced | `H2ServerConnection.LocalDataFrameCap`, peer `maxFrameSize` | `H2ServerStreamingResponseSpec`, `H2StreamingSpec`, `H2StreamingResponseSpec` | RFC 9113 §4.2 |
+| Server streaming flow-control backpressure with multi-waiter wakeup (stream and connection windows) | Enforced | (automatic) | `H2ServerConnectionWriterSpec`, `H2ServerStreamingResponseSpec`, `H2StreamingSpec`, `H2StreamingResponseSpec` | RFC 9113 §§5.2, 6.9 |
+| Server streaming peer RST_STREAM/GOAWAY and producer failure: one `RST_STREAM(INTERNAL_ERROR)` with empty debug data on producer failure, no `RST_STREAM` reply to RST_STREAM or GOAWAY, pulls stop, exception text not sent | Enforced | (automatic) | `H2ServerStreamingResponseSpec`, `H2StreamingSpec`, `H2StreamingResponseSpec` | RFC 9113 §§5.4.2, 6.4, 7 |
+| Server streaming content-length enforcement: overrun or premature end sends `RST_STREAM(PROTOCOL_ERROR)` and stops pulling | Enforced | declared `contentLength` on `Body.Stream` | `H2ServerStreamingResponseSpec`, `H2StreamingSpec`, `H2StreamingResponseSpec` | RFC 9113 §8.1.1 |
+| Completed, reset, and failed stream state removed; late WINDOW_UPDATE and RST_STREAM on closed streams ignored | Enforced | (automatic) | `H2ServerConnectionWriterSpec`, `H2StreamingWriteHostileSpec`, `H2StreamingResponseSpec`, `H2StreamingRapidResetSpec` | RFC 9113 §§5.1, 5.1.1 |
+| Graceful shutdown of active HTTP/2 streaming handlers, including handlers forked while the drain runs, bounded overall by `gracefulShutdownTimeout` | Enforced | `HttpServerConfig.gracefulShutdownTimeout` (default 10s) | `H2StreamingSpec`, `H2StreamingResponseSpec`, `ConcurrentShutdownSpec` | — |
+| Zero-window parked streaming writer stays parked without busy loop, bounded memory, and bounded shutdown | Enforced | (automatic) | `H2StreamingWriteHostileSpec`, `H2StreamingSpec`, `H2StreamingResponseSpec` | RFC 9113 §§5.2, 6.9 |
 | Request body cap enforced on DATA accumulation and declared Content-Length | Enforced — declared Content-Length above cap rejected before DATA buffering; a DATA frame crossing the cap gets RST_STREAM(ENHANCE_YOUR_CALM) without replenishing the receive window | `HttpServerConfig.maxRequestSize` (default 10 MB) | `H2BodyCapSpec` | Memory-exhaustion class |
 | Per-IP request-rate bucket → 429 | Enforced when per-IP governance is enabled | `requestsPerSecondPerIp`, `burstSizePerIp` (default 10/20) | `H2RateLimitSpec` | — |
 
@@ -197,6 +205,7 @@ PROXY-protocol + XFF resolution rules:
 | Per-host connection semaphore + global semaphore (FIFO fair) | Enforced | `maxConnections`, `maxConnectionsPerHost` | `HttpClientPoolingSpec` (per-host and global limits), `RefContentionStressSpec` (contention stress) |
 | TLS hostname verification on by default | Enforced | `TlsConfig.verifyHostname` | `TlsHostnameMismatchSpec` (matching `localhost` cert succeeds; wrong-host cert fails handshake before the handler runs); `SSLSocketChannel.scala` |
 | Bounded response bodies, raw and decompressed (64 MiB each by default); HTTP/1.1 fixed and chunked and HTTP/2 scoped streaming declared cap checks before allocation/use, cumulative streaming caps, truncation/protocol/trailer failures, headers/per-pull/send-fiber timeouts, and failed, early-return, or unconsumed stream cleanup and reuse rules | Enforced | `HttpClientConfig.maxResponseBytes`, `maxDecompressedBytes`, `requestTimeout` | `CompressionSpec`, `ResponseSizeLimitSpec`, `ResponseReaderSpec`, `HttpClientStreamingSpec`, `H2IntegrationSpec`, `H2ResponseValidationSpec` |
+| HTTP/2 scoped response streaming (TLS ALPN `h2`): pull-driven flow control, cumulative `maxResponseBytes` cap, headers/per-pull/send-fiber timeouts, trailer validation, connection reuse or removal cleanup | Enforced | `maxResponseBytes`, `requestTimeout` | `HttpClientStreamingSpec`, `H2IntegrationSpec`, `H2ResponseValidationSpec` |
 | Credentials stripped on cross-origin redirects (`Authorization`, `Proxy-Authorization`, explicit `Cookie`) | Enforced | (automatic) | `HttpClientSpec`, `HttpClientRedirectSpec` redirect tests |
 | Redirected requests regenerate Host from the new target URI | Enforced | (automatic) | `HttpClientSpec`, `HttpClientRedirectSpec` redirect tests |
 
@@ -236,13 +245,6 @@ memory-safe runtime with explicit bounds (no C-style buffers).
 
 ## Documented gaps
 
-- Server-side HTTP/2 response streaming (`Body.Stream`, including `Response.sse` and
-  `Response.withSSE`) remains rejected with `500 Internal Server Error` and no stream DATA; HTTP/1.1
-  server streaming responses are unchanged. Client-side HTTP/2 scoped response streaming is
-  supported through `HttpClient.withStreamingResponse` with pull-driven flow control, cumulative
-  `maxResponseBytes` caps, HTTP/2 headers/per-pull/send-fiber timeouts, decompression, trailer
-  validation, and connection reuse or removal cleanup (`HttpClientStreamingSpec`, `H2IntegrationSpec`,
-  `H2ResponseValidationSpec`).
 - Revocation checking is off by default (JSSE default, `com.sun.net.ssl.checkRevocation` unset).
 - The default `HttpServerConfig` listener is plaintext on `0.0.0.0:8080`.
 - A trusted response interceptor can install a `Body.Stream`; `execute` collects the stream under

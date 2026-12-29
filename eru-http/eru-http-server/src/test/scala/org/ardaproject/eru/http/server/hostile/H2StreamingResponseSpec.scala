@@ -3,6 +3,7 @@ package org.ardaproject.eru.http.server.hostile
 import java.io.EOFException
 import java.nio.ByteBuffer
 import java.time.Duration
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
 import scala.concurrent.duration.*
 import scala.util.Try
 
@@ -45,6 +46,17 @@ class H2StreamingResponseSpec extends HostileTestBase {
     val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
     while !condition && System.nanoTime() < deadline do Thread.sleep(2L)
     assert(condition, s"condition not reached within ${timeoutMillis}ms")
+  }
+
+  private def awaitServerSettingsAck(in: java.io.DataInputStream): Unit = {
+    var acked = false
+    var frames = 0
+    while !acked && frames < 16 do {
+      val frame = readFrame(in)
+      frames += 1
+      if frame.frameType == FrameSettings && (frame.flags & FlagAck) != 0 then acked = true
+    }
+    assert(acked, "server SETTINGS ACK expected")
   }
 
   private def isTerminalForStream(frame: RawFrame, streamId: Int): Boolean =
@@ -162,6 +174,7 @@ class H2StreamingResponseSpec extends HostileTestBase {
     sleepMillis(300)
     val after = ResourceSnapshot.capture()
     val delta = after.minus(baseline)
+    println(s"hostile zero-window parked writers delta: $delta")
     assert(
       delta.heapUsedBytes < 30L * 1024 * 1024,
       s"heap retained ${delta.heapUsedBytes / 1024 / 1024}MB after bounded shutdown. " +
@@ -364,6 +377,111 @@ class H2StreamingResponseSpec extends HostileTestBase {
           assert(dataFrames.init.forall(!_.isEndStream), s"intermediate DATA for stream $streamId must not end")
         }
       }
+    }
+  }
+
+  test("shutdown awaits streaming handlers forked while shutdown drains and stays bounded") {
+    requireHostileMode()
+
+    val started = new AtomicInteger(0)
+    val finished = new AtomicInteger(0)
+    val streamStarted = new AtomicInteger(0)
+    val gateDeadline = new AtomicLong(0L)
+
+    def delayedFinalizer(delayNanos: Long): Eru[Nothing, Unit] =
+      Eru.effect {
+        val deadline = System.nanoTime() + delayNanos
+        while System.nanoTime() < deadline do
+          try Thread.sleep(1L)
+          catch { case _: InterruptedException => () }
+        finished.incrementAndGet(): Unit
+      }.attempt.map(_ => ())
+
+    val slowFinalizer: Eru[Nothing, Unit] = delayedFinalizer(200_000_000L)
+    val fastFinalizer: Eru[Nothing, Unit] = delayedFinalizer(0L)
+    val lateFinalizer: Eru[Nothing, Unit] =
+      Eru.effect {
+        val deadline = gateDeadline.get()
+        while System.nanoTime() < deadline do
+          try Thread.sleep(1L)
+          catch { case _: InterruptedException => () }
+        finished.incrementAndGet(): Unit
+      }.attempt.map(_ => ())
+
+    def blockedStreaming(finalizer: Eru[Nothing, Unit]): Eru[HttpError, Response[Body]] = {
+      val response = Eru.succeed(Response.ok(Body.Stream(Eru.succeed(ChunkStream.empty), None)))
+      runtime
+        .sleep(Duration.ofSeconds(60))
+        .flatMap(_ => response)
+        .ensure(finalizer)
+    }
+
+    val handler: RequestHandler = req =>
+      Eru.effect {
+        started.incrementAndGet(): Unit
+        if req.uri.path == "/stream" then streamStarted.incrementAndGet(): Unit
+      }
+        .mapError(e => HttpError.NetworkError(s"handler start failed: ${e.getMessage}", Some(e)))
+        .flatMap { _ =>
+          req.uri.path match {
+            case "/slow" => blockedStreaming(slowFinalizer)
+            case "/late" => blockedStreaming(lateFinalizer)
+            case _ => blockedStreaming(fastFinalizer)
+          }
+        }
+
+    val handle = startTlsH2Server(handler, _.withGracefulShutdownTimeout(3.seconds))
+    val clients = scala.collection.mutable.ListBuffer
+      .empty[(javax.net.ssl.SSLSocket, java.io.OutputStream, java.io.DataInputStream)]
+    try {
+      val slow = openRawH2(handle.address)
+      clients += slow
+      assertEquals(readFrame(slow._3).frameType, FrameSettings, "server preface SETTINGS expected")
+      sendRequest(slow._2, 1, handle.address, path = "/slow")
+      slow._2.flush()
+      waitUntil(3000, started.get() >= 1)
+
+      // One connection receives a small /stream request followed by a near-limit /late header
+      // block in the same write. The connection loop forks the /stream handler and is still
+      // decoding the /late block when shutdown snapshots the tracker; the /late handler is forked
+      // during the drain, after the snapshot.
+      val late = openRawH2(handle.address)
+      clients += late
+      assertEquals(readFrame(late._3).frameType, FrameSettings, "server preface SETTINGS expected")
+      awaitServerSettingsAck(late._3)
+      val lateHeaders = (0 until 1300).map(i => s"x-l-$i" -> "v").toList
+      sendRequest(late._2, 1, handle.address, path = "/stream")
+      sendRequest(late._2, 3, handle.address, path = "/late", extra = lateHeaders)
+      late._2.flush()
+      val spinDeadline = System.nanoTime() + 3_000_000_000L
+      while streamStarted.get() < 1 && System.nanoTime() < spinDeadline do Thread.onSpinWait()
+      assertEquals(streamStarted.get(), 1, "the /stream handler must start before shutdown")
+
+      gateDeadline.set(System.nanoTime() + 400_000_000L)
+      val t0 = System.nanoTime()
+      handle.server.shutdown.assertSuccess
+      val elapsedMillis = (System.nanoTime() - t0) / 1_000_000L
+      val startedAtReturn = started.get()
+      val finishedAtReturn = finished.get()
+      sleepMillis(200)
+      val startedAfter = started.get()
+      val finishedAfter = finished.get()
+
+      assert(
+        elapsedMillis < 4000L,
+        s"shutdown with active streaming handlers took ${elapsedMillis}ms; configured timeout 3000ms"
+      )
+      assertEquals(startedAtReturn, 3, "the late streaming handler must have started before shutdown returned")
+      assertEquals(
+        finishedAtReturn,
+        startedAtReturn,
+        s"${startedAtReturn - finishedAtReturn} started handler finalizers had not run when shutdown returned"
+      )
+      assertEquals(startedAfter, startedAtReturn, "no handler may start after shutdown returns")
+      assertEquals(finishedAfter, finishedAtReturn, "no finalizer may run after shutdown returns")
+    } finally {
+      clients.foreach(c => Try(c._1.close()): Unit)
+      handle.shutdown()
     }
   }
 

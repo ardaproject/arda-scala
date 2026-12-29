@@ -35,7 +35,7 @@ environment forwarding, restart it with `sbt --client shutdown`.
 
 ## Layout
 
-The test tree contains 44 hostile-gated specs (7 core, 31 server, 6 client);
+The test tree contains 46 hostile-gated specs (8 core, 32 server, 6 client);
 `HostileTestBase` and the client raw-server helpers are support files, not
 gated specs.
 
@@ -48,6 +48,7 @@ eru-http-core/jvm/src/test/scala/org/ardaproject/eru/http/hostile/
   H2RapidResetSpec.scala             — CVE-2023-44487 validation
   H2SettingsFloodSpec.scala          — CVE-2019-9515 validation
   H2StreamExhaustionSpec.scala       — HTTP/2 stream-count and per-stream memory bounds
+  H2StreamingWriteHostileSpec.scala  — HTTP/2 streaming write path bounds and stream-state cleanup
 
 eru-http-core/jvm/src/test/scala/org/ardaproject/eru/http/h2/
   H2ClientHostileSpec.scala          — hostile-gated; malformed server frames against the client
@@ -66,7 +67,8 @@ eru-http-server/src/test/scala/org/ardaproject/eru/http/server/hostile/
   H2ConcurrentStreamStressSpec.scala     — interleaved streams, flow control, GOAWAY
   H2GoAwayCloseSpec.scala                — peer GOAWAY close path
   H2RateLimitSpec.scala                  — HTTP/2 per-IP request-rate governance
-  H2StreamingResponseSpec.scala          — HTTP/2 Body.Stream fails closed
+  H2StreamingRapidResetSpec.scala        — HTTP/2 rapid-reset budget during active streaming
+  H2StreamingResponseSpec.scala          — HTTP/2 streaming response hostile cases
   IpConnectionLimitSpec.scala            — per-IP concurrent connection cap
   KeepAliveHeaderTimeoutSpec.scala       — keep-alive header deadline and 408
   KeepAlivePipelineSpec.scala            — HTTP/1.1 pipelining via reset()
@@ -118,6 +120,7 @@ skipped unless `HOSTILE=true` or `-Dhostile=true`.
 | H2RapidResetSpec | Rapid-reset budget capped with GOAWAY(ENHANCE_YOUR_CALM); one legitimate reset is accepted without GOAWAY. |
 | H2SettingsFloodSpec | SETTINGS flood capped with GOAWAY(ENHANCE_YOUR_CALM); one legitimate SETTINGS update is accepted without GOAWAY. |
 | H2StreamExhaustionSpec | Streams beyond `maxConcurrentStreams` get RST_STREAM(REFUSED_STREAM); per-stream memory overhead is bounded under attack. |
+| H2StreamingWriteHostileSpec | Zero-window parked streaming writer pulls once, emits no DATA, stays within heap/thread/FD bounds, cancels cleanly with no RST_STREAM, and leaves zero stream state; 500 sequential completed streams retain no stream state and stay within heap/thread/FD bounds. |
 | H2ClientHostileSpec | Raw TLS servers drive malformed server behavior at the client: DATA after END_STREAM, HEADERS on a closed stream, RST_STREAM mid-body, split/interleaved CONTINUATION, SETTINGS and PING floods, frame and header-list limits, GOAWAY mid-body and new streams, response trailers including split trailer CONTINUATION, interleaved and wrong-stream sequences, missing `END_STREAM`, pseudo-headers, and the header-list cap, illegal server SETTINGS, WINDOW_UPDATE edges, DATA padding misuse, and unknown frame types. |
 | H2ParserHardeningSpec | Malformed HPACK (invalid Huffman padding, EOS symbol, table-size updates, index 0, overflowing prefix) and framing errors (stream 0 frames, reserved bit, unsolicited SETTINGS ACK, ACK storm bound). |
 
@@ -136,7 +139,8 @@ skipped unless `HOSTILE=true` or `-Dhostile=true`.
 | H2ConcurrentStreamStressSpec | 16 interleaved peer streams keep state and flow control consistent; HEADERS with CONTINUATION completes while a reset stream stays Closed; WINDOW_UPDATE changes windows; connection window overflow sends GOAWAY(FLOW_CONTROL_ERROR); stream window overflow sends RST_STREAM(FLOW_CONTROL_ERROR) and keeps the connection. |
 | H2GoAwayCloseSpec | Unknown and known peer GOAWAY codes close cleanly and the server answers NoError; peer GOAWAY during the request body closes cleanly; SETTINGS initial-window overflow sends GOAWAY(FLOW_CONTROL_ERROR). |
 | H2RateLimitSpec | Within burst returns 200, over-burst returns 429 with headers and no handler call; trusted-proxy XFF subject isolation with connection reuse after 429; below-limit control returns 200 with the handler body. |
-| H2StreamingResponseSpec | Server-side `Response.sse` and direct `Body.Stream` over HTTP/2 fail closed with 500 and no stream DATA; fixed `Body.Text` and `Body.Binary` return 200 with their body. Client-side HTTP/2 scoped streaming is covered in `HttpClientStreamingSpec` and `H2IntegrationSpec`. |
+| H2StreamingRapidResetSpec | RST_STREAM flood across active zero-window streaming responses trips `H2ServerConnection.ResetBudget` with GOAWAY(ENHANCE_YOUR_CALM) and closes; pulls stop, no RST_STREAM reply, heap/thread/FD deltas stay bounded; one legitimate mid-stream RST_STREAM is accepted without GOAWAY and the connection keeps serving. |
+| H2StreamingResponseSpec | Nine hostile streaming cases: zero-window parked writers stay bounded, stop pulling, and shut down within timeout; mid-stream peer RST_STREAM and GOAWAY stop pulls with no RST reply (connection serves another stream after RST; closes after GOAWAY); producer failure after headers sends one RST_STREAM(INTERNAL_ERROR) with empty debug data; content-length overrun and premature end send RST_STREAM(PROTOCOL_ERROR); concurrent-stream frame writes stay parseable with intact payloads; fixed `Body.Text` and `Body.Binary` return 200 controls; shutdown drains streaming handlers forked during the drain and stays bounded. |
 | IpConnectionLimitSpec | Excess connections from one IP are dropped via TCP close; other IPs unaffected; releasing connections lets new ones through. |
 | KeepAliveHeaderTimeoutSpec | Keep-alive header drip beyond `readHeaderTimeout` is cut with 408; silent keep-alive connection is reaped by `idleTimeout`; header-phase stall answers 408 before close on plain and TLS connections. |
 | KeepAlivePipelineSpec | 10 pipelined requests and 100 requests in chunked writes with jitter all deliver in order; partial next-request bytes survive `reset()` and complete on the next read. |
@@ -178,9 +182,10 @@ also appear in the hostile coverage tables above.
 | Spec | Module / package | Gate | Notes |
 |------|------------------|------|-------|
 | H2BodyCapSpec | server `server.hostile` | Hostile-gated | HTTP/2 `maxRequestSize` cap, RST_STREAM, no window credit, declared Content-Length rejection, exact-cap acceptance. |
-| H2StreamingResponseSpec | server `server.hostile` | Hostile-gated | Server-side HTTP/2 `Response.sse` and direct `Body.Stream` fail closed with 500 and no stream DATA; fixed bodies return 200. |
+| H2StreamingRapidResetSpec | server `server.hostile` | Hostile-gated | HTTP/2 rapid-reset during active streaming responses: GOAWAY(ENHANCE_YOUR_CALM) at the reset budget, pulls stop, no RST_STREAM reply, bounded resources; a single legitimate mid-stream reset is accepted. |
+| H2StreamingResponseSpec | server `server.hostile` | Hostile-gated | Nine HTTP/2 server streaming hostile cases: zero-window parked writers bounded and bounded shutdown; mid-stream RST/GOAWAY stop pulls with no RST reply; producer failure sends one RST_STREAM(INTERNAL_ERROR) with empty debug; content-length overrun/premature send RST_STREAM(PROTOCOL_ERROR); concurrent-stream frame serialization; fixed `Body.Text`/`Body.Binary` 200 controls; shutdown drains handlers forked during the drain within the bound. |
 | H2RateLimitSpec | server `server.hostile` | Hostile-gated | HTTP/2 429 shape, XFF subject isolation, connection reuse after 429. |
-| H2ResponseHeadersSpec | server `server` | Always-run | Connection-specific HTTP/2 response fields filtered before HPACK; `te` rule; SSE fails closed with 500; HTTP/1.1 headers unchanged. |
+| H2ResponseHeadersSpec | server `server` | Always-run | Connection-specific HTTP/2 response fields filtered before HPACK; only exact `te: trailers` preserved; duplicate allowed headers preserved in order; Content-Length preserved on fixed responses; `Response.withSSE` streams 200 with forbidden headers filtered; HTTP/1.1 headers unchanged. |
 | ResponseFramingSpec | server `server` | Always-run | HTTP/1.1 response framing derived from the body: handler-set `Content-Length` on a stream without a declared length, mismatched, duplicate, malformed, and conflicting framing answer 500; matching fixed, chunked, and empty framing arms preserved. |
 | ServerResponseValidationSpec | server `server` | Always-run | HTTP/1.1 handler response validation: body on 204, missing `Location` on 201, missing `Allow` on 405, and `Content-Length` plus `Transfer-Encoding` answer 500 with valid framing; valid 204, 201 with `Location`, 405 with `Allow`, 200, and keep-alive after 500 preserved. |
 | ClientResponseValidationSpec | client `org.ardaproject.eru.http.client` | Always-run | Client parse-path validation on raw HTTP/1.1 and HTTP/2 responses: missing `Location` on 201, missing `Allow` on 405, body on 204, and `Content-Length` plus `Transfer-Encoding` fail with `HttpError.InvalidResponse`; valid 201 with `Location`, 204/304 with `Content-Length` and no body, and 200 responses pass. |
@@ -189,7 +194,8 @@ also appear in the hostile coverage tables above.
 | ResponseReaderSpec | core `org.ardaproject.eru.http` | Always-run | Public bounded response reader: seed bytes, bodyless HEAD/204/304, Content-Length and chunked caps, read timeouts, `reset()`, and additive fixed streaming: headers-only parse without body read, bounded incremental pulls, no read past the declared length, over-cap rejection before allocation, truncation failure caching, and fixed pull timeout. |
 | CompressionStreamSpec | core `org.ardaproject.eru.http` | Always-run | Incremental `compressChunks`/`decompressChunks`: split input, incremental output, exact caps, bombs, concatenated gzip, trailing/corrupt/truncated input, identity, close semantics. |
 | ServerSentEventStreamSpec | core shared `org.ardaproject.eru.http` | Always-run | Incremental `parseChunks`: split frames and UTF-8, charsets, line endings, failure mapping, early stop, agreement with `parse`/`parseStream`. |
-| HttpClientStreamingSpec | client `org.ardaproject.eru.http.client` | Always-run | Scoped streaming responses: HTTP/1.1 headers-first chunked and fixed Content-Length delivery and cleanup; HTTP/2 headers-first delivery with 1xx and split headers, flow-control credit, single-frame and split trailers, pre-use and during-stream caps, headers/per-pull/send-fiber timeouts, early-return/abort/failure cleanup and fresh connections, clean reuse, redirects, interceptors, decompression, HTTP/2 request `Body.Stream` rejection, and the server fail-closed 500 boundary. |
+| HttpClientStreamingSpec | client `org.ardaproject.eru.http.client` | Always-run | Scoped streaming responses: HTTP/1.1 headers-first chunked and fixed Content-Length delivery and cleanup; HTTP/2 headers-first delivery with 1xx and split headers, flow-control credit, single-frame and split trailers, pre-use and during-stream caps, headers/per-pull/send-fiber timeouts, early-return/abort/failure cleanup and fresh connections, clean reuse, redirects, interceptors, decompression, HTTP/2 request `Body.Stream` rejection, and HTTP/2 server streaming/SSE 200 delivery through the scoped client. |
+| H2StreamingSpec | server `server` | Always-run | HTTP/2 server streaming: incremental `Body.Stream`, `Response.sse`, and `Response.withSSE` delivery; raw frame order, HEADERS without END_STREAM, DATA, and END_STREAM; HEAD/204/304 bodyless handling; pre-header 500 mapping; post-header producer failure as one RST_STREAM(INTERNAL_ERROR); mid-stream RST/GOAWAY; concurrent-stream frame integrity; graceful shutdown with active and zero-window parked streams; no cleartext h2c path. |
 | SSLSocketChannelReadSpec | core `org.ardaproject.eru.http` | Always-run | Coalesced final data and close-notify, separated records, clean close-notify EOF, partial-record EOF. |
 | H2ServerConnectionSpec | core `h2` | Always-run | Preface, frame bounds, header-list cap, response header filtering, split response HEADERS/CONTINUATION header blocks between the peer max frame size and 64 KiB, split trailer HEADERS/CONTINUATION assembly and rejections, GOAWAY, SETTINGS overflow. |
 | H2IntegrationSpec | client `client` | Always-run | HTTP/2 GET/POST, empty bodies, multiple requests, compressed response, response cap, split request and response HEADERS/CONTINUATION header blocks between the peer max frame size and 64 KiB, Host synthesized from `:authority` when absent, invalid handler responses answering 500 while valid 201/204 pass; scoped HTTP/2 streaming GET/POST/large responses, bodyless HEAD/204/304, compressed streaming, request and response interceptors seeing `Body.Stream`, and unchanged whole-body `send`/`execute`. |
