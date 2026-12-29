@@ -567,6 +567,14 @@ class CoreTypesSpec extends FunSuite {
     assertEquals(headers.getFirst("X-Obs").map(_.value), Some("café"))
   }
 
+  test("HttpError.UnsupportedContentEncoding message and exception name the coding and RFC 9110 Section 8.4") {
+    val error: HttpError.UnsupportedContentEncoding = HttpError.UnsupportedContentEncoding("compress")
+    assertEquals(error.coding, "compress")
+    assert(error.message.contains("compress"), error.message)
+    assert(error.message.contains("RFC 9110 Section 8.4"), error.message)
+    assertEquals(error.toException.getMessage, error.message)
+  }
+
   private def withTurkishLocale[A](body: => A): A = {
     val previous = java.util.Locale.getDefault
     java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))

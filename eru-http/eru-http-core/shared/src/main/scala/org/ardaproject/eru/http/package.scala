@@ -26,6 +26,7 @@ package object http {
     case ConnectionError(msg: String, cause: Option[Throwable] = None)
     case ProtocolError(msg: String, rfc: String)
     case PayloadTooLarge(declaredSize: Long, maxSize: Int)
+    case UnsupportedContentEncoding(coding: String)
 
     def message: String = this match {
       case InvalidMethod(e) => e.message
@@ -43,6 +44,8 @@ package object http {
       case ProtocolError(m, rfc) => s"$m ($rfc)"
       case PayloadTooLarge(declared, max) =>
         s"Request payload of $declared bytes exceeds maximum $max bytes (RFC 9110 Section 15.5.14)"
+      case UnsupportedContentEncoding(coding) =>
+        s"Unsupported content encoding '$coding' (RFC 9110 Section 8.4)"
     }
 
     def toException: Exception = this match {
@@ -62,6 +65,7 @@ package object http {
       case ConnectionError(m, None) => new Exception(m)
       case ProtocolError(m, rfc) => new Exception(s"$m ($rfc)")
       case e: PayloadTooLarge => new Exception(e.message)
+      case e: UnsupportedContentEncoding => new Exception(e.message)
     }
   }
 

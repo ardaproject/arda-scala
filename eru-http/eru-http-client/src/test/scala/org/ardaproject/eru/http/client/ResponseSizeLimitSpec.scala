@@ -28,6 +28,11 @@ class ResponseSizeLimitSpec extends FunSuite {
   private def encodingHeader(value: String): Headers =
     Headers.empty.add(HeaderNames.ContentEncoding, value).assertSuccess
 
+  private def encodingHeaders(values: String*): Headers =
+    values.foldLeft(Headers.empty) { (headers, value) =>
+      headers.add(HeaderNames.ContentEncoding, value).assertSuccess
+    }
+
   private def run(handler: RequestHandler, config: HttpClientConfig): Result[HttpError, Response[Bytes]] =
     HttpServer
       .scoped(HttpServerConfig.localhost.withPort(0))(handler) { server =>
@@ -63,6 +68,68 @@ class ResponseSizeLimitSpec extends FunSuite {
       case HttpError.NetworkError(message, _) =>
         assert(message.contains("maxDecompressedBytes"), message)
         assert(message.contains("65536"), message)
+      case other => fail(s"expected a network error, got $other")
+    }
+  }
+
+  test("Client - decompression chain over maxDecompressedBytes fails with the documented shape") {
+    val plain = Bytes.fromArray(Array.fill[Byte](128 * 1024)('q'.toByte))
+    val encoded = Compression
+      .compress(Compression.compress(plain, ContentEncoding.Gzip).assertSuccess, ContentEncoding.Deflate)
+      .assertSuccess
+    val handler: RequestHandler =
+      _ => Eru.succeed(Response(StatusCode.Ok, encodingHeaders("gzip", "deflate"), Body.Binary(encoded)))
+    val config = HttpClientConfig.default.withMaxDecompressedBytes(64L * 1024)
+
+    failure(run(handler, config)) match {
+      case HttpError.NetworkError(message, _) =>
+        assert(message.contains("Decompression failed"), message)
+        assert(message.contains("maxDecompressedBytes=65536"), message)
+      case other => fail(s"expected a network error, got $other")
+    }
+  }
+
+  test("Client - decompression chain under maxDecompressedBytes decodes plaintext and updates Content-Length") {
+    val plain = Bytes.fromString("chain-under-cap-" * 512, Charset.UTF8)
+    val encoded = Compression
+      .compress(Compression.compress(plain, ContentEncoding.Gzip).assertSuccess, ContentEncoding.Deflate)
+      .assertSuccess
+    val headers = encodingHeaders("gzip", "deflate")
+      .add(HeaderNames.ContentLength, encoded.length.toString)
+      .assertSuccess
+    val handler: RequestHandler =
+      _ => Eru.succeed(Response(StatusCode.Ok, headers, Body.Binary(encoded)))
+    val config = HttpClientConfig.default
+
+    run(handler, config) match {
+      case Result.Success(response) =>
+        assertEquals(response.body.toArray.toList, plain.toArray.toList)
+        assertEquals(response.headers.get(HeaderNames.ContentEncoding), None)
+        assertEquals(
+          response.headers.get(HeaderNames.ContentLength).map(_.map(_.value)),
+          Some(List(plain.length.toString))
+        )
+      case Result.Failure(error) => fail(s"expected success, got $error")
+    }
+  }
+
+  test(
+    "Client - intermediate decompression stage over maxDecompressedBytes fails although final output is under the cap"
+  ) {
+    val plain = Bytes.fromString("x", Charset.UTF8)
+    val inner = Compression.compress(plain, ContentEncoding.Gzip).assertSuccess
+    val outer = Compression.compress(inner, ContentEncoding.Deflate).assertSuccess
+    val cap = (inner.length - 1).toLong
+    assert(cap >= plain.length, s"expected cap $cap >= final plaintext ${plain.length}")
+
+    val handler: RequestHandler =
+      _ => Eru.succeed(Response(StatusCode.Ok, encodingHeaders("gzip", "deflate"), Body.Binary(outer)))
+    val config = HttpClientConfig.default.withMaxDecompressedBytes(cap)
+
+    failure(run(handler, config)) match {
+      case HttpError.NetworkError(message, _) =>
+        assert(message.contains("Decompression failed"), message)
+        assert(message.contains(s"maxDecompressedBytes=$cap"), message)
       case other => fail(s"expected a network error, got $other")
     }
   }

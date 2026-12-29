@@ -357,6 +357,128 @@ class HttpClientStreamingSpec extends FunSuite {
       case Body.Empty => Eru.succeed("")
     }
 
+  private def streamBytes(response: Response[Body]): Eru[HttpError, Bytes] =
+    response.body match {
+      case Body.Stream(chunks, _, _) => chunks.flatMap(_.toBytes)
+      case Body.Binary(bytes, _) => Eru.succeed(bytes)
+      case Body.Text(value, _, charset) => Eru.succeed(Bytes.fromString(value, charset))
+      case Body.Empty => Eru.succeed(Bytes.empty)
+    }
+
+  private def plainBytes(text: String): Bytes = Bytes.fromString(text, Charset.UTF8)
+
+  private def gzipBytes(bytes: Bytes): Bytes =
+    Compression.compress(bytes, ContentEncoding.Gzip).assertSuccess
+
+  private def deflateBytes(bytes: Bytes): Bytes =
+    Compression.compress(bytes, ContentEncoding.Deflate).assertSuccess
+
+  private final case class StreamObservation(
+    encoding: Option[List[String]],
+    contentLengthHeader: Option[String],
+    bodyContentLength: Option[Long]
+  )
+
+  private def observeStream(response: Response[Body]): StreamObservation =
+    StreamObservation(
+      response.headers.get(HeaderNames.ContentEncoding).map(_.map(_.value)),
+      response.headers.getFirst(HeaderNames.ContentLength).map(_.value),
+      response.body match {
+        case streamBody: Body.Stream => streamBody.contentLength
+        case _ => None
+      }
+    )
+
+  private def streamDecodedChunked(
+    responseHeaderLines: String,
+    encoded: Bytes,
+    config: HttpClientConfig = HttpClientConfig.default
+  ): (Either[String, Result[HttpError, (String, StreamObservation)]], Int) =
+    withRawServer { (_, exchange) =>
+      exchange.write(s"HTTP/1.1 200 OK\r\n$responseHeaderLines\r\nTransfer-Encoding: chunked\r\n\r\n")
+      val half = encoded.length / 2
+      if half > 0 then {
+        exchange.writeChunkBytes(java.util.Arrays.copyOfRange(encoded.unsafeArray, 0, half))
+        exchange.writeChunkBytes(java.util.Arrays.copyOfRange(encoded.unsafeArray, half, encoded.length))
+      } else {
+        exchange.writeChunkBytes(encoded.unsafeArray)
+      }
+      exchange.finishChunks()
+    } { server =>
+      val outcome = runGuarded(config) { client =>
+        client
+          .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/stream"))) { response =>
+            val observation = observeStream(response)
+            streamText(response).map(text => (text, observation))
+          }
+          .attempt
+      }
+      (outcome, server.requests)
+    }
+
+  private def streamFixedRaw(
+    responseHeaderLines: String,
+    encoded: Bytes,
+    config: HttpClientConfig
+  ): (Either[String, Result[HttpError, (Bytes, StreamObservation)]], Int) =
+    withRawServer { (_, exchange) =>
+      exchange.write(s"HTTP/1.1 200 OK\r\n$responseHeaderLines\r\nContent-Length: ${encoded.length}\r\n\r\n")
+      exchange.writeBytes(encoded.unsafeArray)
+    } { server =>
+      val outcome = runGuarded(config) { client =>
+        client
+          .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/stream"))) { response =>
+            val observation = observeStream(response)
+            streamBytes(response).map(bytes => (bytes, observation))
+          }
+          .attempt
+      }
+      (outcome, server.requests)
+    }
+
+  private def assertStreamingUnsupported(
+    responseHeaderLines: String,
+    encoded: Bytes,
+    expectedCoding: String
+  )(using Location): Unit = {
+    val callbackCount = callbacks()
+    withRawServer { (request, exchange) =>
+      if request.path == "/encoded" then {
+        exchange.write(s"HTTP/1.1 200 OK\r\n$responseHeaderLines\r\nTransfer-Encoding: chunked\r\n\r\n")
+        exchange.writeChunkBytes(encoded.unsafeArray)
+        exchange.finishChunks()
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          outcome <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/encoded"))) { response =>
+              callbackCount.incrementAndGet()
+              streamText(response)
+            }
+            .attempt
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (outcome, next)
+      }
+
+      val (outcome, next) = awaitSuccess(result)
+      val error = expectFailure(outcome)
+      error match {
+        case HttpError.UnsupportedContentEncoding(coding) =>
+          assertEquals(coding, expectedCoding)
+          assert(error.message.contains(expectedCoding), error.message)
+          assert(error.message.contains("RFC 9110 Section 8.4"), error.message)
+        case other => fail(s"expected UnsupportedContentEncoding($expectedCoding), got $other")
+      }
+      assertEquals(callbackCount.get(), 0)
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(server.connections, 2, "unsupported Content-Encoding must remove the connection")
+    }
+  }
+
   private def callbacks(): AtomicInteger = new AtomicInteger(0)
 
   private def h2HeaderBlock(headers: List[(String, String)]): Array[Byte] = {
@@ -3535,6 +3657,364 @@ class HttpClientStreamingSpec extends FunSuite {
     assertEquals(callbackCount.get(), 0)
     assertEquals(handlerCalls.get(), 0, "rejected HTTP/2 request stream must not reach the handler")
     assertEquals(expectSuccess(normal), "ok-h2")
+  }
+
+  test("HttpClient - streaming decodes two Content-Encoding field lines in reverse applied order") {
+    val plain = "stream-two-field-lines-" * 256
+    val encoded = deflateBytes(gzipBytes(plainBytes(plain)))
+    val (outcome, requests) = streamDecodedChunked(
+      "Content-Encoding: gzip\r\nContent-Encoding: deflate",
+      encoded
+    )
+    val (text, observation) = expectSuccess(awaitSuccess(outcome))
+    assertEquals(text, plain)
+    assertEquals(observation.encoding, None)
+    assertEquals(observation.contentLengthHeader, None)
+    assertEquals(observation.bodyContentLength, None)
+    assertEquals(requests, 1)
+  }
+
+  test("HttpClient - streaming decodes comma-separated Content-Encoding list in reverse applied order") {
+    val plain = "stream-comma-list-" * 256
+    val encoded = deflateBytes(gzipBytes(plainBytes(plain)))
+    val (outcome, requests) = streamDecodedChunked("Content-Encoding: gzip, deflate", encoded)
+    val (text, observation) = expectSuccess(awaitSuccess(outcome))
+    assertEquals(text, plain)
+    assertEquals(observation.encoding, None)
+    assertEquals(observation.contentLengthHeader, None)
+    assertEquals(observation.bodyContentLength, None)
+    assertEquals(requests, 1)
+  }
+
+  test("HttpClient - streaming decodes reversed Content-Encoding list in reverse applied order") {
+    val plain = "stream-reversed-list-" * 256
+    val encoded = gzipBytes(deflateBytes(plainBytes(plain)))
+    val (outcome, requests) = streamDecodedChunked("Content-Encoding: deflate, gzip", encoded)
+    val (text, observation) = expectSuccess(awaitSuccess(outcome))
+    assertEquals(text, plain)
+    assertEquals(observation.encoding, None)
+    assertEquals(observation.contentLengthHeader, None)
+    assertEquals(observation.bodyContentLength, None)
+    assertEquals(requests, 1)
+  }
+
+  test("HttpClient - streaming decodes Identity entries in Content-Encoding lists") {
+    val plain = "stream-identity-list-" * 256
+    val gzipped = gzipBytes(plainBytes(plain))
+    val cases = List(
+      ("Content-Encoding: gzip, identity", gzipped),
+      ("Content-Encoding: identity, gzip", gzipped),
+      ("Content-Encoding: identity", plainBytes(plain))
+    )
+    cases.foreach { case (headerLines, encoded) =>
+      val (outcome, requests) = streamDecodedChunked(headerLines, encoded)
+      val (text, observation) = expectSuccess(awaitSuccess(outcome))
+      assertEquals(text, plain, headerLines)
+      assertEquals(observation.encoding, None, headerLines)
+      assertEquals(observation.contentLengthHeader, None, headerLines)
+      assertEquals(observation.bodyContentLength, None, headerLines)
+      assertEquals(requests, 1, headerLines)
+    }
+  }
+
+  test("HttpClient - streaming rejects unsupported Content-Encoding lists before use and removes the connection") {
+    val opaque = plainBytes("opaque-unsupported-stream")
+    assertStreamingUnsupported("Content-Encoding: compress", opaque, "compress")
+    assertStreamingUnsupported("Content-Encoding: gzip, compress", opaque, "compress")
+    assertStreamingUnsupported("Content-Encoding: x-custom", opaque, "x-custom")
+  }
+
+  test(
+    "HttpClient - streaming passes through Content-Encoding lists unchanged when automatic decompression is disabled"
+  ) {
+    val plain = plainBytes("disabled-stream-payload-" * 64)
+    val listEncoded = deflateBytes(gzipBytes(plain))
+    val cases = List(
+      (
+        "two field lines",
+        "Content-Encoding: gzip\r\nContent-Encoding: deflate",
+        listEncoded,
+        List("gzip", "deflate")
+      ),
+      ("unsupported compress", "Content-Encoding: compress", plainBytes("opaque-compress"), List("compress")),
+      ("mixed list", "Content-Encoding: gzip, compress", plainBytes("opaque-mixed"), List("gzip, compress"))
+    )
+    val config = HttpClientConfig.default.withAutomaticDecompression(false)
+    cases.foreach { case (label, headerLines, encodedBytes, expectedHeaderValues) =>
+      val (outcome, requests) = streamFixedRaw(headerLines, encodedBytes, config)
+      val (bytes, observation) = expectSuccess(awaitSuccess(outcome))
+      assertEquals(bytes.toArray.toList, encodedBytes.toArray.toList, s"$label: body bytes")
+      assertEquals(observation.encoding, Some(expectedHeaderValues), s"$label: Content-Encoding")
+      assertEquals(observation.contentLengthHeader, Some(encodedBytes.length.toString), s"$label: Content-Length")
+      assertEquals(observation.bodyContentLength, Some(encodedBytes.length.toLong), s"$label: body contentLength")
+      assertEquals(requests, 1, label)
+    }
+  }
+
+  test("HttpClient - two-stage streaming early exit closes all stage decompressors and releases the permit") {
+    val plain = Bytes.fromArray(Array.fill[Byte](64 * 1024)('z'.toByte))
+    val encoded = deflateBytes(gzipBytes(plain))
+    val serverObservedClose = new ServerCloseObservation
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/held" then {
+        exchange.write(
+          "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        exchange.writeChunkBytes(encoded.unsafeArray)
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/held"))) { response =>
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.map {
+                      case Some((chunk, _)) => chunk.asString(Charset.UTF8)
+                      case None => ""
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+            .attempt
+          second <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      assert(first.isSuccess, s"expected first chunk, got $first")
+      assertEquals(expectSuccess(second).status, StatusCode.Ok)
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
+      assert(serverObservedClose.get(), "two-stage early exit should close all decompressor stages and the connection")
+      assertEquals(server.connections, 2)
+    }
+  }
+
+  test("HttpClient - two-stage streaming callback failure closes all stage decompressors and releases the permit") {
+    val plain = Bytes.fromArray(Array.fill[Byte](64 * 1024)('y'.toByte))
+    val encoded = deflateBytes(gzipBytes(plain))
+    val callbackCount = callbacks()
+    val serverObservedClose = new ServerCloseObservation
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/held" then {
+        exchange.write(
+          "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        exchange.writeChunkBytes(encoded.unsafeArray)
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/held"))) { response =>
+              callbackCount.incrementAndGet()
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.flatMap {
+                      case Some((chunk, _)) =>
+                        Eru.effect { chunk.size }
+                          .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
+                          .flatMap(_ => Eru.fail(HttpError.ProtocolError("callback failed", "test")))
+                      case None =>
+                        Eru.fail(HttpError.ProtocolError("expected a chunk", "test"))
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+            .attempt
+          second <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      assertEquals(callbackCount.get(), 1)
+      assertEquals(expectFailure(first).message, "callback failed (test)")
+      assertEquals(expectSuccess(second).status, StatusCode.Ok)
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
+      assert(serverObservedClose.get(), "callback failure should close all decompressor stages and the connection")
+      assertEquals(server.connections, 2)
+    }
+  }
+
+  test(
+    "HttpClient - two-stage streaming over maxDecompressedBytes fails at the second stage, caches the terminal failure, and removes the connection"
+  ) {
+    val plain = Bytes.fromArray(Array.fill[Byte](128 * 1024)('q'.toByte))
+    val encoded = deflateBytes(gzipBytes(plain))
+    val delivered = new AtomicInteger(0)
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/bomb" then {
+        exchange.write(
+          "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        exchange.writeChunkBytes(encoded.unsafeArray)
+        exchange.finishChunks()
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default
+        .withMaxDecompressedBytes(64L * 1024)
+        .withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          streamOutcome <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/bomb"))) { response =>
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    def loop(
+                      current: ChunkStream
+                    ): Eru[
+                      HttpError,
+                      (Result[HttpError, Option[(Chunk, ChunkStream)]], Result[HttpError, Option[(Chunk, ChunkStream)]])
+                    ] =
+                      current.pull.attempt.flatMap {
+                        case Result.Success(Some((chunk, rest))) =>
+                          Eru.effect { delivered.addAndGet(chunk.bytes.length); () }
+                            .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
+                            .flatMap(_ => loop(rest))
+                        case Result.Success(None) =>
+                          Eru.fail(HttpError.ProtocolError("expected decompression cap failure", "test"))
+                        case Result.Failure(error) =>
+                          current.pull.attempt.map(secondAttempt => (Result.Failure(error), secondAttempt))
+                      }
+                    loop(stream)
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+            .attempt
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (streamOutcome, next)
+      }
+
+      val (streamOutcome, next) = awaitSuccess(result)
+      val (firstAttempt, secondAttempt) = expectSuccess(streamOutcome)
+      val error = expectFailure(firstAttempt)
+      error match {
+        case HttpError.NetworkError(message, _) =>
+          assert(message.contains("Decompression failed"), message)
+          assert(message.contains("maxDecompressedBytes=65536"), message)
+        case other => fail(s"expected decompression NetworkError, got $other")
+      }
+      assertEquals(secondAttempt, firstAttempt)
+      assert(delivered.get() > 0, "expected earlier decompressed chunks before the second-stage cap failure")
+      assert(delivered.get() <= 64 * 1024, s"delivered ${delivered.get()} decompressed bytes past cap")
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(server.connections, 2)
+    }
+  }
+
+  test(
+    "HttpClient - streaming intermediate decoding stage over maxDecompressedBytes fails although final output is under the cap"
+  ) {
+    val plain = plainBytes("x")
+    val inner = gzipBytes(plain)
+    val outer = deflateBytes(inner)
+    val cap = (inner.length - 1).toLong
+    assert(cap >= plain.length, s"expected cap $cap >= final plaintext ${plain.length}")
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/intermediate" then {
+        exchange.write(
+          "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        exchange.writeChunkBytes(outer.unsafeArray)
+        exchange.finishChunks()
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default
+        .withMaxDecompressedBytes(cap)
+        .withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          streamOutcome <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/intermediate"))) { response =>
+              streamText(response)
+            }
+            .attempt
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (streamOutcome, next)
+      }
+
+      val (streamOutcome, next) = awaitSuccess(result)
+      val error = expectFailure(streamOutcome)
+      error match {
+        case HttpError.NetworkError(message, _) =>
+          assert(message.contains("Decompression failed"), message)
+          assert(message.contains(s"maxDecompressedBytes=$cap"), message)
+        case other => fail(s"expected decompression NetworkError, got $other")
+      }
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(server.connections, 2)
+    }
+  }
+
+  test("HttpClient - corrupt second decoding stage fails with the decompression shape and removes the connection") {
+    val outer = deflateBytes(plainBytes("not gzip bytes"))
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/corrupt-second" then {
+        exchange.write(
+          "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        exchange.writeChunkBytes(outer.unsafeArray)
+        exchange.finishChunks()
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          streamOutcome <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/corrupt-second"))) { response =>
+              streamText(response)
+            }
+            .attempt
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (streamOutcome, next)
+      }
+
+      val (streamOutcome, next) = awaitSuccess(result)
+      val error = expectFailure(streamOutcome)
+      error match {
+        case HttpError.NetworkError(message, _) =>
+          assert(message.contains("Decompression failed"), message)
+          assert(message.contains("maxDecompressedBytes="), message)
+        case other => fail(s"expected decompression NetworkError, got $other")
+      }
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(server.connections, 2)
+    }
   }
 
   test("HttpClient - HTTP/2 server streaming handler boundary remains fail-closed 500 for scoped client") {

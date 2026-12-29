@@ -59,6 +59,74 @@ class HttpClientSpec extends FunSuite {
     }.getOrElse(Eru.succeed(request))
   }
 
+  private def headersWithEntries(entries: List[(String, String)]): Headers =
+    entries.foldLeft(Headers.empty) { (headers, entry) =>
+      val (name, value) = entry
+      headers.add(name, value).assertSuccess
+    }
+
+  private def binaryResponse(
+    body: Bytes,
+    encodings: List[String],
+    includeContentLength: Boolean = true
+  ): Response[Body] = {
+    val encodingEntries = encodings.map(encoding => HeaderNames.ContentEncoding -> encoding)
+    val lengthEntry =
+      if includeContentLength then List(HeaderNames.ContentLength -> body.length.toString) else Nil
+    Response(StatusCode.Ok, headersWithEntries(encodingEntries ++ lengthEntry), Body.Binary(body))
+  }
+
+  private def withLocalResponseServer[A](
+    response: Response[Body],
+    config: HttpClientConfig = HttpClientConfig.default
+  )(use: (HttpClient, Uri) => Eru[HttpError, A]): A = {
+    val handler: RequestHandler = _ => Eru.succeed(response)
+    HttpServer
+      .scoped(HttpServerConfig.localhost.withPort(0))(handler) { server =>
+        for {
+          address <- server.start
+          result <- HttpClient.scoped(config) { client =>
+            for {
+              uri <- Uri
+                .parse(s"http://localhost:${address.port}/")
+                .mapError(error => HttpError.InvalidUri(error))
+              value <- use(client, uri)
+            } yield value
+          }
+        } yield result
+      }
+      .assertSuccess
+  }
+
+  private def compressed(bytes: Bytes, encoding: ContentEncoding): Bytes =
+    Compression.compress(bytes, encoding).assertSuccess
+
+  private def assertDecoded(
+    response: Response[Bytes],
+    expected: Bytes,
+    expectContentLength: Boolean,
+    label: String
+  ): Unit = {
+    assertEquals(response.body.toArray.toList, expected.toArray.toList, s"$label: decoded body")
+    assertEquals(response.headers.get(HeaderNames.ContentEncoding), None, s"$label: Content-Encoding")
+    if expectContentLength then
+      assertEquals(
+        response.headers.get(HeaderNames.ContentLength).map(_.map(_.value)),
+        Some(List(expected.length.toString)),
+        s"$label: Content-Length"
+      )
+    else assertEquals(response.headers.get(HeaderNames.ContentLength), None, s"$label: Content-Length")
+  }
+
+  private def assertUnsupportedEncoding[A](outcome: Result[HttpError, A], coding: String, label: String): Unit =
+    outcome match {
+      case Result.Failure(error: HttpError.UnsupportedContentEncoding) =>
+        assertEquals(error.coding, coding, s"$label: coding")
+        assert(error.message.contains(coding), s"$label: ${error.message}")
+        assert(error.message.contains("RFC 9110 Section 8.4"), s"$label: ${error.message}")
+      case other => fail(s"$label: expected UnsupportedContentEncoding($coding), got $other")
+    }
+
   test("HttpClient - create with default config") {
     val client = HttpClient.create.assertSuccess
     client.shutdown.assertSuccess
@@ -460,6 +528,214 @@ class HttpClientSpec extends FunSuite {
         .assertSuccess
     } finally {
       server.shutdown()
+    }
+  }
+
+  test("HttpClient - decodes two Content-Encoding field lines in reverse applied order through send and execute") {
+    val plain = Bytes.fromString("two-field-lines-payload-" * 64, Charset.UTF8)
+    val encoded = compressed(compressed(plain, ContentEncoding.Gzip), ContentEncoding.Deflate)
+    val response = binaryResponse(encoded, List("gzip", "deflate"))
+    withLocalResponseServer(response) { (client, uri) =>
+      for {
+        request <- createRequest("get", uri)
+        sendResponse <- client.send(request)
+        executeResponse <- client.execute[Body, Bytes](Request.get(uri))
+      } yield {
+        assertDecoded(sendResponse, plain, expectContentLength = true, "send")
+        assertDecoded(executeResponse, plain, expectContentLength = true, "execute")
+      }
+    }
+  }
+
+  test("HttpClient - decodes comma-separated Content-Encoding list in reverse applied order") {
+    val plain = Bytes.fromString("comma-list-payload-" * 50, Charset.UTF8)
+    val encoded = compressed(compressed(plain, ContentEncoding.Gzip), ContentEncoding.Deflate)
+    val response = binaryResponse(encoded, List("gzip, deflate"))
+    withLocalResponseServer(response) { (client, uri) =>
+      for {
+        request <- createRequest("get", uri)
+        sendResponse <- client.send(request)
+        executeResponse <- client.execute[Body, Bytes](Request.get(uri))
+      } yield {
+        assertDecoded(sendResponse, plain, expectContentLength = true, "send")
+        assertDecoded(executeResponse, plain, expectContentLength = true, "execute")
+      }
+    }
+  }
+
+  test("HttpClient - decodes reversed Content-Encoding list in reverse applied order") {
+    val plain = Bytes.fromString("reversed-list-payload-" * 50, Charset.UTF8)
+    val encoded = compressed(compressed(plain, ContentEncoding.Deflate), ContentEncoding.Gzip)
+    val response = binaryResponse(encoded, List("deflate, gzip"))
+    withLocalResponseServer(response) { (client, uri) =>
+      for {
+        request <- createRequest("get", uri)
+        sendResponse <- client.send(request)
+        executeResponse <- client.execute[Body, Bytes](Request.get(uri))
+      } yield {
+        assertDecoded(sendResponse, plain, expectContentLength = true, "send")
+        assertDecoded(executeResponse, plain, expectContentLength = true, "execute")
+      }
+    }
+  }
+
+  test("HttpClient - leaves Content-Length absent after decoding a chunked Content-Encoding list") {
+    val plain = Bytes.fromString("chunked-list-payload-" * 32, Charset.UTF8)
+    val encoded = compressed(compressed(plain, ContentEncoding.Gzip), ContentEncoding.Deflate)
+    val responseHeaders = headersWithEntries(
+      List(
+        HeaderNames.ContentEncoding -> "gzip",
+        HeaderNames.ContentEncoding -> "deflate"
+      )
+    )
+    val response = Response[Body](
+      StatusCode.Ok,
+      responseHeaders,
+      Body.Stream(Eru.succeed(ChunkStream.fromBytes(encoded)), None)
+    )
+    withLocalResponseServer(response) { (client, uri) =>
+      for {
+        request <- createRequest("get", uri)
+        sendResponse <- client.send(request)
+        executeResponse <- client.execute[Body, Bytes](Request.get(uri))
+      } yield {
+        assertDecoded(sendResponse, plain, expectContentLength = false, "send")
+        assertDecoded(executeResponse, plain, expectContentLength = false, "execute")
+      }
+    }
+  }
+
+  test("HttpClient - decodes Identity entries in Content-Encoding lists") {
+    val plain = Bytes.fromString("identity-list-payload-" * 32, Charset.UTF8)
+    val gzipped = compressed(plain, ContentEncoding.Gzip)
+    val cases = List(
+      ("gzip, identity", gzipped, List("gzip", "identity")),
+      ("identity, gzip", gzipped, List("identity", "gzip")),
+      ("identity", plain, List("identity"))
+    )
+    cases.foreach { case (label, encoded, encodings) =>
+      val response = binaryResponse(encoded, encodings)
+      withLocalResponseServer(response) { (client, uri) =>
+        for {
+          request <- createRequest("get", uri)
+          sendResponse <- client.send(request)
+          executeResponse <- client.execute[Body, Bytes](Request.get(uri))
+        } yield {
+          assertDecoded(sendResponse, plain, expectContentLength = true, s"$label send")
+          assertDecoded(executeResponse, plain, expectContentLength = true, s"$label execute")
+        }
+      }
+    }
+  }
+
+  test("HttpClient - rejects unsupported Content-Encoding when automatic decompression is enabled") {
+    val encoded = Bytes.fromString("opaque-compress-payload", Charset.UTF8)
+    val cases = List(
+      ("compress", List("compress"), "compress"),
+      ("mixed gzip and compress", List("gzip", "compress"), "compress"),
+      ("custom coding", List("x-custom"), "x-custom")
+    )
+    cases.foreach { case (label, encodings, coding) =>
+      val response = binaryResponse(encoded, encodings)
+      withLocalResponseServer(response) { (client, uri) =>
+        for {
+          request <- createRequest("get", uri)
+          sendOutcome <- client.send(request).attempt
+          executeOutcome <- client.execute[Body, Bytes](Request.get(uri)).attempt
+        } yield {
+          assertUnsupportedEncoding(sendOutcome, coding, s"$label send")
+          assertUnsupportedEncoding(executeOutcome, coding, s"$label execute")
+        }
+      }
+    }
+  }
+
+  test("HttpClient - passes through Content-Encoding lists unchanged when automatic decompression is disabled") {
+    val opaque = Bytes.fromString("opaque-encoded-payload", Charset.UTF8)
+    val plain = Bytes.fromString("disabled-mode-payload-" * 16, Charset.UTF8)
+    val encoded = compressed(compressed(plain, ContentEncoding.Gzip), ContentEncoding.Deflate)
+    val cases = List(
+      ("supported two-line list", encoded, List("gzip", "deflate")),
+      ("compress", opaque, List("compress")),
+      ("mixed gzip and compress", opaque, List("gzip", "compress")),
+      ("custom coding", opaque, List("x-custom"))
+    )
+    val config = HttpClientConfig.default.withAutomaticDecompression(false)
+    cases.foreach { case (label, bodyBytes, encodings) =>
+      val response = binaryResponse(bodyBytes, encodings)
+      withLocalResponseServer(response, config) { (client, uri) =>
+        for {
+          request <- createRequest("get", uri)
+          sendResponse <- client.send(request)
+          executeResponse <- client.execute[Body, Bytes](Request.get(uri))
+        } yield {
+          def assertPassthrough(responseValue: Response[Bytes], side: String): Unit = {
+            val where = s"$label $side"
+            assertEquals(responseValue.body.toArray.toList, bodyBytes.toArray.toList, s"$where: bytes")
+            assertEquals(
+              responseValue.headers.get(HeaderNames.ContentEncoding).map(_.map(_.value)),
+              Some(encodings),
+              s"$where: Content-Encoding"
+            )
+            assertEquals(
+              responseValue.headers.get(HeaderNames.ContentLength).map(_.map(_.value)),
+              Some(List(bodyBytes.length.toString)),
+              s"$where: Content-Length"
+            )
+          }
+          assertPassthrough(sendResponse, "send")
+          assertPassthrough(executeResponse, "execute")
+        }
+      }
+    }
+  }
+
+  test("HttpClient - applies the Brotli availability policy to Content-Encoding: br") {
+    val plain = Bytes.fromString("brotli-policy-payload-" * 32, Charset.UTF8)
+    val configEnabled = HttpClientConfig.default
+    val configDisabled = HttpClientConfig.default.withAutomaticDecompression(false)
+    if Compression.isSupported(ContentEncoding.Brotli) then {
+      val encoded = Compression.compress(plain, ContentEncoding.Brotli).assertSuccess
+      val response = binaryResponse(encoded, List("br"))
+      withLocalResponseServer(response, configEnabled) { (client, uri) =>
+        for {
+          request <- createRequest("get", uri)
+          sendResponse <- client.send(request)
+          executeResponse <- client.execute[Body, Bytes](Request.get(uri))
+        } yield {
+          assertDecoded(sendResponse, plain, expectContentLength = true, "brotli send")
+          assertDecoded(executeResponse, plain, expectContentLength = true, "brotli execute")
+        }
+      }
+    } else {
+      val opaque = Bytes.fromString("opaque-brotli-payload", Charset.UTF8)
+      val response = binaryResponse(opaque, List("br"))
+      withLocalResponseServer(response, configEnabled) { (client, uri) =>
+        for {
+          request <- createRequest("get", uri)
+          sendOutcome <- client.send(request).attempt
+          executeOutcome <- client.execute[Body, Bytes](Request.get(uri)).attempt
+        } yield {
+          assertUnsupportedEncoding(sendOutcome, "br", "brotli send")
+          assertUnsupportedEncoding(executeOutcome, "br", "brotli execute")
+        }
+      }
+      withLocalResponseServer(response, configDisabled) { (client, uri) =>
+        for {
+          request <- createRequest("get", uri)
+          sendResponse <- client.send(request)
+        } yield {
+          assertEquals(sendResponse.body.toArray.toList, opaque.toArray.toList)
+          assertEquals(
+            sendResponse.headers.get(HeaderNames.ContentEncoding).map(_.map(_.value)),
+            Some(List("br"))
+          )
+          assertEquals(
+            sendResponse.headers.get(HeaderNames.ContentLength).map(_.map(_.value)),
+            Some(List(opaque.length.toString))
+          )
+        }
+      }
     }
   }
 
