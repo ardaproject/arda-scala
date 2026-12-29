@@ -508,11 +508,15 @@ private[server] final class NativeHttpServer(
     * :path/:authority) are malformed requests per RFC 9113 Section 8.1.1 and answer 400 on the
     * stream, as do validation failures; neither tears the connection.
     *
-    * Streaming responses are not implemented over HTTP/2: a response with `Body.Stream` (including
-    * `Response.sse` and `Response.withSSE`) fails closed with a 500 Internal Server Error, and its
-    * chunks are never pulled, until HTTP/2 DATA streaming is implemented. Response body bytes are
-    * read from `unsafeArray` — zero-copy, since `sendResponse` only reads the array when
-    * serializing DATA frames.
+    * Streaming responses use `H2ServerConnection.sendStreamingResponse`: response headers are
+    * validated and written as HEADERS without END_STREAM, then chunks are pulled one at a time
+    * during the response. A handler failure or invalid response before headers keeps the existing
+    * 500 mapping; a producer failure after headers sends one RST_STREAM(INTERNAL_ERROR) with no 500
+    * and no exception text. Peer RST_STREAM, peer GOAWAY, and write failures stop pulling and run
+    * producer finalizers. HEAD responses and bodyless statuses never pull a streaming body and emit
+    * HEADERS with END_STREAM and no DATA. Response body bytes for fixed bodies are read from
+    * `unsafeArray` — zero-copy, since `sendResponse` only reads the array when serializing DATA
+    * frames.
     */
   private def handleHttp2Connection(channel: SSLSocketChannel, rawSocket: SocketChannel): Eru[HttpError, Unit] = {
     val connection = H2ServerConnection
@@ -564,7 +568,11 @@ private[server] final class NativeHttpServer(
   /** Convert, dispatch, and respond to one HTTP/2 request.
     *
     * Handler responses are validated with `Response.validate` before writing. An invalid handler
-    * response answers 500 through `errorToResponse` with valid headers and body.
+    * response answers 500 through `errorToResponse` with valid headers and body. A `Body.Stream`
+    * response is written through `sendStreamingResponse` after validation and header writing;
+    * errors from that write are post-header failures and never map to a 500. HEAD responses,
+    * bodyless statuses, and empty fixed bodies emit HEADERS with END_STREAM and no DATA, and a HEAD
+    * response never pulls its streaming body.
     */
   private def handleH2Request(
     h2conn: H2ServerConnection,
@@ -591,6 +599,7 @@ private[server] final class NativeHttpServer(
             }
           }
         }
+    val isHeadRequest = h2Headers.exists { case (name, value) => name == ":method" && value == "HEAD" }
     val handlerEffect = requestEffect.attempt.flatMap { handlerResult =>
       val responseEffect = handlerResult match {
         case Result.Success(resp) => Eru.succeed(resp)
@@ -605,37 +614,101 @@ private[server] final class NativeHttpServer(
           }
 
         validatedEffect.flatMap { validated =>
-          val resolvedEffect = validated.body match {
-            case Body.Stream(_, _, _) =>
-              errorToResponse(
-                HttpError.InvalidResponse(
-                  InvalidResponse("Streaming responses are not supported over HTTP/2", "RFC 9113")
-                )
-              )
-            case _ => Eru.succeed(validated)
+          val statusCode = validated.status.value
+          val responseHeaders = validated.headers.toList.map { case (name, value) =>
+            (name.toLowerCase(java.util.Locale.ROOT), value)
           }
+          val bodyless = isHeadRequest || !validated.status.allowsResponseBody
 
-          resolvedEffect.flatMap { resolved =>
-            val statusCode = resolved.status.value
-            val responseHeaders = resolved.headers.toList.map { case (name, value) =>
-              (name.toLowerCase(java.util.Locale.ROOT), value)
-            }
+          validated.body match {
+            case Body.Empty =>
+              h2conn.sendResponse(streamId, statusCode, responseHeaders, None).mapError(h2ErrorToHttpError)
 
-            val bodyBytes = resolved.body match {
-              case Body.Empty => None
-              case t: Body.Text => Some(t.bytes.unsafeArray)
-              case Body.Binary(bytes, _) => Some(bytes.unsafeArray)
-              case Body.Stream(_, _, _) => None
-            }
+            case t: Body.Text =>
+              if bodyless || t.isEmpty then
+                h2conn.sendResponse(streamId, statusCode, responseHeaders, None).mapError(h2ErrorToHttpError)
+              else
+                h2conn
+                  .sendResponse(streamId, statusCode, responseHeaders, Some(t.bytes.unsafeArray))
+                  .mapError(h2ErrorToHttpError)
 
-            h2conn.sendResponse(streamId, statusCode, responseHeaders, bodyBytes).mapError(h2ErrorToHttpError)
+            case Body.Binary(bytes, _) =>
+              if bodyless || bytes.isEmpty then
+                h2conn.sendResponse(streamId, statusCode, responseHeaders, None).mapError(h2ErrorToHttpError)
+              else
+                h2conn
+                  .sendResponse(streamId, statusCode, responseHeaders, Some(bytes.unsafeArray))
+                  .mapError(h2ErrorToHttpError)
+
+            case stream: Body.Stream =>
+              if bodyless then
+                h2conn.sendResponse(streamId, statusCode, responseHeaders, None).mapError(h2ErrorToHttpError)
+              else
+                h2conn
+                  .sendStreamingResponse(
+                    streamId,
+                    statusCode,
+                    responseHeaders,
+                    safeStreamingBody(stream.chunks),
+                    stream.contentLength
+                  )
+                  .mapError(h2ErrorToHttpError)
           }
         }
       }
     }
 
-    runtime.fork(handlerEffect).map(_ => ())
+    forkH2Handler(handlerEffect).map(_ => ())
   }
+
+  /** Fork one HTTP/2 request handler without joining it to the connection fiber's structured scope,
+    * and register it in `handlerTracker` so `shutdown` interrupts it and awaits it within
+    * `gracefulShutdownTimeout`.
+    *
+    * The connection fiber runs inside a structured scope, where a non-daemon fork is joined by that
+    * scope; `forkDaemon` lets the connection scope interrupt the handler without an unbounded
+    * await. The explicit tracker entry gives `drainHandlerTracker` the bounded interrupt-and-await
+    * path. One completed entry is pruned per fork so the tracker stays bounded across many
+    * requests.
+    */
+  private def forkH2Handler(effect: Eru[HttpError, Unit]): Eru[Nothing, Unit] =
+    runtime.forkDaemon(effect).map { fiber =>
+      fiber match {
+        case unified: UnifiedFiber[?, ?] =>
+          val queue = handlerTracker.queue
+          queue.offer(unified)
+          Option(queue.poll()).foreach { candidate =>
+            val active = candidate.currentState match {
+              case _: UnifiedFiberState.Active[?, ?] => true
+              case _: UnifiedFiberState.Completed[?, ?] => false
+            }
+            if active then queue.offer(candidate): Unit
+          }
+        case _ => ()
+      }
+      ()
+    }
+
+  /** Wrap a `Body.Stream` producer effect so a defect while evaluating the producer becomes a typed
+    * `ChunkStream.Fail` instead of escaping the streaming write. The resulting pull failure is
+    * mapped by `sendStreamingResponse` to one RST_STREAM(INTERNAL_ERROR) after HEADERS.
+    */
+  private def safeStreamingBody(effect: Eru[Nothing, ChunkStream]): ChunkStream =
+    ChunkStream.eval(
+      runtime.fork(effect).flatMap { fiber =>
+        fiber.await.flatMap {
+          case Exit.Success(stream) => Eru.succeed(stream)
+          case Exit.Failure(_) =>
+            Eru.succeed(ChunkStream.fail(HttpError.NetworkError("Streaming response producer failed", None)))
+          case Exit.Die(_) =>
+            Eru.succeed(ChunkStream.fail(HttpError.NetworkError("Streaming response producer failed", None)))
+          case Exit.Interrupt(_, cause) =>
+            Eru.interruptibleBlocking {
+              throw new InterruptedException(cause.toString)
+            }
+        }
+      }
+    )
 
   private def hasControlChars(s: String): Boolean =
     s.exists(c => c < 0x20 || c == 0x7f)

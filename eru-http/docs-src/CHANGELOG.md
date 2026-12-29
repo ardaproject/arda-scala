@@ -10,6 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Documentation consistency check** — the old single-repository checker scripts were retired with the monorepo import. The monorepo CI runs `sbt -batch "eruHttpDocs/mdoc; eruHttpDocs/docsCopyRoot"` and checks generated-copy drift on `eru-http/SECURITY.md`, `eru-http/CHANGELOG.md`, `eru-http/MANIFESTO.md`, and `eru-http/HOSTILE_TESTING.md`.
+- **HTTP/2 server streaming responses** — `Body.Stream`, `Response.sse`, and `Response.withSSE` over
+  TLS ALPN `h2` now write filtered response headers as HEADERS without END_STREAM and pull chunks
+  one at a time through `H2ServerConnection.sendStreamingResponse` with the local data-frame cap,
+  connection and stream flow control, and declared `contentLength` enforcement. HEAD responses,
+  statuses that disallow a body (1xx, 204, 205, 304), `Body.Empty`, and empty fixed bodies emit
+  HEADERS with END_STREAM and no DATA; HEAD never pulls a streaming body. Handler failures and
+  invalid responses before headers keep the 500 mapping; a chunk-stream failure after headers sends
+  one `RST_STREAM(INTERNAL_ERROR)` with no exception text or 500; a declared content-length overrun
+  or premature end sends `RST_STREAM(PROTOCOL_ERROR)`. Peer `RST_STREAM` and GOAWAY stop pulls
+  without sending `RST_STREAM` back; completed and failed streams are removed from connection state.
+  Active HTTP/2 handler fibers are tracked and interrupted and awaited by `shutdown` within
+  `gracefulShutdownTimeout`. No cleartext h2c path exists. The hostile `H2StreamingResponseSpec`
+  covers zero-window parked writers, mid-stream RST/GOAWAY, post-header producer failure,
+  content-length mismatch, and concurrent-stream frame serialization.
 - `Uri.parseEither(String): Either[Uri.InvalidUri, Uri]` — pure synchronous URI validation entry
   point. `Uri.parse(String)` delegates to it through `Eru.fromEither`, so both entry points share one
   parser and return the same `Uri` values, `Uri.InvalidUri` errors, messages, RFC tags, and
@@ -58,9 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chain, a successful send fiber with the expected stream ID, a cached connection that is not going
   away, and no GOAWAY or connection failure. Callback failure, early return, stream failure,
   send-fiber failure or stream-ID mismatch, redirect hops, unconsumed interceptor bodies, and request
-  or response `Connection: close` remove the connection and send GOAWAY for HTTP/2. Server-side
-  HTTP/2 handler streaming (`Body.Stream`, `Response.sse`, `Response.withSSE`) remains fail-closed
-  with 500 and no stream DATA.
+  or response `Connection: close` remove the connection and send GOAWAY for HTTP/2.
 - `HttpParser.parseResponseWithReaderStreaming` and `ResponseReader.parseResponseStreaming` — additive
   opt-in response parsers that return a non-zero fixed `Content-Length` body within the cap as
   `Body.Stream` with `contentLength = Some(declared)` and `mediaType = None` without reading the body

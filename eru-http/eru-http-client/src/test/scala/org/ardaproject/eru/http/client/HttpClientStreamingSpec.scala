@@ -4022,7 +4022,7 @@ class HttpClientStreamingSpec extends FunSuite {
     }
   }
 
-  test("HttpClient - HTTP/2 server streaming handler boundary remains fail-closed 500 for scoped client") {
+  test("HttpClient - HTTP/2 server streaming handler streams 200 for scoped client") {
     val handler: RequestHandler = req =>
       if req.uri.path == "/sse" then
         Response
@@ -4041,10 +4041,11 @@ class HttpClientStreamingSpec extends FunSuite {
           sseUri <- parseUri(s"$base/sse")
           streamUri <- parseUri(s"$base/stream")
           outcome <- HttpClient.scoped(config) { client =>
-            def call(target: Uri): Eru[HttpError, (StatusCode, String)] =
+            def call(target: Uri): Eru[HttpError, (StatusCode, HttpVersion, List[(String, String)], String)] =
               client.withStreamingResponse(Request.get(target)) { response =>
+                val observed = (response.status, response.version, response.headers.toList, "")
                 response.body match {
-                  case _: Body.Stream => streamText(response).map(body => (response.status, body))
+                  case _: Body.Stream => streamText(response).map(body => observed.copy(_4 = body))
                   case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
                 }
               }
@@ -4055,11 +4056,113 @@ class HttpClientStreamingSpec extends FunSuite {
           }
         } yield outcome
       }
+      .timeout(java.time.Duration.ofSeconds(10))
       .assertSuccess
 
-    val (sse, stream) = result
-    assertEquals(sse, (StatusCode.InternalServerError, "Internal Server Error"))
-    assertEquals(stream, (StatusCode.InternalServerError, "Internal Server Error"))
+    val (sseStatus, sseVersion, sseHeaders, sseBody) = result._1
+    val (streamStatus, streamVersion, streamHeaders, streamBody) = result._2
+    assertEquals(sseStatus, StatusCode.Ok)
+    assertEquals(sseVersion, HttpVersion.HTTP_2_0)
+    assertEquals(sseBody, "data: hello\n\n")
+    assert(
+      sseHeaders.contains(("content-type", "text/event-stream")),
+      s"SSE response must carry text/event-stream; headers: $sseHeaders"
+    )
+    assert(
+      !sseHeaders.exists { case (name, _) =>
+        val lower = name.toLowerCase(Locale.ROOT)
+        lower == "connection" || lower == "keep-alive"
+      },
+      s"SSE response must not carry connection-specific headers; headers: $sseHeaders"
+    )
+    assertEquals(streamStatus, StatusCode.Ok)
+    assertEquals(streamVersion, HttpVersion.HTTP_2_0)
+    assertEquals(streamBody, "streamed")
+    assert(
+      !streamHeaders.exists { case (name, _) =>
+        val lower = name.toLowerCase(Locale.ROOT)
+        lower == "connection" || lower == "keep-alive"
+      },
+      s"stream response must not carry connection-specific headers; headers: $streamHeaders"
+    )
+  }
+
+  test("HttpClient - HTTP/2 scoped SSE streaming observes the first event before the server completes") {
+    val releaseGate = Deferred.make[Unit](using runtime).assertSuccess
+    val secondProduced = Deferred.make[String](using runtime).assertSuccess
+    val firstEvent = "data: first\n\n"
+    val secondEvent = "data: second\n\n"
+    val gatedEvents = ChunkStream.fromString(firstEvent) ++ ChunkStream.eval(
+      releaseGate.await.eru.flatMap(_ =>
+        secondProduced
+          .complete(secondEvent)
+          .eru
+          .map(_ => ChunkStream.fromString(secondEvent))
+      )
+    )
+    val handler: RequestHandler = _ =>
+      Response
+        .sse(gatedEvents)
+        .mapError(e =>
+          HttpError.InvalidResponse(InvalidResponse(s"SSE header setup failed: $e", "RFC 9110 Section 15.6.1"))
+        )
+
+    val config = h2Config.withMaxConnections(1)
+    val result = HttpServer
+      .scoped(tlsServerConfig)(handler) { server =>
+        for {
+          address <- server.start
+          target <- parseUri(s"https://${address.host}:${address.port}/sse-gated")
+          outcome <- HttpClient.scoped(config) { client =>
+            client.withStreamingResponse(Request.get(target)) { response =>
+              response.body match {
+                case Body.Stream(chunks, _, _) =>
+                  chunks.flatMap { stream =>
+                    stream.pull.flatMap {
+                      case Some((firstChunk, rest)) =>
+                        for {
+                          secondDone <- secondProduced.isDone.eru
+                          _ <- releaseGate.complete(()).eru
+                          restText <- rest.fold("")((acc, chunk) => acc + chunk.asString())
+                        } yield (
+                          response.status,
+                          response.version,
+                          response.headers.toList,
+                          firstChunk.asString(),
+                          secondDone,
+                          firstChunk.asString() + restText
+                        )
+                      case None =>
+                        Eru.fail(HttpError.ProtocolError("expected the first SSE chunk", "test"))
+                    }
+                  }
+                case other =>
+                  Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+          }
+        } yield outcome
+      }
+      .timeout(java.time.Duration.ofSeconds(10))
+      .assertSuccess
+
+    val (status, version, headers, firstChunk, secondDoneAtFirstObservation, fullBody) = result
+    assertEquals(status, StatusCode.Ok)
+    assertEquals(version, HttpVersion.HTTP_2_0)
+    assert(
+      headers.contains(("content-type", "text/event-stream")),
+      s"SSE response must carry text/event-stream; headers: $headers"
+    )
+    assertEquals(firstChunk, firstEvent)
+    assert(
+      !secondDoneAtFirstObservation,
+      "client observed the first event before the server produced the second event"
+    )
+    assertEquals(fullBody, firstEvent + secondEvent)
+    assert(
+      secondProduced.isDone.eru.assertSuccess,
+      "server must produce the second event after the client releases the gate"
+    )
   }
 
   private def providerStreamText(response: Response[Body]): Eru[ProviderError, String] =
