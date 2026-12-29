@@ -122,6 +122,25 @@ class ContentEncodingHostileSpec extends HostileTestBase {
     if closed then closedTrue.incrementAndGet(): Unit else closedFalse.incrementAndGet(): Unit
   }
 
+  private def awaitCloseCount(
+    closedTrue: AtomicInteger,
+    closedFalse: AtomicInteger,
+    expected: Int,
+    label: String
+  )(using Location): Unit = {
+    // Server handler threads increment closedTrue/closedFalse after awaitClientClose returns,
+    // asynchronously relative to the client scope completing, so wait for the expected count.
+    val deadline = System.nanoTime() + 5L * 1000 * 1000 * 1000
+    while closedTrue.get() < expected && closedFalse.get() == 0 && System.nanoTime() < deadline do {
+      Thread.sleep(10)
+    }
+    assertEquals(
+      closedTrue.get(),
+      expected,
+      s"$label: expected $expected closed connections, observed closedTrue=${closedTrue.get()} closedFalse=${closedFalse.get()}"
+    )
+  }
+
   private def assertResourceBounds(
     label: String,
     delta: ResourceSnapshot,
@@ -191,6 +210,7 @@ class ContentEncodingHostileSpec extends HostileTestBase {
         case Result.Failure(error) => fail(s"warmup failed: $error")
       }
 
+      awaitCloseCount(closedTrue, closedFalse, 2, "long-list warmup")
       val baselineConnections = server.connections
       val baselineClosed = closedTrue.get()
       val iterations = 8
@@ -207,6 +227,7 @@ class ContentEncodingHostileSpec extends HostileTestBase {
         case Result.Success(_) => ()
         case Result.Failure(error) => fail(s"long-list loop failed: $error")
       }
+      awaitCloseCount(closedTrue, closedFalse, baselineClosed + iterations * 2, "long-list main")
       assertEquals(callbackCount.get(), 0, "stage-cap failure must not invoke use")
       assertEquals(closedFalse.get(), 0, "every rejected long-list connection must close")
       assertEquals(closedTrue.get() - baselineClosed, iterations * 2)
@@ -409,6 +430,7 @@ class ContentEncodingHostileSpec extends HostileTestBase {
         case Result.Failure(error) => fail(s"warmup failed: $error")
       }
 
+      awaitCloseCount(closedTrue, closedFalse, 3, "cleanup warmup")
       val baselineConnections = server.connections
       val baselineClosed = closedTrue.get()
       val before = ResourceSnapshot.capture()
@@ -424,6 +446,7 @@ class ContentEncodingHostileSpec extends HostileTestBase {
         case Result.Success(_) => ()
         case Result.Failure(error) => fail(s"cleanup loop failed: $error")
       }
+      awaitCloseCount(closedTrue, closedFalse, baselineClosed + iterations * 3, "cleanup main")
       assertEquals(closedFalse.get(), 0, "every early-return, failed, and mid-chain failure connection must close")
       assertEquals(closedTrue.get() - baselineClosed, iterations * 3)
       assertEquals(server.connections - baselineConnections, iterations * 3)
