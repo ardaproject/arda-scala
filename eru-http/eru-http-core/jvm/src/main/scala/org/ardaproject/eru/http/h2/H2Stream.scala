@@ -53,8 +53,9 @@ final class H2Stream private (
           val newState = if endStream then H2StreamState.Closed else H2StreamState.HalfClosedRemote
           (newState, Right(newState))
 
-        case H2StreamState.Open if endStream =>
-          (H2StreamState.HalfClosedLocal, Right(H2StreamState.HalfClosedLocal))
+        case H2StreamState.Open =>
+          if endStream then (H2StreamState.HalfClosedLocal, Right(H2StreamState.HalfClosedLocal))
+          else (H2StreamState.Open, Right(H2StreamState.Open))
 
         case H2StreamState.HalfClosedRemote =>
           val newState = if endStream then H2StreamState.Closed else H2StreamState.HalfClosedRemote

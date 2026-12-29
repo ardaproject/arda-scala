@@ -44,6 +44,22 @@ class H2FlowControlSpec extends FunSuite {
     super.afterAll()
   }
 
+  private def requestBodyLength(body: Body): Eru[HttpError, Int] = body match {
+    case Body.Binary(bytes, _) => Eru.succeed(bytes.length)
+    case Body.Text(text, _, cs) => Eru.succeed(text.getBytes(cs.toJavaCharset).length)
+    case stream: Body.Stream => stream.toBytes.map(_.length)
+    case stream: Body.StreamWithTrailers => stream.toBytes.map(_.length)
+    case Body.Empty => Eru.succeed(0)
+  }
+
+  private def requestBodyText(body: Body): Eru[HttpError, String] = body match {
+    case Body.Binary(bytes, _) => Eru.succeed(bytes.asString(Charset.UTF8))
+    case Body.Text(text, _, _) => Eru.succeed(text)
+    case stream: Body.Stream => stream.asString()
+    case stream: Body.StreamWithTrailers => stream.asString()
+    case Body.Empty => Eru.succeed("")
+  }
+
   test("HTTP/2 - large response body triggers flow control (>65KB)") {
     val (keystorePath, password) = TestKeystores.generateSelfSignedKeystore()
     val testPort = 18790
@@ -104,20 +120,14 @@ class H2FlowControlSpec extends FunSuite {
     try {
       val largeBody = "y" * 100000
 
-      val handler: RequestHandler = req => {
-        val bodyLength = req.body match {
-          case Body.Binary(bytes, _) => bytes.length
-          case Body.Text(text, _, cs) => text.getBytes(cs.toJavaCharset).length
-          case _ => 0
-        }
-        Eru.succeed(
+      val handler: RequestHandler = req =>
+        requestBodyLength(req.body).map(bodyLength =>
           Response(
             status = StatusCode.Ok,
             headers = Headers.empty,
             body = Body.Text(s"received $bodyLength bytes", None, Charset.UTF8)
           )
         )
-      }
 
       val serverTls = TlsConfig.default
         .copy(keyStorePath = Some(keystorePath.toString), keyStorePassword = Some(password))
@@ -164,20 +174,14 @@ class H2FlowControlSpec extends FunSuite {
     try {
       val largeQuery = "q" * 100000
 
-      val handler: RequestHandler = req => {
-        val bodyLength = req.body match {
-          case Body.Binary(bytes, _) => bytes.length
-          case Body.Text(text, _, cs) => text.getBytes(cs.toJavaCharset).length
-          case _ => 0
-        }
-        Eru.succeed(
+      val handler: RequestHandler = req =>
+        requestBodyLength(req.body).map(bodyLength =>
           Response(
             status = StatusCode.Ok,
             headers = Headers.empty,
             body = Body.Text(s"received $bodyLength bytes", None, Charset.UTF8)
           )
         )
-      }
 
       val serverTls = TlsConfig.default
         .copy(keyStorePath = Some(keystorePath.toString), keyStorePassword = Some(password))
@@ -280,14 +284,11 @@ class H2FlowControlSpec extends FunSuite {
     val (keystorePath, password) = TestKeystores.generateSelfSignedKeystore()
 
     val handler: RequestHandler = req =>
-      Eru.succeed(
+      requestBodyText(req.body).map(bodyText =>
         Response(
           status = StatusCode.Ok,
           headers = Headers.empty,
-          body = Body.text(s"${req.method.value}:${req.body match {
-              case Body.Binary(bytes, _) => bytes.asString(Charset.UTF8)
-              case _ => ""
-            }}")
+          body = Body.text(s"${req.method.value}:$bodyText")
         )
       )
 

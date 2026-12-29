@@ -527,31 +527,17 @@ private[server] final class NativeHttpServer(
       .accept(channel, H2Settings.default, config.maxRequestSize.toLong, responseWriteTimeout)
       .mapError(h2ErrorToHttpError)
     connection.flatMap { h2conn =>
-      def loop(): Eru[HttpError, Unit] = {
-        h2conn
-          .receiveRequest()
-          .attempt
-          .flatMap {
-            case Result.Failure(H2ServerConnection.PeerGoaway) =>
-              peerGoingAway(h2conn, channel)
-            case Result.Failure(error: H2Error) =>
-              Eru.fail(h2ErrorToHttpError(error))
-            case Result.Success((streamId, h2Headers, body)) =>
-              handleH2Request(h2conn, rawSocket, streamId, h2Headers, body)
-          }
-          .attempt
-          .flatMap {
-            case Result.Success(_) =>
-              h2conn.connection.isGoingAway.flatMap { goingAway =>
-                if goingAway then Eru.unit
-                else loop()
-              }
-            case Result.Failure(_) =>
-              Eru.unit
-          }
-      }
-
-      loop()
+      h2conn
+        .serveRequests((streamId, h2Headers, body) => handleH2Request(h2conn, rawSocket, streamId, h2Headers, body))
+        .attempt
+        .flatMap {
+          case Result.Success(_) =>
+            Eru.unit
+          case Result.Failure(H2ServerConnection.PeerGoaway) =>
+            peerGoingAway(h2conn, channel)
+          case Result.Failure(error: H2Error) =>
+            Eru.fail(h2ErrorToHttpError(error))
+        }
     }
   }
 
@@ -587,8 +573,8 @@ private[server] final class NativeHttpServer(
     rawSocket: SocketChannel,
     streamId: Int,
     h2Headers: List[(String, String)],
-    body: Option[Array[Byte]]
-  ): Eru[HttpError, Unit] = {
+    body: Body
+  ): Eru[Nothing, Unit] = {
     val requestEffect: Eru[HttpError, Response[Body]] =
       convertH2RequestToRequest(h2Headers, body)
         .mapError(e => HttpError.InvalidRequest(InvalidRequest(e.message, "RFC 9113")))
@@ -779,7 +765,7 @@ private[server] final class NativeHttpServer(
     */
   private def convertH2RequestToRequest(
     h2Headers: List[(String, String)],
-    body: Option[Array[Byte]]
+    body: Body
   ): Eru[HttpError, Request[Body]] = {
     val headerMap = h2Headers.toMap
 
@@ -844,12 +830,7 @@ private[server] final class NativeHttpServer(
           acc.flatMap(_.add(name, value).mapError(e => HttpError.ProtocolError(s"Invalid header: $e", "RFC 9113")))
       }
 
-      requestBody: Body = body match {
-        case Some(bytes) if bytes.nonEmpty => Body.Binary(Bytes.fromArray(bytes), None)
-        case _ => Body.Empty
-      }
-
-    } yield Request(method, uri, headers, requestBody, HttpVersion.HTTP_2_0)
+    } yield Request(method, uri, headers, body, HttpVersion.HTTP_2_0)
   }
 
   /** Convert H2Error to HttpError. */

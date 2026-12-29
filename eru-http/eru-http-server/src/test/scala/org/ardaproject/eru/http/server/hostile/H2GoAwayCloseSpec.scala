@@ -86,7 +86,12 @@ class H2GoAwayCloseSpec extends HostileTestBase {
     RawFrame(frameType, flags, streamId, payload)
   }
 
-  private def withTlsH2Server[A](body: ServerAddress => Eru[HttpError, A]): Eru[HttpError, A] = {
+  private def withTlsH2Server[A](body: ServerAddress => Eru[HttpError, A]): Eru[HttpError, A] =
+    withTlsH2ServerUsing(handler)(body)
+
+  private def withTlsH2ServerUsing[A](
+    serverHandler: RequestHandler
+  )(body: ServerAddress => Eru[HttpError, A]): Eru[HttpError, A] = {
     val (keystorePath, password) = TestKeystores.generateSelfSignedKeystore()
     val tlsConfig = TlsConfig.default.copy(
       keyStorePath = Some(keystorePath.toString),
@@ -98,7 +103,7 @@ class H2GoAwayCloseSpec extends HostileTestBase {
       .copy(acceptorThreads = 1, enableHttp2 = true)
 
     HttpServer
-      .scoped(cfg)(handler) { server =>
+      .scoped(cfg)(serverHandler) { server =>
         server.start.flatMap(body)
       }
       .ensure(Eru.effect(Files.deleteIfExists(keystorePath)).attempt.map(_ => ()))
@@ -232,7 +237,13 @@ class H2GoAwayCloseSpec extends HostileTestBase {
 
   test("SETTINGS initial-window overflow produces GOAWAY(FLOW_CONTROL_ERROR)") {
     requireHostileMode()
-    withTlsH2Server { address =>
+    val holdingHandler: RequestHandler = req =>
+      if req.uri.path == "/hold" then
+        runtime
+          .sleep(java.time.Duration.ofSeconds(30))
+          .map(_ => Response(StatusCode.Ok, Headers.empty, Body.Text("ok")))
+      else Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Text("ok")))
+    withTlsH2ServerUsing(holdingHandler) { address =>
       Eru.effect {
         val raw = new Socket(address.host, address.port)
         try {
@@ -252,7 +263,7 @@ class H2GoAwayCloseSpec extends HostileTestBase {
                 val headers = Array.concat(
                   literalHeader(":method", "POST"),
                   literalHeader(":scheme", "https"),
-                  literalHeader(":path", "/"),
+                  literalHeader(":path", "/hold"),
                   literalHeader(":authority", s"${address.host}:${address.port}")
                 )
                 writeFrame(out, 0x1, 0x04, 1, headers)
