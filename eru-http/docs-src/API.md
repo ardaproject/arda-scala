@@ -114,6 +114,8 @@ def readTwoResponses(channel: SocketChannel): Eru[HttpError, (String, String)] =
         response.body match {
           case Body.Stream(chunks, _, _) =>
             chunks.flatMap(_.toBytes).map(_.asString(Charset.UTF8))
+          case Body.StreamWithTrailers(chunks, _, _, _) =>
+            chunks.flatMap(_.toBytes).map(_.asString(Charset.UTF8))
           case body: Body.Binary => Eru.succeed(body.asString(Charset.UTF8))
           case Body.Text(value, _, _) => Eru.succeed(value)
           case Body.Empty => Eru.succeed("")
