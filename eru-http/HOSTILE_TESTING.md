@@ -35,7 +35,7 @@ environment forwarding, restart it with `sbt --client shutdown`.
 
 ## Layout
 
-The test tree contains 51 hostile-gated specs (9 core, 33 server, 9 client);
+The test tree contains 52 hostile-gated specs (9 core, 34 server, 9 client);
 `HostileTestBase` and the client raw-server helpers are support files, not
 gated specs.
 
@@ -83,6 +83,7 @@ eru-http-server/src/test/scala/org/ardaproject/eru/http/server/hostile/
   RateLimitSpec.scala                    — per-IP request rate
   RequestSmugglingSpec.scala             — framing and smuggling rejections
   RequestValidateSpec.scala              — wire Request.validate rules
+  ResponseWriteTimeoutHostileSpec.scala  — response write-deadline slow-consumer bounds
   SlowlorisAttackSpec.scala              — Slowloris stall and byte-drip attacks
   StrictPathSpec.scala                   — strict path control-character validation
   TlsHandshakeTimeoutSpec.scala          — TLS handshake deadline
@@ -160,6 +161,7 @@ skipped unless `HOSTILE=true` or `-Dhostile=true`.
 | RateLimitSpec | First burst succeeds; excess returns 429 with Retry-After and X-RateLimit headers; 429 keeps the connection alive; a drip at half the sustained rate succeeds. |
 | RequestSmugglingSpec | Rejects CL+TE co-presence, duplicate and comma-joined Content-Length, duplicate Host and Transfer-Encoding, QUERY framing conflicts, CRs, bare-LF lines, signed or spaced Content-Length, non-hex chunk sizes, mixed-case duplicate TE, whitespace before colon, and folded Content-Length; accepts OWS-padded Content-Length and chunk extensions; keep-alive alignment rejects the CL+TE prefix without serving the smuggled GET. |
 | RequestValidateSpec | HTTP/1.1 without Host returns 400; GET and DELETE with a body return 400; valid GET and POST still work; QUERY without Content-Type returns 400 and valid QUERY works; absolute-form conflicting Host serves the target authority and absolute-form without Host returns 400. |
+| ResponseWriteTimeoutHostileSpec | Repeated HTTP/1.1 stalled slow consumers and HTTP/2 zero-window consumers at a 200ms `responseWriteTimeout`: each connection closes (HTTP/2 with GOAWAY(NoError)), handler pulls stop, a fresh request still succeeds, and heap/thread/FD deltas stay bounded under `ResourceSnapshot` after warmup. |
 | SlowlorisAttackSpec | 1000 stalled half-requests are closed within `readHeaderTimeout`; legitimate clients stay responsive; byte-drip with gaps beyond the timeout is killed; resources are released after the attack. |
 | StrictPathSpec | NUL and bare CR in path return 400; literal `..` and `%00` are accepted byte-faithfully; default config is strict; explicit opt-out accepts NUL; normal path returns 200 under strict mode. |
 | TlsHandshakeTimeoutSpec | Stalled partial ClientHello is disconnected within `tlsHandshakeTimeout`; a legitimate client succeeds while another stalls; post-handshake reads are not bound by the handshake timeout. |
@@ -205,6 +207,7 @@ them or whether they require `HOSTILE=true`. The hostile-gated specs in this tab
 | CompressionStreamSpec | core `org.ardaproject.eru.http` | Always-run | Incremental `compressChunks`/`decompressChunks`: split input, incremental output, exact caps, bombs, concatenated gzip, trailing/corrupt/truncated input, identity, close semantics. |
 | ServerSentEventStreamSpec | core shared `org.ardaproject.eru.http` | Always-run | Incremental `parseChunks`: split frames and UTF-8, charsets, line endings, failure mapping, early stop, agreement with `parse`/`parseStream`. |
 | HttpClientStreamingSpec | client `org.ardaproject.eru.http.client` | Always-run | Scoped streaming responses: HTTP/1.1 headers-first chunked and fixed Content-Length delivery and cleanup; HTTP/2 headers-first delivery with 1xx and split headers, flow-control credit, single-frame and split trailers, pre-use and during-stream caps, headers/per-pull/send-fiber timeouts, early-return/abort/failure cleanup and fresh connections, clean reuse, redirects, interceptors, decompression, HTTP/2 request `Body.Stream` rejection, and HTTP/2 server streaming/SSE 200 delivery through the scoped client. |
+| ResponseWriteTimeoutSpec | server `server` | Always-run | HTTP/1.1 chunked and fixed slow-consumer write timeouts, healthy SSE idle gaps longer than `responseWriteTimeout` on HTTP/1.1 and HTTP/2, HTTP/2 send-window timeout with GOAWAY(NoError), stalled HTTP/2 frame write timeout, and bounded shutdown interaction on both protocols. |
 | H2StreamingSpec | server `server` | Always-run | HTTP/2 server streaming: incremental `Body.Stream`, `Response.sse`, and `Response.withSSE` delivery; `Body.StreamWithTrailers` DATA plus trailing HEADERS with END_STREAM, HEAD/204/304 and content-length trailer handling, trailer producer failure/defect, malformed generated trailers, mid-stream RST/GOAWAY with a pending trailer producer, concurrent trailer streams, and bounded shutdown; raw frame order, HEADERS without END_STREAM, DATA, and END_STREAM; HEAD/204/304 bodyless handling; pre-header 500 mapping; post-header producer failure as one RST_STREAM(INTERNAL_ERROR); mid-stream RST/GOAWAY; concurrent-stream frame integrity; graceful shutdown with active and zero-window parked streams; no cleartext h2c path. |
 | SSLSocketChannelReadSpec | core `org.ardaproject.eru.http` | Always-run | Coalesced final data and close-notify, separated records, clean close-notify EOF, partial-record EOF. |
 | H2ServerConnectionSpec | core `h2` | Always-run | Preface, frame bounds, header-list cap, response header filtering, split response HEADERS/CONTINUATION header blocks between the peer max frame size and 64 KiB, trailer writer frame order and END_STREAM/END_HEADERS placement, trailer producer failure RST_STREAM(INTERNAL_ERROR), malformed generated trailer RST_STREAM(PROTOCOL_ERROR), content-length trailer rejection, stream removal, split trailer HEADERS/CONTINUATION assembly and rejections, incoming request trailer validation with shared limits, GOAWAY, SETTINGS overflow. |

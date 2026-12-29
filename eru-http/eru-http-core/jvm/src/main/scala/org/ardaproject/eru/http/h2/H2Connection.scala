@@ -442,6 +442,10 @@ final class H2Connection private (
   private[h2] def removeConnectionWindowWaiter(promise: Promise[Nothing, Unit]): Eru[Nothing, Unit] =
     connectionWindowWaitersRef.update(_.filterNot(_ eq promise)).map(_ => ())
 
+  /** Number of currently registered connection send-window waiters (test/diagnostics). */
+  private[h2] def connectionWindowWaiterCount: Eru[Nothing, Int] =
+    connectionWindowWaitersRef.get.map(_.size)
+
   private def wakeAllConnectionWaiters: Eru[Nothing, Unit] =
     connectionWindowWaitersRef.modify(waiters => (Nil, waiters)).flatMap { waiters =>
       Eru.foreach(waiters)(promise => promise.succeed(()).eru).map(_ => ())

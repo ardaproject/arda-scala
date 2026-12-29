@@ -2,6 +2,7 @@ package org.ardaproject.eru.http.h2
 
 import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
+import scala.concurrent.duration.*
 
 import org.ardaproject.eru.*
 import org.ardaproject.eru.http.{ChunkStream, SSLSocketChannel, TrailerLimits, Trailers}
@@ -35,7 +36,8 @@ final class H2ServerConnection private (
   val connection: H2Connection,
   private val runtime: EruRuntime,
   private val maxRequestSize: Long,
-  private val writeLock: Semaphore
+  private val writeLock: Semaphore,
+  private val responseWriteTimeout: Option[FiniteDuration]
 ) {
 
   /** Read buffer for incoming frames (large enough for max frame + header). */
@@ -206,15 +208,95 @@ final class H2ServerConnection private (
   /** Write an encoded frame while holding the connection write lock. Never call this while waiting
     * for flow-control credit, pulling chunks, or sleeping.
     */
-  private def writeFrameWithContext(frame: H2ParsedFrame, context: String): Eru[H2Error, Unit] = {
-    withWriteLock(
-      Eru.effect {
-        val encoded = H2FrameCodec.encode(frame)
-        while encoded.hasRemaining do {
-          channel.write(encoded): Unit
-        }
-      }.mapError(e => H2Error.NetworkError(s"$context: ${e.getMessage}", Some(e)))
+  private def writeFrameWithContext(frame: H2ParsedFrame, context: String): Eru[H2Error, Unit] =
+    withWriteLock(writeBufferWithDeadline(H2FrameCodec.encode(frame), context))
+
+  /** Write all remaining bytes from `buffer`. With a configured response write timeout, each
+    * blocking write call is bounded; a write that consumes bytes resets the deadline for the next
+    * attempt. On expiry the socket is closed immediately (the write path is stuck, so no GOAWAY is
+    * attempted) and the connection is marked going away so other parked writers wake.
+    */
+  private def writeBufferWithDeadline(buffer: ByteBuffer, context: String): Eru[H2Error, Unit] =
+    responseWriteTimeout match {
+      case None =>
+        Eru.effect {
+          while buffer.hasRemaining do channel.write(buffer): Unit
+        }.mapError(e => H2Error.NetworkError(s"$context: ${e.getMessage}", Some(e)))
+      case Some(timeout) =>
+        val jTimeout = java.time.Duration.ofNanos(timeout.toNanos)
+        def loop(): Eru[H2Error, Unit] =
+          if !buffer.hasRemaining then Eru.unit
+          else {
+            val writeOnce: Eru[Throwable, Int] = Eru.effect { channel.write(buffer) }
+            runtime.timeout(jTimeout)(writeOnce).attempt.flatMap {
+              case Result.Success(written) =>
+                if written > 0 then loop()
+                else Eru.effect { Thread.`yield`() }.attempt.flatMap(_ => loop())
+              case Result.Failure(_: java.util.concurrent.TimeoutException) =>
+                abortConnectionOnWriteTimeout(context, timeout)
+              case Result.Failure(error) =>
+                Eru.fail(H2Error.NetworkError(s"$context: ${error.getMessage}", Some(error)))
+            }
+          }
+        loop()
+    }
+
+  private def writeTimeoutError(context: String, timeout: FiniteDuration): H2Error =
+    H2Error.NetworkError(
+      s"$context: response write timed out after $timeout",
+      Some(new java.util.concurrent.TimeoutException(s"response write timed out after $timeout"))
     )
+
+  /** Close the underlying channel immediately. TLS bypasses close_notify, which could block on the
+    * same stalled socket.
+    */
+  private def forceCloseChannel(): Unit = {
+    try {
+      channel match {
+        case ssl: SSLSocketChannel => ssl.forceClose()
+        case other => other.close()
+      }
+    } catch {
+      case _: Exception => ()
+    }
+  }
+
+  private def abortConnectionOnWriteTimeout(context: String, timeout: FiniteDuration): Eru[H2Error, Nothing] =
+    connection.initiateGoaway().attempt.flatMap { _ =>
+      Eru.effect { forceCloseChannel() }.attempt.flatMap { _ =>
+        Eru.fail(writeTimeoutError(context, timeout))
+      }
+    }
+
+  /** Best-effort GOAWAY(NoError) with a short bound when no write lock is held by this fiber, then
+    * close the channel unconditionally. Never waits for the write lock or a stuck peer.
+    */
+  private def bestEffortGoawayAndClose(timeout: FiniteDuration): Eru[Nothing, Unit] = {
+    val capNanos = 200L * 1_000_000L
+    val budget = java.time.Duration.ofNanos(math.max(1L, math.min(timeout.toNanos, capNanos)))
+    connection.initiateGoaway().attempt.flatMap { lastStream =>
+      writeLock.tryAcquire.eru.flatMap { acquired =>
+        if !acquired then {
+          Eru.effect { forceCloseChannel() }.attempt.map(_ => ())
+        } else {
+          val writeGoaway: Eru[Nothing, Unit] = lastStream match {
+            case Result.Success(lastStreamId) =>
+              val encoded = H2FrameCodec.encode(
+                H2FrameCodec.goAwayFrame(lastStreamId, H2ErrorCode.NoError, Array.emptyByteArray)
+              )
+              runtime
+                .timeout(budget)(Eru.effect { while encoded.hasRemaining do channel.write(encoded): Unit })
+                .attempt
+                .map(_ => ())
+            case Result.Failure(_) => Eru.unit
+          }
+          writeGoaway
+            .ensure(writeLock.release.eru)
+            .attempt
+            .flatMap(_ => Eru.effect { forceCloseChannel() }.attempt.map(_ => ()))
+        }
+      }
+    }
   }
 
   /** Acquire the connection write lock, run the write effect in a child fiber whose finalizer
@@ -379,14 +461,9 @@ final class H2ServerConnection private (
     */
   private def writeFrames(frames: List[H2ParsedFrame]): Eru[H2Error, Unit] =
     withWriteLock(
-      Eru.effect {
-        frames.foreach { frame =>
-          val encoded = H2FrameCodec.encode(frame)
-          while encoded.hasRemaining do {
-            channel.write(encoded): Unit
-          }
-        }
-      }.mapError(e => H2Error.NetworkError(s"Failed to write frames: ${e.getMessage}", Some(e)))
+      Eru
+        .foreach(frames)(frame => writeBufferWithDeadline(H2FrameCodec.encode(frame), "Failed to write frames"))
+        .map(_ => ())
     )
 
   /** Receive a request from a client.
@@ -1324,22 +1401,49 @@ final class H2ServerConnection private (
         connection.addConnectionWindowWaiter(promise).flatMap { _ =>
           val cleanup =
             stream.removeWindowWaiter(promise).flatMap(_ => connection.removeConnectionWindowWaiter(promise))
-          for {
+          (for {
             state <- stream.state
             streamWindow <- stream.sendWindow
             connWindow <- connection.connectionSendWindow
             goingAway <- connection.isGoingAway
             result <-
               if state == H2StreamState.Closed || goingAway || (streamWindow > 0 && connWindow > 0) then {
-                promise.succeed(()).eru.flatMap(_ => cleanup)
+                promise.succeed(()).eru.map(_ => ())
               } else {
-                promise.await.eru.flatMap(_ => cleanup)
+                awaitWriterProgress(promise)
               }
-          } yield result
+          } yield result).ensure(cleanup)
         }
       }
     }
   }
+
+  /** Wait for the registered window promise under the configured response write timeout, or
+    * unbounded when direct callers did not configure one. On expiry attempt a bounded GOAWAY and
+    * close the socket. Cleanup of both waiter lists is guaranteed by the caller's `ensure`.
+    */
+  private def awaitWriterProgress(promise: Promise[Nothing, Unit]): Eru[H2Error, Unit] =
+    responseWriteTimeout match {
+      case None => promise.await.eru
+      case Some(timeout) =>
+        val jTimeout = java.time.Duration.ofNanos(timeout.toNanos)
+        runtime.timeout(jTimeout)(promise.await.eru).attempt.flatMap {
+          case Result.Success(_) => Eru.unit
+          case Result.Failure(_: java.util.concurrent.TimeoutException) =>
+            bestEffortGoawayAndClose(timeout).flatMap { _ =>
+              Eru.fail(
+                H2Error.NetworkError(
+                  s"HTTP/2 response send-window wait timed out after $timeout",
+                  Some(new java.util.concurrent.TimeoutException(s"response send-window wait timed out after $timeout"))
+                )
+              )
+            }
+          case Result.Failure(error) =>
+            Eru.fail(
+              H2Error.NetworkError(s"HTTP/2 response send-window wait failed: ${error.getMessage}", Some(error))
+            )
+        }
+    }
 
   private def sendStreamingRstAndFail(
     streamId: Int,
@@ -1604,12 +1708,20 @@ object H2ServerConnection {
   private def create(
     channel: WritableByteChannel & ReadableByteChannel,
     localSettings: H2Settings,
-    maxRequestSize: Long
+    maxRequestSize: Long,
+    responseWriteTimeout: Option[FiniteDuration]
   )(using runtime: EruRuntime): Eru[Nothing, H2ServerConnection] = {
     for {
       connection <- H2Connection.server(localSettings)
       writeLock <- Semaphore.make(1)
-    } yield new H2ServerConnection(channel, connection, runtime, maxRequestSize, writeLock)
+    } yield new H2ServerConnection(
+      channel,
+      connection,
+      runtime,
+      maxRequestSize,
+      writeLock,
+      responseWriteTimeout
+    )
   }
 
   /** Create a new HTTP/2 server connection.
@@ -1625,7 +1737,7 @@ object H2ServerConnection {
     channel: WritableByteChannel & ReadableByteChannel,
     localSettings: H2Settings = H2Settings.default
   )(using runtime: EruRuntime): Eru[Nothing, H2ServerConnection] =
-    create(channel, localSettings, DefaultMaxRequestSize)
+    create(channel, localSettings, DefaultMaxRequestSize, None)
 
   /** Create a new HTTP/2 server connection with an explicit request-body cap.
     *
@@ -1643,7 +1755,28 @@ object H2ServerConnection {
     localSettings: H2Settings,
     maxRequestSize: Long
   )(using runtime: EruRuntime): Eru[Nothing, H2ServerConnection] =
-    create(channel, localSettings, maxRequestSize)
+    create(channel, localSettings, maxRequestSize, None)
+
+  /** Create a new HTTP/2 server connection with an explicit response write timeout.
+    *
+    * @param channel
+    *   the underlying channel (should be TLS-wrapped for h2, raw for h2c)
+    * @param localSettings
+    *   settings to send to client
+    * @param maxRequestSize
+    *   maximum accumulated request-body size in bytes
+    * @param responseWriteTimeout
+    *   per-write and send-window-wait deadline; `None` leaves the direct-caller default unbounded
+    * @return
+    *   Eru effect with a new H2ServerConnection
+    */
+  private[http] def apply(
+    channel: WritableByteChannel & ReadableByteChannel,
+    localSettings: H2Settings,
+    maxRequestSize: Long,
+    responseWriteTimeout: Option[FiniteDuration]
+  )(using runtime: EruRuntime): Eru[Nothing, H2ServerConnection] =
+    create(channel, localSettings, maxRequestSize, responseWriteTimeout)
 
   /** Create and initialize an HTTP/2 server connection.
     *
@@ -1682,8 +1815,29 @@ object H2ServerConnection {
     channel: WritableByteChannel & ReadableByteChannel,
     localSettings: H2Settings,
     maxRequestSize: Long
+  )(using runtime: EruRuntime): Eru[H2Error, H2ServerConnection] =
+    accept(channel, localSettings, maxRequestSize, None)
+
+  /** Create and initialize an HTTP/2 server connection with an explicit response write timeout.
+    *
+    * @param channel
+    *   the underlying channel
+    * @param localSettings
+    *   settings to send to client
+    * @param maxRequestSize
+    *   maximum accumulated request-body size in bytes
+    * @param responseWriteTimeout
+    *   per-write and send-window-wait deadline; `None` leaves the direct-caller default unbounded
+    * @return
+    *   Eru effect with the initialized connection
+    */
+  private[http] def accept(
+    channel: WritableByteChannel & ReadableByteChannel,
+    localSettings: H2Settings,
+    maxRequestSize: Long,
+    responseWriteTimeout: Option[FiniteDuration]
   )(using runtime: EruRuntime): Eru[H2Error, H2ServerConnection] = {
-    apply(channel, localSettings, maxRequestSize).flatMap { conn =>
+    apply(channel, localSettings, maxRequestSize, responseWriteTimeout).flatMap { conn =>
       conn.sendConnectionPreface().flatMap { _ =>
         conn.receiveConnectionPreface().map(_ => conn)
       }

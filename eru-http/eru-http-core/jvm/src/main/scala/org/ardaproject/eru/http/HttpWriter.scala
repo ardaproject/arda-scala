@@ -3,6 +3,7 @@ package org.ardaproject.eru.http
 import java.nio.ByteBuffer
 import java.nio.channels.WritableByteChannel
 import java.nio.charset.StandardCharsets
+import scala.concurrent.duration.*
 
 import org.ardaproject.eru.*
 
@@ -44,7 +45,7 @@ object HttpWriter {
       buffer.flip()
       writeAll(channel, buffer)
     }.flatMap { _ =>
-      writeBody(channel, request.body)
+      writeBody(channel, request.body, None)
     }.mapError {
       case e: HttpError => e
       case e: Exception => HttpError.NetworkError(s"Error writing request: ${e.getMessage}", Some(e))
@@ -94,7 +95,7 @@ object HttpWriter {
       buffer.flip()
       writeAll(channel, buffer)
     }.flatMap { _ =>
-      writeBody(channel, request.body)
+      writeBody(channel, request.body, None)
     }.mapError {
       case e: HttpError => e
       case e: Exception => HttpError.NetworkError(s"Error writing request: ${e.getMessage}", Some(e))
@@ -126,7 +127,7 @@ object HttpWriter {
       buffer.flip()
       writeAll(channel, buffer)
     }.flatMap { _ =>
-      writeBody(channel, response.body)
+      writeBody(channel, response.body, None)
     }.mapError {
       case e: HttpError => e
       case e: Exception => HttpError.NetworkError(s"Error writing response: ${e.getMessage}", Some(e))
@@ -151,36 +152,117 @@ object HttpWriter {
     buffer: ByteBuffer
   ): Eru[HttpError, Unit] =
     Eru.effect {
-      buffer.clear()
-
-      writeString(buffer, formatVersion(response.version))
-      buffer.put(' '.toByte)
-      writeInt(buffer, response.status.value)
-      buffer.put(' '.toByte)
-      writeString(buffer, response.status.reasonPhrase)
-      buffer.put('\r'.toByte)
-      buffer.put('\n'.toByte)
-
-      response.headers.foreach { (name, value) =>
-        writeString(buffer, name)
-        buffer.put(':'.toByte)
-        buffer.put(' '.toByte)
-        writeString(buffer, value)
-        buffer.put('\r'.toByte)
-        buffer.put('\n'.toByte): Unit
-      }
-
-      buffer.put('\r'.toByte)
-      buffer.put('\n'.toByte)
-
-      buffer.flip()
+      fillResponseHeaders(response, buffer)
       writeAll(channel, buffer)
     }.flatMap { _ =>
-      writeBody(channel, response.body)
+      writeBody(channel, response.body, None)
     }.mapError {
       case e: HttpError => e
       case e: Exception => HttpError.NetworkError(s"Error writing response: ${e.getMessage}", Some(e))
       case e: Throwable => HttpError.NetworkError(s"Error writing response: ${e.getMessage}", Some(e))
+    }
+
+  /** Write an HTTP response with a per-write stalled-progress deadline.
+    *
+    * The deadline bounds each pending socket write, reset after every write call that consumes
+    * bytes. A response that keeps making progress is not bounded as a total duration, and idle gaps
+    * between stream events start no timer because no write is pending. On expiry the connection
+    * channel is closed immediately without writing an error response, and the effect fails with
+    * `HttpError.TimeoutError`; the outer request loop then ends and runs cleanup.
+    */
+  def writeResponseWithBuffer(
+    channel: WritableByteChannel,
+    response: Response[Body],
+    buffer: ByteBuffer,
+    writeTimeout: Duration
+  )(using runtime: EruRuntime): Eru[HttpError, Unit] = {
+    val timeout = writeTimeout match {
+      case f: FiniteDuration => f
+      case other => FiniteDuration(other.toNanos, NANOSECONDS)
+    }
+    val deadline = Some(WriteDeadline(timeout, runtime))
+    Eru.effect {
+      fillResponseHeaders(response, buffer)
+    }.mapError(e => HttpError.NetworkError(s"Error writing response: ${e.getMessage}", Some(e))).flatMap { _ =>
+      writeBuffer(channel, buffer, deadline, "Error writing response")
+        .flatMap(_ => writeBody(channel, response.body, deadline))
+    }
+  }
+
+  private final case class WriteDeadline(timeout: FiniteDuration, runtime: EruRuntime)
+
+  private def fillResponseHeaders(response: Response[Body], buffer: ByteBuffer): Unit = {
+    buffer.clear()
+
+    writeString(buffer, formatVersion(response.version))
+    buffer.put(' '.toByte)
+    writeInt(buffer, response.status.value)
+    buffer.put(' '.toByte)
+    writeString(buffer, response.status.reasonPhrase)
+    buffer.put('\r'.toByte)
+    buffer.put('\n'.toByte)
+
+    response.headers.foreach { (name, value) =>
+      writeString(buffer, name)
+      buffer.put(':'.toByte)
+      buffer.put(' '.toByte)
+      writeString(buffer, value)
+      buffer.put('\r'.toByte)
+      buffer.put('\n'.toByte): Unit
+    }
+
+    buffer.put('\r'.toByte)
+    buffer.put('\n'.toByte)
+
+    buffer.flip(): Unit
+  }
+
+  /** Close the channel immediately on a write deadline expiry. For TLS the raw socket is closed
+    * without attempting a close_notify write, which could itself block on the stalled socket.
+    */
+  private def forceClose(channel: WritableByteChannel): Unit = {
+    try {
+      channel match {
+        case ssl: SSLSocketChannel => ssl.forceClose()
+        case other => other.close()
+      }
+    } catch {
+      case _: Exception => ()
+    }
+  }
+
+  /** Write all bytes from `buffer` under the optional per-write deadline. Each successful write
+    * call that consumes bytes resets the deadline for the next attempt.
+    */
+  private def writeBuffer(
+    channel: WritableByteChannel,
+    buffer: ByteBuffer,
+    deadline: Option[WriteDeadline],
+    context: String
+  ): Eru[HttpError, Unit] =
+    deadline match {
+      case None =>
+        Eru.effect {
+          writeAll(channel, buffer)
+        }.mapError(e => HttpError.NetworkError(s"$context: ${e.getMessage}", Some(e)))
+      case Some(WriteDeadline(timeout, runtime)) =>
+        val jTimeout = java.time.Duration.ofNanos(timeout.toNanos)
+        def loop(): Eru[HttpError, Unit] =
+          if !buffer.hasRemaining then Eru.unit
+          else {
+            val writeOnce: Eru[Throwable, Int] = Eru.effect { channel.write(buffer) }
+            runtime.timeout(jTimeout)(writeOnce).attempt.flatMap {
+              case Result.Success(written) =>
+                if written > 0 then loop()
+                else Eru.effect { Thread.`yield`() }.attempt.flatMap(_ => loop())
+              case Result.Failure(_: java.util.concurrent.TimeoutException) =>
+                forceClose(channel)
+                Eru.fail(HttpError.TimeoutError(s"$context: response write timed out after $timeout"))
+              case Result.Failure(error) =>
+                Eru.fail(HttpError.NetworkError(s"$context: ${error.getMessage}", Some(error)))
+            }
+          }
+        loop()
     }
 
   /** Write a string to a ByteBuffer.
@@ -254,27 +336,27 @@ object HttpWriter {
     *
     * Text and binary bodies are written zero-copy via their underlying byte array.
     */
-  private def writeBody(channel: WritableByteChannel, body: Body): Eru[HttpError, Unit] = {
+  private def writeBody(
+    channel: WritableByteChannel,
+    body: Body,
+    deadline: Option[WriteDeadline]
+  ): Eru[HttpError, Unit] = {
     body match {
       case Body.Empty =>
         Eru.unit
 
       case t: Body.Text =>
-        Eru.effect {
-          writeAll(channel, ByteBuffer.wrap(t.bytes.unsafeArray))
-        }.mapError(e => HttpError.NetworkError(s"Error writing text body: ${e.getMessage}", Some(e)))
+        writeBuffer(channel, ByteBuffer.wrap(t.bytes.unsafeArray), deadline, "Error writing text body")
 
       case Body.Binary(bytes, _) =>
-        Eru.effect {
-          writeAll(channel, ByteBuffer.wrap(bytes.unsafeArray))
-        }.mapError(e => HttpError.NetworkError(s"Error writing binary body: ${e.getMessage}", Some(e)))
+        writeBuffer(channel, ByteBuffer.wrap(bytes.unsafeArray), deadline, "Error writing binary body")
 
       case Body.Stream(chunks, contentLength, _) =>
         contentLength match {
           case Some(length) =>
-            writeStreamWithLength(channel, chunks, length)
+            writeStreamWithLength(channel, chunks, length, deadline)
           case None =>
-            writeChunkedStream(channel, chunks)
+            writeChunkedStream(channel, chunks, deadline = deadline)
         }
 
       case Body.StreamWithTrailers(chunks, contentLength, _, trailers) =>
@@ -289,7 +371,7 @@ object HttpWriter {
               )
             )
           case None =>
-            writeChunkedStream(channel, chunks, Some(trailers))
+            writeChunkedStream(channel, chunks, Some(trailers), deadline)
         }
     }
   }
@@ -305,19 +387,30 @@ object HttpWriter {
   private def writeChunkedStream(
     channel: WritableByteChannel,
     chunks: Eru[Nothing, ChunkStream],
-    trailers: Option[Eru[HttpError, List[(String, String)]]] = None
+    trailers: Option[Eru[HttpError, List[(String, String)]]] = None,
+    deadline: Option[WriteDeadline]
   ): Eru[HttpError, Unit] = {
     chunks.flatMap { stream =>
       def writeChunks(s: ChunkStream): Eru[HttpError, Unit] = {
         s.pull.flatMap {
           case Some((chunk, nextStream)) if chunk.nonEmpty =>
-            Eru.effect {
-              val chunkSize = Integer.toHexString(chunk.size)
-              writeAll(channel, ByteBuffer.wrap((chunkSize + CRLF).getBytes(StandardCharsets.UTF_8)))
-              writeAll(channel, ByteBuffer.wrap(chunk.bytes.unsafeArray))
-              writeAll(channel, ByteBuffer.wrap(CRLF.getBytes(StandardCharsets.UTF_8)))
-            }.mapError { case e: Exception => HttpError.NetworkError(s"Error writing chunk: ${e.getMessage}", Some(e)) }
-              .flatMap(_ => writeChunks(nextStream))
+            val chunkSize = Integer.toHexString(chunk.size)
+            for {
+              _ <- writeBuffer(
+                channel,
+                ByteBuffer.wrap((chunkSize + CRLF).getBytes(StandardCharsets.UTF_8)),
+                deadline,
+                "Error writing chunk"
+              )
+              _ <- writeBuffer(channel, ByteBuffer.wrap(chunk.bytes.unsafeArray), deadline, "Error writing chunk")
+              _ <- writeBuffer(
+                channel,
+                ByteBuffer.wrap(CRLF.getBytes(StandardCharsets.UTF_8)),
+                deadline,
+                "Error writing chunk"
+              )
+              _ <- writeChunks(nextStream)
+            } yield ()
 
           case Some((_, nextStream)) =>
             writeChunks(nextStream)
@@ -325,13 +418,14 @@ object HttpWriter {
           case None =>
             trailers match {
               case None =>
-                Eru.effect {
-                  writeAll(channel, ByteBuffer.wrap(s"0$CRLF$CRLF".getBytes(StandardCharsets.UTF_8)))
-                }.mapError { case e: Exception =>
-                  HttpError.NetworkError(s"Error writing final chunk: ${e.getMessage}", Some(e))
-                }
+                writeBuffer(
+                  channel,
+                  ByteBuffer.wrap(s"0$CRLF$CRLF".getBytes(StandardCharsets.UTF_8)),
+                  deadline,
+                  "Error writing final chunk"
+                )
               case Some(trailerEffect) =>
-                writeTrailerSection(channel, trailerEffect)
+                writeTrailerSection(channel, trailerEffect, deadline)
             }
         }
       }
@@ -342,7 +436,8 @@ object HttpWriter {
   /** Evaluate, validate, and write the chunked trailer section after a clean chunk-stream end. */
   private def writeTrailerSection(
     channel: WritableByteChannel,
-    trailerEffect: Eru[HttpError, List[(String, String)]]
+    trailerEffect: Eru[HttpError, List[(String, String)]],
+    deadline: Option[WriteDeadline]
   ): Eru[HttpError, Unit] =
     trailerEffect.attempt.flatMap {
       case Result.Failure(error) => Eru.fail(error)
@@ -351,21 +446,17 @@ object HttpWriter {
           case Left(violation) =>
             Eru.fail(HttpError.InvalidResponse(InvalidResponse(violation.reason, violation.rfc)))
           case Right(valid) =>
-            Eru.effect {
-              val builder = new StringBuilder
-              builder.append("0").append(CRLF)
-              valid.foreach { case (name, value) =>
-                builder.append(name).append(COLON).append(value).append(CRLF)
-              }
-              builder.append(CRLF)
-              val text = builder.toString
-              val buffer = ByteBuffer.allocate(text.length * 3 + 16)
-              writeString(buffer, text)
-              buffer.flip()
-              writeAll(channel, buffer)
-            }.mapError { case e: Exception =>
-              HttpError.NetworkError(s"Error writing trailer section: ${e.getMessage}", Some(e))
+            val builder = new StringBuilder
+            builder.append("0").append(CRLF)
+            valid.foreach { case (name, value) =>
+              builder.append(name).append(COLON).append(value).append(CRLF)
             }
+            builder.append(CRLF)
+            val text = builder.toString
+            val buffer = ByteBuffer.allocate(text.length * 3 + 16)
+            writeString(buffer, text)
+            buffer.flip()
+            writeBuffer(channel, buffer, deadline, "Error writing trailer section")
         }
     }
 
@@ -378,7 +469,8 @@ object HttpWriter {
   private def writeStreamWithLength(
     channel: WritableByteChannel,
     chunks: Eru[Nothing, ChunkStream],
-    length: Long
+    length: Long,
+    deadline: Option[WriteDeadline]
   ): Eru[HttpError, Unit] = {
     chunks.flatMap { stream =>
       def writeChunks(s: ChunkStream, bytesWritten: Long): Eru[HttpError, Unit] = {
@@ -388,14 +480,10 @@ object HttpWriter {
             case Some((chunk, nextStream)) if chunk.nonEmpty =>
               val remaining = length - bytesWritten
               val toWrite = math.min(chunk.size.toLong, remaining).toInt
-              Eru.effect {
-                val data =
-                  if toWrite == chunk.size then chunk.bytes.unsafeArray
-                  else chunk.bytes.unsafeArray.take(toWrite)
-                writeAll(channel, ByteBuffer.wrap(data))
-              }.mapError { case e: Exception =>
-                HttpError.NetworkError(s"Error writing chunk: ${e.getMessage}", Some(e))
-              }
+              val data =
+                if toWrite == chunk.size then chunk.bytes.unsafeArray
+                else chunk.bytes.unsafeArray.take(toWrite)
+              writeBuffer(channel, ByteBuffer.wrap(data), deadline, "Error writing chunk")
                 .flatMap(_ => writeChunks(nextStream, bytesWritten + toWrite))
 
             case Some((_, nextStream)) =>
