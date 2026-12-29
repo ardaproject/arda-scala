@@ -104,4 +104,21 @@ class HttpClientConfigSpec extends FunSuite {
       assert(error.getMessage.contains("maxContentEncodingStages must be positive"), error.getMessage)
     }
   }
+
+  test("HttpClientConfig - connectTimeout accepts positive finite values") {
+    List(1.millis, 200.millis, 15.seconds, 60.seconds).foreach { value =>
+      val config = HttpClientConfig.default.copy(connectTimeout = value)
+      assertEquals(config.connectTimeout, value)
+    }
+  }
+
+  test("HttpClientConfig - connectTimeout rejects zero, negative, and infinite values") {
+    List(0.seconds, 0.millis, (-1).millis, (-100).millis, Duration.Inf, Duration.MinusInf).foreach { value =>
+      val error = intercept[IllegalArgumentException] {
+        HttpClientConfig.default.copy(connectTimeout = value)
+      }
+      assert(error.getMessage.contains("connectTimeout must be a positive finite duration"), error.getMessage)
+      assert(error.getMessage.contains(value.toString), error.getMessage)
+    }
+  }
 }

@@ -257,6 +257,14 @@ is replayed on 301/302/307/308 per RFC 10008 Section 2.5 — query content
 follows redirects exactly like POST bodies; treat query content that must not
 leave an origin accordingly.
 
+### Client connection safety
+
+| Defense | Status | Config | Defended by | RFC / CVE |
+|---|---|---|---|---|
+| Client TLS handshake deadline: `connectTimeout` bounds TCP connect and the TLS handshake, including ALPN negotiation; expiry fails with `HttpError.TimeoutError` naming the host, port, and configured duration, and closes the socket so no pooled connection survives | Enforced (default 30s) — must be positive and finite; zero, negative, or infinite throws `IllegalArgumentException` at construction | `HttpClientConfig.connectTimeout` (default `30.seconds`; set with `copy(connectTimeout = ...)`, no separate builder) | `HttpClientConfigSpec`, `TlsIntegrationSpec`, `TlsHandshakeHostileSpec` | Slowloris-over-TLS / resource-hold class |
+| Connection reuse safety: HTTP/1.1 request or response `Connection: close` (request options parsed comma-separated and case-insensitively), mid-response failures, and HTTP/2 GOAWAY or RST_STREAM never return a broken connection to the pool; the connection is removed and closed, with GOAWAY sent for HTTP/2 | Enforced | (automatic) | `HttpClientStreamingSpec`, `HttpClientPoolingSpec`, `ClientReuseCleanupHostileSpec` | RFC 9112 §9.6; RFC 9113 §6.8 |
+| Generic `withStreamingResponse` callback-failure cleanup: any callback error `E` or `HttpError`, before or after partial stream consumption, removes and closes the connection (GOAWAY for HTTP/2), releases the connection permit, and leaves no pooled connection; a cleanly consumed stream keeps the normal reuse rules | Enforced | (automatic) | `HttpClientStreamingSpec`, `ContentEncodingHostileSpec`, `ClientReuseCleanupHostileSpec` | RFC 9112; RFC 9113; resource-hold class |
+
 ---
 
 ## 2026 advisory cross-check
