@@ -102,20 +102,27 @@ object ServerSentEvent {
     * This is the whole-text reference parser. [[parseChunks]] drives the same state machine over a
     * [[ChunkStream]].
     *
-    * The parser handles the SSE text format per WHATWG spec:
-    *   - Lines ending with CRLF, LF, or CR
-    *   - Field format: "name: value"; the value starts after the colon, skipping one optional space
-    *   - Comments start with ":"
-    *   - Blank lines dispatch events
-    *   - Multiple "data:" fields are concatenated with \n
-    *   - Unknown fields and lines without a colon are ignored
-    *   - ID fields must not contain the null character (that is a parse error)
-    *   - Negative or invalid retry values are ignored
-    *   - A trailing event without a final blank line is still dispatched
+    * The parser implements line and field processing per WHATWG HTML §9.2.6:
+    *   - Lines end with CRLF, LF, or CR
+    *   - A field line is "name: value"; the value starts after the colon, skipping one optional
+    *     leading space; a non-empty line without a colon is a field name with an empty value
+    *   - Comments start with ":" and are ignored
+    *   - Blank lines dispatch an event only when at least one "data" field was present in the
+    *     block; an explicit empty "data:" still dispatches an event with empty data
+    *   - Multiple "data" fields are concatenated with \n
+    *   - Unknown fields are ignored
+    *   - An "id" value containing U+0000 NULL is ignored and parsing continues
+    *   - "retry" is processed only when its value is non-empty ASCII digits 0-9; invalid values and
+    *     overflow are ignored
+    *   - One leading U+FEFF is stripped at the start of the stream per the WHATWG Encoding Standard
+    *     UTF-8 decode
+    *   - Pending event state at end of input is discarded without dispatching
     *
-    * Compatibility decisions that differ from WHATWG EventSource: a block with `event:`, `id:`, or
-    * `retry:` and no `data:` dispatches an event with empty data, and `id`/`retry` state resets
-    * after each dispatch instead of persisting for reconnection.
+    * Errors constructed in this file carry the reference `WHATWG HTML §9.2.6`.
+    *
+    * Compatibility decision that differs from WHATWG EventSource: `data`, `event`, `id`, and
+    * `retry` reset after each blank line instead of `id`/`retry` persisting for reconnection. The
+    * reset applies to data-less blocks as well.
     *
     * @param text
     *   the SSE text to parse
@@ -203,17 +210,17 @@ object ServerSentEvent {
     * across chunks and replaces malformed byte sequences using the charset decoder replacement
     * contract (the same outcome as [[Bytes.asString]]).
     *
-    * Line endings CRLF, LF, and CR are supported, including a CRLF split across chunks. Field,
-    * comment, ID, retry, trailing-event, and data-less-dispatch behavior matches [[parse(text)]].
+    * Line endings CRLF, LF, and CR are supported, including a CRLF split across chunks. One leading
+    * U+FEFF is stripped at stream start, including when it is split across chunks. Field, comment,
+    * ID, retry, dispatch, and end-of-input behavior matches [[parse(text)]].
     *
     * `onEvent` returns `true` to continue and `false` to stop. On `false`, parsing stops
     * immediately, discards buffered partial line and event state, does not deliver later events
     * from the current chunk, does not pull another chunk, and returns success.
     *
     * A `ChunkStream.pull` failure maps to `ParseError("stream", s"stream failed before the end:
-    * ${error.message}")`; events delivered before the failure remain delivered. An SSE parse error
-    * (an ID containing NUL) fails immediately without pulling further chunks; earlier events remain
-    * delivered.
+    * ${error.message}", "WHATWG HTML §9.2.6")`; events delivered before the failure remain
+    * delivered. An `id` value containing U+0000 NULL is ignored and parsing continues.
     *
     * @param stream
     *   the chunk stream to parse
@@ -239,7 +246,9 @@ object ServerSentEvent {
 
     def loop(current: ChunkStream): Eru[ParseError, Unit] = {
       current.pull
-        .mapError(error => ParseError("stream", s"stream failed before the end: ${error.message}"))
+        .mapError(error =>
+          ParseError("stream", s"stream failed before the end: ${error.message}", "WHATWG HTML §9.2.6")
+        )
         .flatMap {
           case None =>
             parser.feed(decoder.finish()) match {
@@ -277,7 +286,9 @@ object ServerSentEvent {
         val text = bytes.asString(charset)
         parse(text)
       case Result.Failure(e) =>
-        Eru.fail(ParseError("stream", s"stream failed before the end: ${e.message}"))
+        Eru.fail(
+          ParseError("stream", s"stream failed before the end: ${e.message}", "WHATWG HTML §9.2.6")
+        )
     }
   }
 
@@ -306,12 +317,16 @@ object ServerSentEvent {
     private var currentEvent: Option[String] = None
     private var currentId: Option[String] = None
     private var currentRetry: Option[Int] = None
-    private var lineNum = 0
     private var pendingCarriageReturn = false
+    private var atStreamStart = true
 
     def feed(chars: CharSequence): FeedResult = {
       var i = 0
       var result = FeedResult.Continue
+      if atStreamStart && chars.length > 0 then {
+        atStreamStart = false
+        if chars.charAt(0) == '\uFEFF' then i = 1
+      }
       while i < chars.length && result == FeedResult.Continue do {
         val ch = chars.charAt(i)
         if pendingCarriageReturn then {
@@ -327,10 +342,12 @@ object ServerSentEvent {
 
     def finish(): FeedResult = {
       pendingCarriageReturn = false
-      finishLine() match {
-        case FeedResult.Continue => dispatchEvent()
-        case other => other
-      }
+      currentLine.clear()
+      currentData.clear()
+      currentEvent = None
+      currentId = None
+      currentRetry = None
+      FeedResult.Continue
     }
 
     private def handleChar(ch: Char): FeedResult = {
@@ -346,69 +363,71 @@ object ServerSentEvent {
     }
 
     private def finishLine(): FeedResult = {
-      lineNum += 1
       val line = currentLine.toString
       currentLine.clear()
       if line.isEmpty then dispatchEvent()
       else if line.startsWith(":") then FeedResult.Continue
       else {
         val colonIndex = line.indexOf(':')
-        if colonIndex < 0 then FeedResult.Continue
-        else {
-          val fieldName = line.substring(0, colonIndex)
-          val valueStart = colonIndex + 1
-          val fieldValue =
-            if valueStart < line.length && line.charAt(valueStart) == ' ' then line.substring(valueStart + 1)
-            else if valueStart < line.length then line.substring(valueStart)
-            else ""
+        val (fieldName, fieldValue) =
+          if colonIndex < 0 then (line, "")
+          else {
+            val valueStart = colonIndex + 1
+            val value =
+              if valueStart < line.length && line.charAt(valueStart) == ' ' then line.substring(valueStart + 1)
+              else if valueStart < line.length then line.substring(valueStart)
+              else ""
+            (line.substring(0, colonIndex), value)
+          }
 
-          fieldName match {
-            case "data" =>
-              currentData += fieldValue
-              FeedResult.Continue
+        fieldName match {
+          case "data" =>
+            currentData += fieldValue
+            FeedResult.Continue
 
-            case "event" =>
-              currentEvent = Some(fieldValue)
-              FeedResult.Continue
+          case "event" =>
+            currentEvent = Some(fieldValue)
+            FeedResult.Continue
 
-            case "id" =>
-              if fieldValue.contains('\u0000') then
-                FeedResult.Failed(ParseError(line, s"ID field cannot contain null character (line $lineNum)"))
-              else {
-                currentId = Some(fieldValue)
-                FeedResult.Continue
-              }
+          case "id" =>
+            if !fieldValue.contains('\u0000') then currentId = Some(fieldValue)
+            FeedResult.Continue
 
-            case "retry" =>
-              try {
-                val retryValue = fieldValue.toInt
-                if retryValue >= 0 then currentRetry = Some(retryValue)
-              } catch {
+          case "retry" =>
+            val allAsciiDigits = fieldValue.nonEmpty && fieldValue.forall(c => c >= '0' && c <= '9')
+            if allAsciiDigits then {
+              try currentRetry = Some(fieldValue.toInt)
+              catch {
                 case _: NumberFormatException => ()
               }
-              FeedResult.Continue
+            }
+            FeedResult.Continue
 
-            case _ => FeedResult.Continue
-          }
+          case _ => FeedResult.Continue
         }
       }
     }
 
     private def dispatchEvent(): FeedResult = {
-      if currentData.nonEmpty || currentEvent.isDefined || currentId.isDefined || currentRetry.isDefined then {
-        val data = if currentData.isEmpty then "" else currentData.mkString("\n")
-        val event = ServerSentEvent(
-          data = data,
-          id = currentId,
-          event = currentEvent,
-          retry = currentRetry
-        )
-        currentData.clear()
-        currentEvent = None
-        currentId = None
-        currentRetry = None
-        if onEvent(event) then FeedResult.Continue else FeedResult.Stop
-      } else FeedResult.Continue
+      val event =
+        if currentData.nonEmpty then
+          Some(
+            ServerSentEvent(
+              data = currentData.mkString("\n"),
+              id = currentId,
+              event = currentEvent,
+              retry = currentRetry
+            )
+          )
+        else None
+      currentData.clear()
+      currentEvent = None
+      currentId = None
+      currentRetry = None
+      event match {
+        case Some(value) => if onEvent(value) then FeedResult.Continue else FeedResult.Stop
+        case None => FeedResult.Continue
+      }
     }
   }
 

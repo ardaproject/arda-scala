@@ -37,6 +37,8 @@ class ServerSentEventStreamSpec extends FunSuite {
     val error = ServerSentEvent.parseStream(stream).assertFailure
     assertEquals(error.value, "stream")
     assertEquals(error.reason, "stream failed before the end: boom")
+    assertEquals(error.rfc, "WHATWG HTML §9.2.6")
+    assert(error.message.contains("(WHATWG HTML §9.2.6)"), error.message)
   }
 
   test("parseChunks handles every two-chunk split of an LF frame") {
@@ -164,16 +166,22 @@ class ServerSentEventStreamSpec extends FunSuite {
     assertEquals(collectEvents(streamOf(List(validRetryText))), validExpected)
   }
 
-  test("parseChunks preserves data-less dispatch and per-event field reset") {
-    val pingText = "event: ping\n\n"
-    val pingExpected = List(ServerSentEvent(data = "", event = Some("ping")))
-    assertEquals(ServerSentEvent.parse(pingText).assertSuccess, pingExpected)
-    assertEquals(collectEvents(streamOf(List(pingText))), pingExpected)
+  test("parseChunks dispatches only with data and preserves per-event field reset (WHATWG HTML §9.2.6)") {
+    List("data:\n\n", "data: \n\n").foreach { text =>
+      val expected = List(ServerSentEvent(data = ""))
+      assertEquals(ServerSentEvent.parse(text).assertSuccess, expected, s"parse on $text")
+      assertEquals(collectEvents(streamOf(List(text))), expected, s"parseChunks on $text")
+    }
 
-    val idText = "id: 1\n\n"
-    val idExpected = List(ServerSentEvent(data = "", id = Some("1")))
-    assertEquals(ServerSentEvent.parse(idText).assertSuccess, idExpected)
-    assertEquals(collectEvents(streamOf(List(idText))), idExpected)
+    List("event: notice\n\n", "retry: 250\n\n", "id: 7\n\n").foreach { text =>
+      assertEquals(ServerSentEvent.parse(text).assertSuccess, Nil, s"parse on $text")
+      assertEquals(collectEvents(streamOf(List(text))), Nil, s"parseChunks on $text")
+    }
+
+    val afterDataLess = "id: 7\nevent: notice\nretry: 250\n\ndata: x\n\n"
+    val afterDataLessExpected = List(ServerSentEvent(data = "x"))
+    assertEquals(ServerSentEvent.parse(afterDataLess).assertSuccess, afterDataLessExpected)
+    assertEquals(collectEvents(streamOf(List(afterDataLess))), afterDataLessExpected)
 
     val resetText =
       "event: update\nid: 9\nretry: 100\ndata: first\n\ndata: second\n\n"
@@ -185,18 +193,19 @@ class ServerSentEventStreamSpec extends FunSuite {
     assertEquals(collectEvents(streamOf(List(resetText))), resetExpected)
   }
 
-  test("parseChunks reports ID null character errors with line number") {
-    val text = "data: ok\n\nid: bad\u0000id\n\n"
-    val parseError = ServerSentEvent.parse(text).assertFailure
-    assertEquals(parseError.value, "id: bad\u0000id")
-    assertEquals(parseError.reason, "ID field cannot contain null character (line 3)")
+  test("parseChunks ignores ID containing null character per WHATWG HTML §9.2.6") {
+    val text = "data: ok\n\nid: bad\u0000id\ndata: after\n\n"
+    val expected = List(ServerSentEvent.data("ok"), ServerSentEvent.data("after"))
+    assertEquals(ServerSentEvent.parse(text).assertSuccess, expected)
+    assertEquals(collectEvents(streamOf(List(text))), expected)
 
-    val events = ListBuffer.empty[ServerSentEvent]
-    val chunksError = ServerSentEvent
-      .parseChunks(ChunkStream.fromString(text), event => { events += event; true })
-      .assertFailure
-    assertEquals(chunksError, parseError)
-    assertEquals(events.toList, List(ServerSentEvent.data("ok")))
+    val retainedText = "id: good\nid: bad\u0000id\ndata: x\n\nid: later\ndata: y\n\n"
+    val retainedExpected = List(
+      ServerSentEvent(data = "x", id = Some("good")),
+      ServerSentEvent(data = "y", id = Some("later"))
+    )
+    assertEquals(ServerSentEvent.parse(retainedText).assertSuccess, retainedExpected)
+    assertEquals(collectEvents(streamOf(List(retainedText))), retainedExpected)
   }
 
   test("parseChunks delivers events before a stream failure and maps the failure") {
@@ -209,9 +218,11 @@ class ServerSentEventStreamSpec extends FunSuite {
     assertEquals(events.toList, List(ServerSentEvent.data("one")))
     assertEquals(error.value, "stream")
     assertEquals(error.reason, "stream failed before the end: boom")
+    assertEquals(error.rfc, "WHATWG HTML §9.2.6")
+    assert(error.message.contains("(WHATWG HTML §9.2.6)"), error.message)
   }
 
-  test("parseChunks fails on a parse error without pulling later chunks") {
+  test("parseChunks ignores ID containing null character and pulls the tail (WHATWG HTML §9.2.6)") {
     val tailPulls = new AtomicInteger(0)
     val tail = ChunkStream.eval(Eru.effectTotal {
       tailPulls.incrementAndGet()
@@ -223,9 +234,90 @@ class ServerSentEventStreamSpec extends FunSuite {
       .parseChunks(stream, event => { events += event; true })
       .assertFailure
     assertEquals(events.toList, List(ServerSentEvent.data("ok")))
-    assertEquals(error.value, "id: bad\u0000id")
-    assertEquals(error.reason, "ID field cannot contain null character (line 3)")
-    assertEquals(tailPulls.get(), 0)
+    assertEquals(error.value, "stream")
+    assertEquals(error.reason, "stream failed before the end: tail must not be pulled")
+    assertEquals(error.rfc, "WHATWG HTML §9.2.6")
+    assertEquals(tailPulls.get(), 1)
+  }
+
+  test("parseChunks processes colonless lines as fields per WHATWG HTML §9.2.6") {
+    val colonlessData = "data\n\n"
+    val colonlessExpected = List(ServerSentEvent(data = ""))
+    assertEquals(ServerSentEvent.parse(colonlessData).assertSuccess, colonlessExpected)
+    assertEquals(collectEvents(streamOf(List(colonlessData))), colonlessExpected)
+
+    val unknownColonless = "data: Test\nno colon here\n\n"
+    val unknownExpected = List(ServerSentEvent(data = "Test"))
+    assertEquals(ServerSentEvent.parse(unknownColonless).assertSuccess, unknownExpected)
+    assertEquals(collectEvents(streamOf(List(unknownColonless))), unknownExpected)
+
+    val commentAndColonless = ": comment\ndata\n\n"
+    assertEquals(ServerSentEvent.parse(commentAndColonless).assertSuccess, colonlessExpected)
+    assertEquals(collectEvents(streamOf(List(commentAndColonless))), colonlessExpected)
+  }
+
+  test("parseChunks discards pending event at EOF per WHATWG HTML §9.2.6") {
+    List("data: x", "data: x\n").foreach { text =>
+      val label = text.replace("\n", "\\n")
+      assertEquals(ServerSentEvent.parse(text).assertSuccess, Nil, s"parse on $label")
+      assertEquals(collectEvents(streamOf(List(text))), Nil, s"parseChunks on $label")
+    }
+
+    val trailing = "data: x"
+    for i <- 0 to trailing.length do {
+      val chunks = streamOf(List(trailing.substring(0, i), trailing.substring(i)))
+      assertEquals(collectEvents(chunks), Nil, s"split at $i")
+    }
+
+    val partialSecond = "data: a\n\ndata: b"
+    assertEquals(ServerSentEvent.parse(partialSecond).assertSuccess, List(ServerSentEvent.data("a")))
+    assertEquals(collectEvents(streamOf(List(partialSecond))), List(ServerSentEvent.data("a")))
+
+    val complete = "data: x\n\n"
+    assertEquals(ServerSentEvent.parse(complete).assertSuccess, List(ServerSentEvent.data("x")))
+    assertEquals(collectEvents(streamOf(List(complete))), List(ServerSentEvent.data("x")))
+  }
+
+  test("parseChunks strips one leading UTF-8 BOM per WHATWG Encoding Standard") {
+    val bomText = "\uFEFFdata: x\n\n"
+    val expected = List(ServerSentEvent(data = "x"))
+    assertEquals(ServerSentEvent.parse(bomText).assertSuccess, expected)
+    assertEquals(collectEvents(streamOf(List(bomText))), expected)
+    assertEquals(collectEvents(streamOf(List("\uFEFF", "data: x\n\n"))), expected)
+    assertEquals(collectEvents(streamOf(List("", "\uFEFF", "data: x\n\n"))), expected)
+
+    val bom = Array(0xef.toByte, 0xbb.toByte, 0xbf.toByte)
+    val tail = Bytes.fromString("data: x\n\n", Charset.UTF8).toArray
+    val all = bom ++ tail
+    for i <- 0 to bom.length do {
+      val split = List(all.slice(0, i), all.slice(i, all.length))
+      assertEquals(collectEvents(streamOfBytes(split)), expected, s"BOM split at $i")
+      val withEmpty = Array.emptyByteArray :: split
+      assertEquals(collectEvents(streamOfBytes(withEmpty)), expected, s"empty leading chunk and BOM split at $i")
+    }
+    val singleBytes = all.toList.map(byte => Array(byte))
+    assertEquals(collectEvents(streamOfBytes(singleBytes)), expected)
+
+    val embeddedBom = "data: \uFEFFx\n\n"
+    assertEquals(ServerSentEvent.parse(embeddedBom).assertSuccess, List(ServerSentEvent.data("\uFEFFx")))
+    assertEquals(collectEvents(streamOf(List(embeddedBom))), List(ServerSentEvent.data("\uFEFFx")))
+
+    val doubleBom = "\uFEFF\uFEFFdata: x\n\n"
+    assertEquals(ServerSentEvent.parse(doubleBom).assertSuccess, Nil)
+    assertEquals(collectEvents(streamOf(List(doubleBom))), Nil)
+  }
+
+  test("parseChunks accepts only ASCII-digit retry values per WHATWG HTML §9.2.6") {
+    def assertRetry(text: String, expected: List[ServerSentEvent])(using loc: Location): Unit = {
+      assertEquals(ServerSentEvent.parse(text).assertSuccess, expected, s"parse on $text")
+      assertEquals(collectEvents(streamOf(List(text))), expected, s"parseChunks on $text")
+    }
+
+    assertRetry("data: x\nretry: 5000\n\n", List(ServerSentEvent(data = "x", retry = Some(5000))))
+    assertRetry("data: x\nretry: 0\n\n", List(ServerSentEvent(data = "x", retry = Some(0))))
+    List("+5", "-1", "-100", "５", "invalid", "", "99999999999999999999").foreach { value =>
+      assertRetry(s"data: x\nretry: $value\n\n", List(ServerSentEvent(data = "x")))
+    }
   }
 
   test("parseChunks stops immediately when the callback returns false") {
