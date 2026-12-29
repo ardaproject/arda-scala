@@ -30,6 +30,11 @@ private[client] final case class RawRequest(
   def bodyText: String = new String(body, StandardCharsets.UTF_8)
 }
 
+private[client] enum ProviderError {
+  case Unauthorized
+  case StreamFailed
+}
+
 private[client] final class RawExchange(private val socket: Socket) {
   private val input = socket.getInputStream
   private val output: OutputStream = socket.getOutputStream
@@ -4055,5 +4060,283 @@ class HttpClientStreamingSpec extends FunSuite {
     val (sse, stream) = result
     assertEquals(sse, (StatusCode.InternalServerError, "Internal Server Error"))
     assertEquals(stream, (StatusCode.InternalServerError, "Internal Server Error"))
+  }
+
+  private def providerStreamText(response: Response[Body]): Eru[ProviderError, String] =
+    response.body match {
+      case Body.Stream(chunks, _, _) =>
+        chunks
+          .flatMap(_.toBytes)
+          .map(bytes => bytes.asString(Charset.UTF8))
+          .mapError(_ => ProviderError.StreamFailed)
+      case Body.Binary(bytes, _) => Eru.succeed(bytes.asString(Charset.UTF8))
+      case Body.Text(value, _, _) => Eru.succeed(value)
+      case Body.Empty => Eru.succeed("")
+    }
+
+  private def providerFailAfterFirstChunk(
+    observed: AtomicReference[String]
+  ): Response[Body] => Eru[ProviderError, String] =
+    response =>
+      response.body match {
+        case streamBody: Body.Stream =>
+          streamBody.chunks.flatMap { stream =>
+            stream.pull
+              .mapError(_ => ProviderError.StreamFailed)
+              .flatMap {
+                case Some((chunk, _)) =>
+                  observed.set(chunk.asString(Charset.UTF8))
+                  Eru.fail(ProviderError.StreamFailed)
+                case None => Eru.fail(ProviderError.StreamFailed)
+              }
+          }
+        case _ => Eru.fail(ProviderError.StreamFailed)
+      }
+
+  test("HttpClient - withStreamingResponse trait default propagates a generic callback error") {
+    val uriValue = uri("http://example.invalid/generic-default")
+    val stub = new HttpClient {
+      def execute[A, B](request: Request[A])(using
+        encoder: BodyEncoder[A],
+        decoder: BodyDecoder[B]
+      ): Eru[HttpError, Response[B]] = Eru.fail(HttpError.ProtocolError("not used", "test"))
+      def send[A](request: Request[A])(using encoder: BodyEncoder[A]): Eru[HttpError, Response[Bytes]] =
+        Eru.succeed(
+          Response(
+            status = StatusCode.Ok,
+            headers = Headers.empty,
+            body = Bytes.fromString("from-send", Charset.UTF8),
+            version = HttpVersion.HTTP_1_1
+          )
+        )
+      def queryFormats(uri: Uri): Eru[HttpError, Option[AcceptQuery]] = Eru.succeed(None)
+      def shutdown: Eru[Nothing, Unit] = Eru.unit
+      def withRequestInterceptor(interceptor: RequestInterceptor): HttpClient = this
+      def withResponseInterceptor(interceptor: ResponseInterceptor): HttpClient = this
+    }
+
+    val bodyKinds = new AtomicReference[List[String]](Nil)
+    def invoke(fail: Boolean): Result[HttpError | ProviderError, String] =
+      stub
+        .withStreamingResponse(Request.get(uriValue)) { response =>
+          bodyKinds.set(bodyKinds.get() :+ response.body.getClass.getSimpleName)
+          val text: Eru[ProviderError, String] = response.body match {
+            case Body.Binary(bytes, _) => Eru.succeed(bytes.asString(Charset.UTF8))
+            case _ => Eru.fail(ProviderError.StreamFailed)
+          }
+          if fail then text.flatMap(_ => Eru.fail(ProviderError.Unauthorized)) else text
+        }
+        .attempt
+        .assertSuccess
+
+    invoke(fail = true) match {
+      case Result.Failure(ProviderError.Unauthorized) => ()
+      case other => fail(s"expected exact ProviderError.Unauthorized failure, got $other")
+    }
+    invoke(fail = false) match {
+      case Result.Success(value) => assertEquals(value, "from-send")
+      case other => fail(s"expected success from the trait default callback, got $other")
+    }
+    assertEquals(bodyKinds.get(), List("Binary", "Binary"))
+  }
+
+  test("HttpClient - HTTP/1.1 callback failure with a distinct error type surfaces E and removes the connection") {
+    val observedChunk = new AtomicReference[String]("")
+    val serverObservedClose = new ServerCloseObservation
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/held" then {
+        exchange.write(chunkedHeaders)
+        exchange.writeChunk("first")
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/held")))(
+              providerFailAfterFirstChunk(observedChunk)
+            )
+            .attempt
+          second <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      first match {
+        case Result.Failure(ProviderError.StreamFailed) => ()
+        case other => fail(s"expected exact ProviderError.StreamFailed failure, got $other")
+      }
+      assertEquals(observedChunk.get(), "first")
+      assertEquals(expectSuccess(second).status, StatusCode.Ok)
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
+      assert(serverObservedClose.get(), "server should observe the connection close after E failure")
+      assertEquals(server.connections, 2, "a distinct-E callback failure must remove its connection")
+      assertEquals(server.requests, 2)
+    }
+  }
+
+  test("HttpClient - HTTP/1.1 callback success with a distinct error type reuses the connection") {
+    withRawServer { (_, exchange) =>
+      exchange.write(chunkedHeaders)
+      exchange.writeChunk("reuse-")
+      exchange.writeChunk("body")
+      exchange.finishChunks()
+    } { server =>
+      val url = s"http://localhost:${server.port}/chunks"
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(uri(url))) { response => providerStreamText(response) }
+            .attempt
+          second <- client
+            .withStreamingResponse(Request.get(uri(url))) { response => providerStreamText(response) }
+            .attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      first match {
+        case Result.Success(value) => assertEquals(value, "reuse-body")
+        case other => fail(s"expected first success, got $other")
+      }
+      second match {
+        case Result.Success(value) => assertEquals(value, "reuse-body")
+        case other => fail(s"expected second success, got $other")
+      }
+      assertEquals(server.connections, 1, "clean consumption with distinct E must reuse the connection")
+      assertEquals(server.requests, 2)
+    }
+  }
+
+  test("H2 scoped streaming - callback failure with a distinct error type surfaces E and removes the connection") {
+    val observedChunk = new AtomicReference[String]("")
+    val scriptsRun = new AtomicInteger(0)
+
+    RawH2Server.withSequentialInteractiveServer(2) { (index, wire, _) =>
+      scriptsRun.incrementAndGet()
+      wire.headers(1, h2Status200, endStream = false)
+      if index == 0 then wire.data(1, "partial".getBytes(StandardCharsets.UTF_8), endStream = false)
+      else wire.data(1, "fresh".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(h2Uri(handle)))(providerFailAfterFirstChunk(observedChunk))
+            .attempt
+          second <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response => providerStreamText(response) }
+            .attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      first match {
+        case Result.Failure(ProviderError.StreamFailed) => ()
+        case other => fail(s"expected exact ProviderError.StreamFailed failure, got $other")
+      }
+      assertEquals(observedChunk.get(), "partial")
+      second match {
+        case Result.Success(value) => assertEquals(value, "fresh")
+        case other => fail(s"expected fresh success on a new connection, got $other")
+      }
+      assertEquals(scriptsRun.get(), 2, "the failed scope must remove its connection so the next request is fresh")
+      assert(h2SawGoAway(handle), "distinct-E callback failure must remove the HTTP/2 connection with GOAWAY")
+    }
+  }
+
+  test("H2 scoped streaming - clean callback success with a distinct error type reuses the connection") {
+    val observedAfterSecond = new AtomicReference[List[H2ParsedFrame]](Nil)
+
+    RawH2Server.withInteractiveServer() { (wire, handle) =>
+      wire.headers(1, h2Status200, endStream = false)
+      wire.data(1, "one".getBytes(StandardCharsets.UTF_8), endStream = true)
+      handle.awaitObserved(3000) { frames =>
+        frames.exists { case h: HeadersFrame => h.streamId == 3; case _ => false }
+      }: Unit
+      wire.headers(3, h2Status200, endStream = false)
+      wire.data(3, "two".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response => providerStreamText(response) }
+            .attempt
+          second <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response => providerStreamText(response) }
+            .attempt
+          _ <- Eru.effect { observedAfterSecond.set(handle.observedFrames); () }
+            .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      first match {
+        case Result.Success(value) => assertEquals(value, "one")
+        case other => fail(s"expected first success, got $other")
+      }
+      second match {
+        case Result.Success(value) => assertEquals(value, "two")
+        case other => fail(s"expected second success, got $other")
+      }
+      val observed = observedAfterSecond.get()
+      assert(
+        observed.exists { case h: HeadersFrame => h.streamId == 3; case _ => false },
+        s"second request must use stream 3 on the same connection: $observed"
+      )
+      assert(!observed.exists(h2IsGoAway), "clean distinct-E streaming success must not send GOAWAY")
+    }
+  }
+
+  test("HttpClient - callback defect stays a defect and cleanup removes the connection") {
+    val serverObservedClose = new ServerCloseObservation
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/held" then {
+        exchange.write(chunkedHeaders)
+        exchange.writeChunk("first")
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val thrown = intercept[IllegalStateException] {
+        HttpClient
+          .scoped(config) { client =>
+            client.withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/held"))) { response =>
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.mapError(_ => HttpError.ProtocolError("unused", "test")).flatMap {
+                      case Some(_) => Eru.defect[String](new IllegalStateException("callback defect"))
+                      case None => Eru.defect[String](new IllegalStateException("expected a chunk"))
+                    }
+                  }
+                case _ => Eru.defect[String](new IllegalStateException("expected Body.Stream"))
+              }
+            }
+          }
+          .timeout(java.time.Duration.ofSeconds(5))
+          .unsafeRunSync()
+      }
+      assertEquals(thrown.getMessage, "callback defect")
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
+      assert(serverObservedClose.get(), "cleanup should close the connection after a callback defect")
+    }
   }
 }
