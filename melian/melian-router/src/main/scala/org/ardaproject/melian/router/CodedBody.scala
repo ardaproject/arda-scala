@@ -158,5 +158,7 @@ object CodedBody {
     case Body.Binary(bytes, _) => Eru.succeed(bytes.asString(Charset.UTF8))
     case stream: Body.Stream =>
       stream.asString().mapError(e => DecodeError(s"Failed to decode stream to string: ${e.message}", None))
+    case stream: Body.StreamWithTrailers =>
+      stream.asString().mapError(e => DecodeError(s"Failed to decode stream to string: ${e.message}", None))
   }
 }
