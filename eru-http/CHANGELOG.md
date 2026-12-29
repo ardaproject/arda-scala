@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Client connection-safety hostile coverage** — `TlsHandshakeHostileSpec` and
+  `ClientReuseCleanupHostileSpec` cover stalled TLS handshakes under `connectTimeout` (HTTP/1.1
+  and HTTP/2 ALPN, socket-close observation, bounded resources), HTTP/1.1 request
+  `Connection: close` variants on chunked and fixed responses through `send` and
+  `withStreamingResponse`, HTTP/2 GOAWAY and RST_STREAM connection removal with fresh follow-up
+  connections and reuse controls, and generic `withStreamingResponse` callback-failure cleanup
+  before stream consumption for test-local `E` and `HttpError`. `SECURITY.md` adds a client
+  connection-safety table and `HOSTILE_TESTING.md` records 50 hostile-gated specs (9 core,
+  32 server, 9 client).
 - **Documentation consistency check** — the old single-repository checker scripts were retired with the monorepo import. The monorepo CI runs `sbt -batch "eruHttpDocs/mdoc; eruHttpDocs/docsCopyRoot"` and checks generated-copy drift on `eru-http/SECURITY.md`, `eru-http/CHANGELOG.md`, `eru-http/MANIFESTO.md`, and `eru-http/HOSTILE_TESTING.md`.
 - **HTTP/2 server streaming responses** — `Body.Stream`, `Response.sse`, and `Response.withSSE` over
   TLS ALPN `h2` now write filtered response headers as HEADERS without END_STREAM and pull chunks
@@ -147,6 +156,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`HttpClientConfig.connectTimeout` validation** — `connectTimeout` must be a positive finite
+  duration; zero, negative, and infinite values throw `IllegalArgumentException` at configuration
+  construction with a message naming `connectTimeout`. The default remains 30 seconds and positive
+  finite values behave unchanged. The TLS handshake deadline continues to fail with
+  `HttpError.TimeoutError` naming the host, port, and configured duration and closes the socket so
+  no pooled connection survives. `WebSocketClientConfig.connectTimeout` is unchanged.
 - **`Content-Encoding` stage cap and decompression bounds** — long coding lists now fail with the
   `maxContentEncodingStages` `ProtocolError` in both `send` and `withStreamingResponse`, including
   lists that also contain an unsupported coding (the stage cap wins); a short list with `compress`

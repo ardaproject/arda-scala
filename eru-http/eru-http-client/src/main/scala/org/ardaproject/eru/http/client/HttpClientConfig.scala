@@ -8,8 +8,10 @@ import org.ardaproject.eru.http.{ContentEncoding, TlsConfig}
   *
   * @param connectTimeout
   *   Maximum time to wait for a connection to be established: TCP connect and the TLS handshake,
-  *   including ALPN negotiation. A handshake that exceeds this deadline fails with
-  *   `HttpError.TimeoutError` and closes the socket.
+  *   including ALPN negotiation (default 30 seconds). Must be positive and finite; zero, negative,
+  *   and infinite durations throw `IllegalArgumentException` at construction. A handshake that
+  *   exceeds this deadline fails with `HttpError.TimeoutError` naming the host, port, and
+  *   configured duration, and closes the socket so no pooled connection survives.
   * @param requestTimeout
   *   Timeout applied independently to each phase of a request (request write and response read); a
   *   full cycle can take up to about twice this value
@@ -69,6 +71,10 @@ final case class HttpClientConfig(
   tlsConfig: TlsConfig = TlsConfig.default,
   maxContentEncodingStages: Int = 4
 ) {
+  require(
+    connectTimeout.isFinite && connectTimeout > Duration.Zero,
+    s"connectTimeout must be a positive finite duration, got $connectTimeout"
+  )
   require(
     maxContentEncodingStages > 0,
     s"maxContentEncodingStages must be positive, got $maxContentEncodingStages"

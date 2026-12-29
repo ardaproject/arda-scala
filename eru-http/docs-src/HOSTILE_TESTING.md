@@ -35,7 +35,7 @@ environment forwarding, restart it with `sbt --client shutdown`.
 
 ## Layout
 
-The test tree contains 48 hostile-gated specs (9 core, 32 server, 7 client);
+The test tree contains 50 hostile-gated specs (9 core, 32 server, 9 client);
 `HostileTestBase` and the client raw-server helpers are support files, not
 gated specs.
 
@@ -93,10 +93,12 @@ eru-http-server/src/test/scala/org/ardaproject/eru/http/server/hostile/
 eru-http-client/src/test/scala/org/ardaproject/eru/http/client/hostile/
   RawHttp1Server.scala               — raw HTTP/1.1 server helper for client tests
   RawWebSocketServer.scala           — raw WebSocket server helper for client tests
+  ClientReuseCleanupHostileSpec.scala — HTTP/1.1 Connection: close variants, HTTP/2 reuse safety, scoped callback-failure cleanup bounds
   CookieJarHostileSpec.scala         — cookie storage bounds and domain/suffix rejection
   ContentEncodingHostileSpec.scala   — long Content-Encoding lists, multi-stage bombs, cleanup bounds
   H2ResponseValidationSpec.scala     — HTTP/2 response pseudo-header and header validation
   Http1ClientHostileSpec.scala       — malformed HTTP/1.1 responses against the client parser
+  TlsHandshakeHostileSpec.scala      — stalled TLS handshake deadline, socket close, resource bounds
   TlsProtocolDowngradeSpec.scala     — TLS protocol and cipher downgrade rejection
   TlsHostnameMismatchSpec.scala      — TLS hostname verification mismatch rejection
   WebSocketClientHostileSpec.scala   — malformed WebSocket frames against the client
@@ -168,10 +170,12 @@ skipped unless `HOSTILE=true` or `-Dhostile=true`.
 
 | Spec | Notes |
 |------|-------|
+| ClientReuseCleanupHostileSpec | HTTP/1.1 request `Connection: close` (plain, mixed-case, comma list `close, x-hop`) on chunked and fixed responses through `send` and `withStreamingResponse` closes the connection and opens a fresh connection for the next request, with a keep-alive reuse control; HTTP/2 mid-response GOAWAY and RST_STREAM fail the scope, remove the connection with a client GOAWAY, and the next request uses a fresh accepted connection, with clean reuse and `Connection: close` header-strip/reuse controls; pre-consumption `withStreamingResponse` callback failure for a test-local `E` and `HttpError` on HTTP/1.1 and HTTP/2 removes the connection, releases the `maxConnections = 1` permit, and 8 repetitions stay within `ResourceSnapshot` heap/thread/FD bounds (observed limits: retained heap after two GC hints, platform threads, Unix FDs). |
 | CookieJarHostileSpec | Jar keeps at most 180 cookies per domain with oldest eviction; cookies for an unrelated domain, a public suffix, or a common two-level public suffix are not stored. |
 | ContentEncodingHostileSpec | 1000-entry `Content-Encoding` list rejected by `maxContentEncodingStages` before decompression and body pull on `send` and streaming; four-stage nested gzip bomb rejected at `maxDecompressedBytes=65536` with delivered bytes bounded and heap/thread/FD deltas kept within the 32 MiB-style bound; repeated early-return, callback-failure, and mid-chain-failure cleanup runs close every connection and stay within heap/thread/FD bounds; two-stage gzip/deflate control decodes plaintext. |
 | H2ResponseValidationSpec | Rejects duplicate or missing `:status`, unknown pseudo-header, pseudo-header after a regular header, and uppercase header name; scoped streaming rejects malformed trailers (pseudo-header, missing `END_STREAM`, interleaved or wrong-stream `CONTINUATION`, oversized header block, second final headers) with `ProtocolError` and removes the connection with GOAWAY. |
 | Http1ClientHostileSpec | Malformed HTTP/1.1 responses: absurd or missing chunked termination, oversized trailers, truncated Content-Length, bytes after body, 1xx skipping and flood bound, bodyless HEAD/204/304 reuse, duplicate Content-Length, obs-fold, invalid header names, status-line limits and numeric validation, chunk extensions, forbidden trailers, `Connection: close` with short body, redirect scheme/host and Location validation, CL+TE conflict, and non-chunked transfer coding. |
+| TlsHandshakeHostileSpec | 10 stalled TLS handshakes per protocol (HTTP/1.1 and HTTP/2 ALPN) at `connectTimeout = 200 ms`: each fails near the deadline with `HttpError.TimeoutError` naming the host and configured duration, the server observes each client close, the same client still serves a working TLS request, and heap/thread/FD deltas stay within bounds (`ResourceSnapshot` limits: retained heap after two GC hints, platform threads, Unix FDs; timing includes forked-JVM scheduling spread); zero, negative, and infinite `connectTimeout` values are rejected at construction. |
 | TlsProtocolDowngradeSpec | Real TLS handshakes: TLS 1.3-only server rejects TLS 1.1; weak CBC cipher rejected by the allowlist. |
 | TlsHostnameMismatchSpec | Matching `localhost` cert succeeds under trust-all plus `verifyHostname = true`; wrong-host cert fails the TLS handshake and the handler does not run. |
 | WebSocketClientHostileSpec | Fragmented message over `maxMessageSize` fails before the fragment is read; second non-final data frame mid-fragmentation is a protocol error; inbound frame over `maxFrameSize` is bounded by `maxMessageSize`; interleaved control frame resumes assembly; invalid close code, non-UTF-8 close reason, and masked server frame are rejected. |
