@@ -503,4 +503,236 @@ class H2StreamingResponseSpec extends HostileTestBase {
     assertEquals(streamStatus(frames, 1), Some("200"), s"frames: ${describe(frames)}")
     assertEquals(dataText(frames, 1), "fixed binary", s"frames: ${describe(frames)}")
   }
+
+  private def assertServerTrailerFailure(
+    handler: RequestHandler,
+    expectedCode: H2ErrorCode,
+    label: String
+  ): List[RawFrame] = {
+    val frames = performRaw(handler)
+    assertEquals(streamStatus(frames, 1), Some("200"), s"$label frames: ${describe(frames)}")
+    val headerFrames = frames.filter(f => f.streamId == 1 && f.frameType == FrameHeaders)
+    assertEquals(headerFrames.length, 1, s"$label must emit no trailer HEADERS; frames: ${describe(frames)}")
+    assert(!headerFrames.head.isEndStream, s"$label initial HEADERS must not set END_STREAM")
+    val rsts = frames.filter(f => f.streamId == 1 && f.frameType == FrameRstStream)
+    assertEquals(rsts.length, 1, s"$label expected one RST_STREAM; frames: ${describe(frames)}")
+    assertEquals(rsts.head.rstErrorCode, Some(expectedCode.value), s"$label wrong RST code")
+    assertEquals(rsts.head.payload.length, 4, s"$label RST_STREAM must carry only the error code")
+    assert(
+      !frames.exists(f => f.streamId == 1 && f.frameType == FrameData && f.isEndStream),
+      s"$label must not complete the stream with END_STREAM; frames: ${describe(frames)}"
+    )
+    assert(
+      !frames.exists(f => f.frameType == FrameGoAway),
+      s"$label must not go away; frames: ${describe(frames)}"
+    )
+    frames
+  }
+
+  test("trailer producer failure and defect after DATA send one RST_STREAM(INTERNAL_ERROR) with no trailer block") {
+    requireHostileMode()
+    val failing: RequestHandler = _ =>
+      Eru.succeed(
+        Response.ok(
+          Body.StreamWithTrailers(
+            Eru.succeed(ChunkStream.fromString("hello")),
+            None,
+            None,
+            Eru.fail(HttpError.NetworkError("secret trailer failure text", None))
+          )
+        )
+      )
+    val failingFrames = assertServerTrailerFailure(failing, H2ErrorCode.InternalError, "failing trailer producer")
+    assertEquals(dataText(failingFrames, 1), "hello")
+    assert(!dataText(failingFrames, 1).contains("secret trailer failure text"))
+
+    val defective: RequestHandler = _ =>
+      Eru.succeed(
+        Response.ok(
+          Body.StreamWithTrailers(
+            Eru.succeed(ChunkStream.fromString("hello")),
+            None,
+            None,
+            Eru.defect(new RuntimeException("secret trailer defect text"))
+          )
+        )
+      )
+    val defectFrames = assertServerTrailerFailure(defective, H2ErrorCode.InternalError, "defective trailer producer")
+    assert(!dataText(defectFrames, 1).contains("secret trailer defect text"))
+  }
+
+  test(
+    "forbidden, invalid, pseudo-header, 65-field, and over-8-KiB generated trailers send RST_STREAM(PROTOCOL_ERROR)"
+  ) {
+    requireHostileMode()
+    val cases: List[(String, List[(String, String)])] = List(
+      "forbidden field" -> List("Content-Length" -> "5"),
+      "pseudo-header field" -> List(":path" -> "/evil"),
+      "invalid field name" -> List("X Bad" -> "value"),
+      "invalid field value" -> List("x-test" -> "bad\r\nvalue"),
+      "65 fields" -> (1 to 65).toList.map(i => s"x-t$i" -> "v"),
+      "over 8 KiB" -> List("x-big" -> ("a" * 8160))
+    )
+    cases.foreach { case (label, fields) =>
+      val handler: RequestHandler = _ =>
+        Eru.succeed(
+          Response.ok(
+            Body.StreamWithTrailers(
+              Eru.succeed(ChunkStream.fromString("hello")),
+              None,
+              None,
+              Eru.succeed(fields)
+            )
+          )
+        )
+      val frames = assertServerTrailerFailure(handler, H2ErrorCode.ProtocolError, label)
+      assertEquals(dataText(frames, 1), "hello", s"$label body must be intact before reset")
+    }
+  }
+
+  test("bodyless statuses and declared content-length trailer bodies answer 500 before headers without pulling") {
+    requireHostileMode()
+    val declaredLength = Response(
+      StatusCode.Ok,
+      Headers.empty,
+      Body.StreamWithTrailers(
+        Eru.succeed(ChunkStream.fromString("hello")),
+        Some(5L),
+        None,
+        Eru.succeed(List("x-trailer" -> "v"))
+      )
+    )
+    val explicitLength = Response(
+      StatusCode.Ok,
+      Headers.empty.add(HeaderNames.ContentLength, "5").assertSuccess,
+      Body.StreamWithTrailers(
+        Eru.succeed(ChunkStream.fromString("hello")),
+        None,
+        None,
+        Eru.succeed(List("x-trailer" -> "v"))
+      )
+    )
+    val cases: List[(Response[Body], String)] = List(
+      Response(
+        StatusCode.NoContent,
+        Headers.empty,
+        Body.StreamWithTrailers(
+          Eru.succeed(ChunkStream.fromString("hello")),
+          None,
+          None,
+          Eru.succeed(List("x-trailer" -> "v"))
+        )
+      ) -> "204 trailer body",
+      Response(
+        StatusCode.NotModified,
+        Headers.empty,
+        Body.StreamWithTrailers(
+          Eru.succeed(ChunkStream.fromString("hello")),
+          None,
+          None,
+          Eru.succeed(List("x-trailer" -> "v"))
+        )
+      ) -> "304 trailer body",
+      declaredLength -> "declared contentLength",
+      explicitLength -> "explicit Content-Length"
+    )
+    cases.foreach { case (response, label) =>
+      val frames = performRaw(_ => Eru.succeed(response))
+      assertEquals(streamStatus(frames, 1), Some("500"), s"$label frames: ${describe(frames)}")
+      assertEquals(dataText(frames, 1), "Internal Server Error", s"$label expected 500 body")
+      assertEquals(
+        frames.count(f => f.streamId == 1 && f.frameType == FrameHeaders),
+        1,
+        s"$label must emit only the 500 HEADERS; frames: ${describe(frames)}"
+      )
+      assert(
+        !frames.exists(f => f.streamId == 1 && f.frameType == FrameRstStream),
+        s"$label must not reset the stream; frames: ${describe(frames)}"
+      )
+    }
+  }
+
+  private def pendingTrailerInterruption(goaway: Boolean, label: String): Unit = {
+    val trailerStarted = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val gate = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val finalizerRan = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val trailers =
+      signal(trailerStarted)
+        .flatMap(_ => gate.await.eru)
+        .ensure(signal(finalizerRan))
+        .map(_ => List("x-trailer" -> "value"))
+    val handler: RequestHandler = req =>
+      if req.uri.path == "/trailers" then
+        Eru.succeed(
+          Response.ok(Body.StreamWithTrailers(Eru.succeed(ChunkStream.fromString("body")), None, None, trailers))
+        )
+      else Eru.succeed(Response.ok(Body.text("ok")))
+
+    withTlsH2Server(handler) { address =>
+      withRawH2(address) { (_, out, in) =>
+        sendRequest(out, 1, address, path = "/trailers")
+        out.flush()
+        val initial = readFramesUntil(in)(f => f.streamId == 1 && f.frameType == FrameData && f.payload.nonEmpty)
+        assertEquals(streamStatus(initial, 1), Some("200"), s"$label frames: ${describe(initial)}")
+        await(trailerStarted.await.eru)
+
+        if goaway then {
+          val payload = ByteBuffer.allocate(8).putInt(1).putInt(H2ErrorCode.NoError.value).array()
+          writeFrame(out, FrameGoAway, 0, 0, payload)
+        } else {
+          writeFrame(out, FrameRstStream, 0, 1, ByteBuffer.allocate(4).putInt(H2ErrorCode.Cancel.value).array())
+        }
+        out.flush()
+        sleepMillis(150)
+        gate.succeed(()).eru.assertSuccess
+        await(finalizerRan.await.eru)
+
+        if goaway then {
+          val frames = scala.collection.mutable.ListBuffer.empty[RawFrame]
+          var eof = false
+          while !eof && frames.length < 64 do {
+            try frames += readFrame(in)
+            catch { case _: EOFException | _: java.io.IOException => eof = true }
+          }
+          val all = initial ++ frames.toList
+          assert(eof, s"$label must close after GOAWAY; frames: ${describe(all)}")
+          assertEquals(
+            all.count(f => f.streamId == 1 && f.frameType == FrameHeaders),
+            1,
+            s"$label must emit no trailer HEADERS; frames: ${describe(all)}"
+          )
+          assert(
+            !all.exists(f => f.streamId == 1 && f.frameType == FrameRstStream),
+            s"$label must not send RST_STREAM on GOAWAY; frames: ${describe(all)}"
+          )
+        } else {
+          sendRequest(out, 3, address, path = "/fixed")
+          out.flush()
+          val rest = readFramesForStreams(in, out, Set(3))
+          val all = initial ++ rest
+          assertEquals(
+            all.count(f => f.streamId == 1 && f.frameType == FrameHeaders),
+            1,
+            s"$label must emit no trailer HEADERS; frames: ${describe(all)}"
+          )
+          assert(
+            !all.exists(f => f.streamId == 1 && f.frameType == FrameRstStream),
+            s"$label must not answer RST_STREAM with RST_STREAM; frames: ${describe(all)}"
+          )
+          assertEquals(streamStatus(rest, 3), Some("200"), s"$label frames: ${describe(rest)}")
+          assertEquals(dataText(rest, 3), "ok", s"$label connection must serve another stream")
+        }
+      }
+    }
+  }
+
+  test("peer RST_STREAM after DATA with a pending trailer producer prevents the trailer block and runs the finalizer") {
+    requireHostileMode()
+    pendingTrailerInterruption(goaway = false, "peer RST")
+  }
+
+  test("peer GOAWAY after DATA with a pending trailer producer closes without a trailer block and runs the finalizer") {
+    requireHostileMode()
+    pendingTrailerInterruption(goaway = true, "peer GOAWAY")
+  }
 }

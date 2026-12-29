@@ -4,7 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
 
 import org.ardaproject.eru.*
-import org.ardaproject.eru.http.{Bytes, ChunkStream, HttpError}
+import org.ardaproject.eru.http.{Bytes, ChunkStream, HttpError, TrailerLimits, Trailers}
 
 /** HTTP/2 client connection handler.
   *
@@ -767,16 +767,26 @@ final class H2ClientConnection private (
                 H2ErrorCode.ProtocolError
               )
             )
-          else if isEndStream then {
-            if sid == target.streamId then Eru.succeed(StreamStep.EndOfBody)
-            else completeBufferedResponse(sid).map(_ => StreamStep.Continue)
-          } else
+          else if !isEndStream then
             Eru.fail(
               H2Error.ProtocolViolation(
                 s"Trailer block on stream $sid without END_STREAM",
                 H2ErrorCode.ProtocolError
               )
             )
+          else
+            Trailers.validate(headerList, TrailerLimits.default) match {
+              case Left(violation) =>
+                Eru.fail(
+                  H2Error.ProtocolViolation(
+                    violation.message,
+                    H2ErrorCode.ProtocolError
+                  )
+                )
+              case Right(_) =>
+                if sid == target.streamId then Eru.succeed(StreamStep.EndOfBody)
+                else completeBufferedResponse(sid).map(_ => StreamStep.Continue)
+            }
       }
     }
   }

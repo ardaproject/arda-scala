@@ -199,6 +199,15 @@ object H2StreamingTestSupport {
       .assertSuccess
       .map { case (name, value, _) => name -> value }
 
+  def headersFramesForStream(frames: List[RawFrame], streamId: Int): List[RawFrame] =
+    frames.filter(f => f.streamId == streamId && f.frameType == FrameHeaders)
+
+  def trailerHeadersFrame(frames: List[RawFrame], streamId: Int): Option[RawFrame] =
+    headersFramesForStream(frames, streamId).lift(1)
+
+  def trailerFields(frames: List[RawFrame], streamId: Int): List[(String, String)] =
+    trailerHeadersFrame(frames, streamId).map(decodeHeaders).getOrElse(Nil)
+
   def dataBytes(frames: List[RawFrame], streamId: Int): Array[Byte] =
     frames
       .filter(f => f.streamId == streamId && f.frameType == FrameData)

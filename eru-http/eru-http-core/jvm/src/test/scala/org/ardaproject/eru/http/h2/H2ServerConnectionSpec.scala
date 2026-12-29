@@ -5,8 +5,9 @@ import munit.FunSuite
 import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
 
-import org.ardaproject.eru.EruRuntime
 import org.ardaproject.eru.http.TestHelpers.*
+import org.ardaproject.eru.http.{ChunkStream, TrailerLimits}
+import org.ardaproject.eru.{Eru, EruRuntime, Result}
 
 /** Tests for HTTP/2 server connection. */
 class H2ServerConnectionSpec extends FunSuite {
@@ -63,7 +64,7 @@ class H2ServerConnectionSpec extends FunSuite {
   }
 
   private def encodeHeaderBlock(headers: List[(String, String)]): Array[Byte] = {
-    val buffer = ByteBuffer.allocate(4096)
+    val buffer = ByteBuffer.allocate(65536)
     val _ = new HpackEncoder().encode(headers, buffer).assertSuccess
     buffer.flip()
     val block = new Array[Byte](buffer.remaining)
@@ -927,5 +928,280 @@ class H2ServerConnectionSpec extends FunSuite {
       s"expected GOAWAY(COMPRESSION_ERROR), got $written"
     )
     assert(!written.exists { case _: RstStreamFrame => true; case _ => false }, s"unexpected RST_STREAM: $written")
+  }
+
+  // ============================================================================
+  // Streaming response trailers
+  // ============================================================================
+
+  private def decodeWith(decoder: HpackDecoder, frame: HeadersFrame): List[(String, String)] =
+    decoder
+      .decode(ByteBuffer.wrap(frame.headerBlock))
+      .assertSuccess
+      .map { case (name, value, _) => (name, value) }
+
+  private def preparedStream(conn: H2ServerConnection, streamId: Int = 1): H2Stream = {
+    val stream = conn.connection.registerPeerStream(streamId).assertSuccess
+    stream.receiveHeaders(endStream = true).assertSuccess
+    stream
+  }
+
+  test("sendStreamingResponse with trailers writes DATA then trailer HEADERS with END_STREAM") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+    preparedStream(conn)
+
+    val result = conn
+      .sendStreamingResponse(
+        1,
+        200,
+        List(("content-type", "text/plain")),
+        ChunkStream.fromString("hello"),
+        contentLength = None,
+        trailers = Some(Eru.succeed(List("x-checksum" -> "abc", "x-trace" -> "1")))
+      )
+      .attempt
+      .unsafeRunSync()
+    result match {
+      case Result.Success(_) => ()
+      case Result.Failure(error) => fail(s"unexpected trailer write failure: $error")
+    }
+
+    val frames = parseFrames(channel.getWrittenData)
+    assertEquals(
+      frames.map(_.getClass.getSimpleName),
+      List("HeadersFrame", "DataFrame", "HeadersFrame")
+    )
+    val decoder = new HpackDecoder()
+
+    frames.head match {
+      case headers: HeadersFrame =>
+        assert(!headers.isEndStream, "initial response HEADERS must not set END_STREAM")
+        assert(headers.isEndHeaders)
+        assertEquals(decodeWith(decoder, headers).head, (":status", "200"))
+      case other => fail(s"expected initial HEADERS, got $other")
+    }
+    frames(1) match {
+      case data: DataFrame =>
+        assertEquals(new String(data.data, "UTF-8"), "hello")
+        assert(!data.isEndStream, "DATA before trailers must not set END_STREAM")
+      case other => fail(s"expected DATA, got $other")
+    }
+    frames(2) match {
+      case headers: HeadersFrame =>
+        assert(headers.isEndStream, "trailer HEADERS must carry END_STREAM")
+        assert(headers.isEndHeaders, "trailer HEADERS must carry END_HEADERS")
+        assertEquals(
+          decodeWith(decoder, headers),
+          List("x-checksum" -> "abc", "x-trace" -> "1")
+        )
+      case other => fail(s"expected trailer HEADERS, got $other")
+    }
+    assertEquals(conn.connection.streamCount.assertSuccess, 0, "completed trailer stream must be removed")
+  }
+
+  test("sendStreamingResponse trailers keep a maximum-size trailer section within peer maxFrameSize") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+    preparedStream(conn)
+    val value = "a" * (TrailerLimits.default.maxBytes - 32 - "x-big".length)
+
+    val result = conn
+      .sendStreamingResponse(
+        1,
+        200,
+        Nil,
+        ChunkStream.fromString("ok"),
+        contentLength = None,
+        trailers = Some(Eru.succeed(List("x-big" -> value)))
+      )
+      .attempt
+      .unsafeRunSync()
+    result match {
+      case Result.Success(_) => ()
+      case Result.Failure(error) => fail(s"unexpected trailer write failure: $error")
+    }
+
+    val frames = parseFrames(channel.getWrittenData)
+    assertEquals(frames.map(_.getClass.getSimpleName), List("HeadersFrame", "DataFrame", "HeadersFrame"))
+    val trailer = frames(2) match {
+      case headers: HeadersFrame => headers
+      case other => fail(s"expected trailer HEADERS, got $other")
+    }
+    assert(trailer.isEndStream, "trailer HEADERS must carry END_STREAM")
+    assert(trailer.isEndHeaders, "single-frame trailer block must carry END_HEADERS")
+    assert(
+      trailer.header.length <= H2Frame.DefaultMaxFrameSize,
+      s"trailer payload ${trailer.header.length} exceeds peer maxFrameSize ${H2Frame.DefaultMaxFrameSize}"
+    )
+    val decoder = new HpackDecoder()
+    frames.head match {
+      case headers: HeadersFrame =>
+        val _ = decoder.decode(ByteBuffer.wrap(headers.headerBlock)).assertSuccess
+      case other => fail(s"expected initial HEADERS, got $other")
+    }
+    assertEquals(decodeWith(decoder, trailer), List("x-big" -> value))
+    assertEquals(conn.connection.streamCount.assertSuccess, 0)
+  }
+
+  test("sendStreamingResponse rejects trailers with declared contentLength or Content-Length before headers") {
+    val cases: List[(String, (Option[Long], List[(String, String)]))] = List(
+      "declared contentLength" -> (Some(5L), Nil),
+      "explicit Content-Length header" -> (None, List(("Content-Length", "5")))
+    )
+
+    cases.foreach { case (label, (length, headers)) =>
+      val channel = new MockChannel()
+      val conn = H2ServerConnection(channel).assertSuccess
+      preparedStream(conn)
+      val pulls = new java.util.concurrent.atomic.AtomicInteger(0)
+      val trailerEvaluations = new java.util.concurrent.atomic.AtomicInteger(0)
+      val chunks = ChunkStream.eval(Eru.effectTotal {
+        pulls.incrementAndGet(): Unit
+        ChunkStream.fromString("hello")
+      })
+      val trailers = Eru.effectTotal {
+        trailerEvaluations.incrementAndGet(): Unit
+        List("x-trailer" -> "value")
+      }
+
+      val outcome = conn
+        .sendStreamingResponse(1, 200, headers, chunks, length, Some(trailers))
+        .attempt
+        .unsafeRunSync()
+      outcome match {
+        case Result.Failure(H2Error.StreamError(1, H2ErrorCode.ProtocolError, Some(message))) =>
+          assert(message.contains("contentLength = None"), s"$label message: $message")
+        case other => fail(s"$label: expected StreamError(PROTOCOL_ERROR), got $other")
+      }
+      assertEquals(channel.getWrittenData.length, 0, s"$label must not write header or DATA frames")
+      assertEquals(pulls.get(), 0, s"$label must not pull chunks")
+      assertEquals(trailerEvaluations.get(), 0, s"$label must not evaluate trailers")
+    }
+  }
+
+  test("sendStreamingResponse trailer producer failure sends one RST_STREAM(INTERNAL_ERROR) with no trailer block") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+    preparedStream(conn)
+
+    val outcome = conn
+      .sendStreamingResponse(
+        1,
+        200,
+        Nil,
+        ChunkStream.fromString("hello"),
+        contentLength = None,
+        trailers = Some(Eru.fail(H2Error.NetworkError("secret trailer failure", None)))
+      )
+      .attempt
+      .unsafeRunSync()
+    outcome match {
+      case Result.Failure(H2Error.StreamError(1, H2ErrorCode.InternalError, None)) => ()
+      case other => fail(s"expected message-free StreamError(INTERNAL_ERROR), got $other")
+    }
+
+    val frames = parseFrames(channel.getWrittenData)
+    assertEquals(frames.collect { case _: HeadersFrame => () }.length, 1, s"frames: $frames")
+    val rsts = frames.collect { case rst: RstStreamFrame => rst }
+    assertEquals(rsts.length, 1, s"expected one RST_STREAM; frames: $frames")
+    assertEquals(rsts.head.errorCode, H2ErrorCode.InternalError.value)
+    assertEquals(rsts.head.header.length, 4, "RST_STREAM must carry only the error code")
+    assertEquals(conn.connection.streamCount.assertSuccess, 0)
+  }
+
+  test("sendStreamingResponse rejects malformed generated trailers with one RST_STREAM(PROTOCOL_ERROR)") {
+    val cases = List(
+      "forbidden field" -> List("Content-Length" -> "5"),
+      "pseudo-header field" -> List(":path" -> "/evil"),
+      "invalid field name" -> List("X Bad" -> "value"),
+      "invalid field value" -> List("x-test" -> "bad\r\nvalue"),
+      "65 fields" -> (1 to 65).toList.map(i => s"x-t$i" -> "v"),
+      "over 8 KiB" -> List("x-big" -> ("a" * 8160))
+    )
+
+    cases.foreach { case (label, fields) =>
+      val channel = new MockChannel()
+      val conn = H2ServerConnection(channel).assertSuccess
+      preparedStream(conn)
+
+      val outcome = conn
+        .sendStreamingResponse(
+          1,
+          200,
+          Nil,
+          ChunkStream.fromString("hello"),
+          contentLength = None,
+          trailers = Some(Eru.succeed(fields))
+        )
+        .attempt
+        .unsafeRunSync()
+      outcome match {
+        case Result.Failure(H2Error.StreamError(1, H2ErrorCode.ProtocolError, Some(message))) =>
+          assert(message.nonEmpty, s"$label expected a violation reason")
+        case other => fail(s"$label: expected StreamError(PROTOCOL_ERROR), got $other")
+      }
+
+      val frames = parseFrames(channel.getWrittenData)
+      val headerCount = frames.collect { case _: HeadersFrame => () }.length
+      assertEquals(headerCount, 1, s"$label must emit no trailer HEADERS; frames: $frames")
+      val rsts = frames.collect { case rst: RstStreamFrame => rst }
+      assertEquals(rsts.length, 1, s"$label expected one RST_STREAM; frames: $frames")
+      assertEquals(rsts.head.errorCode, H2ErrorCode.ProtocolError.value, s"$label wrong RST code")
+      assertEquals(rsts.head.header.length, 4, s"$label RST_STREAM must carry only the error code")
+      assertEquals(conn.connection.streamCount.assertSuccess, 0, s"$label stream must be removed")
+    }
+  }
+
+  test("receiveRequest rejects forbidden, oversized, and 65-field trailers with RST_STREAM(PROTOCOL_ERROR)") {
+    val cases = List(
+      "forbidden field" -> List("Content-Length" -> "5"),
+      "invalid field name" -> List("X Bad" -> "v"),
+      "invalid field value" -> List("x-test" -> "bad\r\nvalue"),
+      "65 fields" -> (1 to 65).toList.map(i => s"x-t$i" -> "v"),
+      "over 8 KiB" -> List("x-big" -> ("a" * 8160))
+    )
+
+    cases.foreach { case (label, trailerFields) =>
+      val channel = new MockChannel()
+      val conn = H2ServerConnection(channel).assertSuccess
+      val trailer = encodeHeaderBlock(trailerFields)
+      val frames = requestPrefix() :+ H2FrameCodec.headersFrame(1, trailer, endStream = true, endHeaders = true)
+      channel.setReadData(encodeFrames(frames))
+
+      conn.receiveRequest().attempt.unsafeRunSync() match {
+        case Result.Failure(H2Error.StreamError(1, H2ErrorCode.ProtocolError, Some(message))) =>
+          assert(message.nonEmpty, s"$label expected a violation reason")
+        case other => fail(s"$label: expected StreamError(PROTOCOL_ERROR), got $other")
+      }
+      val written = parseFrames(channel.getWrittenData)
+      val rsts = written.collect { case rst: RstStreamFrame => rst }
+      assertEquals(rsts.length, 1, s"$label expected one RST_STREAM; frames: $written")
+      assertEquals(rsts.head.streamId, 1, label)
+      assertEquals(rsts.head.errorCode, H2ErrorCode.ProtocolError.value, label)
+      assert(!written.exists { case _: GoAwayFrame => true; case _ => false }, s"$label unexpected GOAWAY: $written")
+    }
+  }
+
+  test("receiveRequest accepts 64 trailer fields and an exact 8 KiB trailer section") {
+    val cases = List(
+      "64 fields" -> (1 to 64).toList.map(i => s"x-t$i" -> "v"),
+      "exact 8 KiB" -> List("x" -> ("a" * (TrailerLimits.default.maxBytes - 32 - 1)))
+    )
+
+    cases.foreach { case (label, trailerFields) =>
+      val channel = new MockChannel()
+      val conn = H2ServerConnection(channel).assertSuccess
+      val trailer = encodeHeaderBlock(trailerFields)
+      val frames = requestPrefix() :+ H2FrameCodec.headersFrame(1, trailer, endStream = true, endHeaders = true)
+      channel.setReadData(encodeFrames(frames))
+
+      val (streamId, _, body) = conn.receiveRequest().assertSuccess
+      assertEquals(streamId, 1, label)
+      assertEquals(body.map(bytes => new String(bytes, "UTF-8")), Some("body"), label)
+      val written = parseFrames(channel.getWrittenData)
+      assert(!written.exists { case _: RstStreamFrame => true; case _ => false }, s"$label unexpected RST: $written")
+      assert(!written.exists { case _: GoAwayFrame => true; case _ => false }, s"$label unexpected GOAWAY: $written")
+    }
   }
 }

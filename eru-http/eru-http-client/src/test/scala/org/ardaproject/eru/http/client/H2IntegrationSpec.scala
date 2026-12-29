@@ -2,14 +2,22 @@ package org.ardaproject.eru.http.client
 
 import munit.FunSuite
 
+import java.net.InetSocketAddress
+import java.nio.channels.SocketChannel
 import java.nio.file.Files
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import javax.net.ssl.{SSLContext, X509TrustManager}
 import scala.concurrent.duration.*
+import scala.util.Try
 
 import org.ardaproject.eru.*
 import org.ardaproject.eru.http.*
 import org.ardaproject.eru.http.TestHelpers.*
+import org.ardaproject.eru.http.h2.H2ClientConnection
 import org.ardaproject.eru.http.server.*
+import org.ardaproject.eru.prelude.*
 
 /** HTTP/2 client integration tests over the library's own TLS + ALPN server.
   *
@@ -564,6 +572,97 @@ class H2IntegrationSpec extends FunSuite {
     assertEquals(executed.status, StatusCode.Ok)
     assertEquals(executed.version, HttpVersion.HTTP_2_0)
     assert(executed.body.contains("\"url\""), executed.body)
+  }
+
+  private def trustAllContext: SSLContext = {
+    val trustAll = new X509TrustManager {
+      override def checkClientTrusted(chain: Array[X509Certificate], authType: String): Unit = ()
+      override def checkServerTrusted(chain: Array[X509Certificate], authType: String): Unit = ()
+      override def getAcceptedIssuers: Array[X509Certificate] = Array.empty
+    }
+    val ctx = SSLContext.getInstance("TLS")
+    // scalafix:off DisableSyntax.null
+    ctx.init(null, Array(trustAll), new SecureRandom())
+    // scalafix:on DisableSyntax.null
+    ctx
+  }
+
+  private def drainChunkStream(stream: ChunkStream): String = {
+    val builder = new StringBuilder
+    var current = stream
+    var done = false
+    while !done do {
+      current.pull.timeout(java.time.Duration.ofSeconds(5)).assertSuccess match {
+        case None => done = true
+        case Some((chunk, rest)) =>
+          builder.append(chunk.asString())
+          current = rest
+      }
+    }
+    builder.toString
+  }
+
+  test("HTTP/2 - Body.StreamWithTrailers completes with intact body, hidden trailers, and connection reuse") {
+    val handler: RequestHandler = req =>
+      if req.uri.path == "/trailers" then
+        Eru.succeed(
+          Response.ok(
+            Body.StreamWithTrailers(
+              Eru.succeed(ChunkStream.fromChunks(Chunk.fromString("hello "), Chunk.fromString("trailers"))),
+              None,
+              None,
+              Eru.succeed(List("x-checksum" -> "abc", "x-trace" -> "42"))
+            )
+          )
+        )
+      else Eru.succeed(Response.ok(Body.text("reused")))
+
+    val outcome = HttpServer
+      .scoped(serverConfig)(handler) { server =>
+        server.start.flatMap { address =>
+          Eru.effect {
+            val socket = SocketChannel.open(new InetSocketAddress(address.host, address.port))
+            try {
+              val channel = SSLSocketChannel.client(
+                socket,
+                trustAllContext,
+                address.host,
+                address.port,
+                verifyHostname = false,
+                alpnProtocols = SSLSocketChannel.Http2Protocols
+              )
+              channel.doHandshake()
+              assertEquals(channel.getApplicationProtocol, "h2", "TLS ALPN must negotiate h2")
+              val conn = H2ClientConnection.connect(channel).assertSuccess
+              val firstId = conn.sendRequest("GET", "/trailers", s"${address.host}:${address.port}").assertSuccess
+              val (firstHeaders, firstStream) = conn
+                .receiveResponseStreaming(firstId, 1024L * 1024L)
+                .timeout(java.time.Duration.ofSeconds(5))
+                .assertSuccess
+              assertEquals(firstHeaders.collectFirst { case (":status", value) => value }, Some("200"))
+              assert(
+                !firstHeaders.exists { case (name, _) => name == "x-checksum" || name == "x-trace" },
+                s"trailers must not be exposed as response headers: $firstHeaders"
+              )
+              val bodyText = drainChunkStream(
+                firstStream.getOrElse(fail(s"expected a streaming trailer body, headers: $firstHeaders"))
+              )
+              assertEquals(bodyText, "hello trailers")
+
+              val secondId = conn.sendRequest("GET", "/plain", s"${address.host}:${address.port}").assertSuccess
+              val (secondHeaders, secondBody) = conn
+                .receiveResponse(secondId, 1024L * 1024L)
+                .timeout(java.time.Duration.ofSeconds(5))
+                .assertSuccess
+              assertEquals(secondHeaders.collectFirst { case (":status", value) => value }, Some("200"))
+              assertEquals(new String(secondBody.getOrElse(Array.emptyByteArray), "UTF-8"), "reused")
+              channel.close()
+            } finally Try(socket.close()): Unit
+          }.mapError(e => HttpError.NetworkError(s"test: ${e.getMessage}", Some(e)))
+        }
+      }
+      .assertSuccess
+    assertEquals(outcome, ())
   }
 
   test("HTTP/2 - large request and response header blocks split across HEADERS and CONTINUATION") {

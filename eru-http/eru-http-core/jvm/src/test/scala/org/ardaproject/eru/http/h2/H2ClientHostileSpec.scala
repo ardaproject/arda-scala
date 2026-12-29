@@ -83,7 +83,7 @@ class H2ClientHostileSpec extends HostileTestBase {
 
   private def headerBlock(headers: List[(String, String)]): Array[Byte] = {
     val encoder = HpackEncoder()
-    val buffer = ByteBuffer.allocate(4096)
+    val buffer = ByteBuffer.allocate(65536)
     val _ = encoder.encode(headers, buffer).assertSuccess
     buffer.flip()
     val block = new Array[Byte](buffer.remaining)
@@ -416,6 +416,104 @@ class H2ClientHostileSpec extends HostileTestBase {
         case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
           assert(message.contains("Pseudo-header"), message)
         case other => fail(s"expected PROTOCOL_ERROR for a pseudo-header trailer, got $other")
+      }
+    }
+  }
+
+  test("a forbidden trailer field is rejected with PROTOCOL_ERROR on whole-body receive") {
+    requireHostileMode()
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "body".getBytes("UTF-8"), endStream = false)
+      wire.headers(1, headerBlock(List(("x-trailer", "v"), ("Content-Length", "5"))), endStream = true)
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+          assert(message.contains("forbidden"), message)
+        case other => fail(s"expected PROTOCOL_ERROR for a forbidden trailer field, got $other")
+      }
+    }
+  }
+
+  test("a 65-field trailer block is rejected with PROTOCOL_ERROR on whole-body receive") {
+    requireHostileMode()
+    val trailer = headerBlock((1 to 65).toList.map(i => s"x-t$i" -> "v"))
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "body".getBytes("UTF-8"), endStream = false)
+      wire.headers(1, trailer, endStream = true)
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+          assert(message.contains("64 fields"), message)
+        case other => fail(s"expected PROTOCOL_ERROR for a 65-field trailer block, got $other")
+      }
+    }
+  }
+
+  test("an over-8-KiB trailer block is rejected with PROTOCOL_ERROR on whole-body receive") {
+    requireHostileMode()
+    val trailer = headerBlock(List("x-big" -> ("a" * 8160)))
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "body".getBytes("UTF-8"), endStream = false)
+      wire.headers(1, trailer, endStream = true)
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+          assert(message.contains("8192 bytes"), message)
+        case other => fail(s"expected PROTOCOL_ERROR for an oversized trailer block, got $other")
+      }
+    }
+  }
+
+  test("a single-frame trailer block without END_STREAM is rejected with PROTOCOL_ERROR") {
+    requireHostileMode()
+    val trailer = headerBlock(List(("x-trailer", "value")))
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "body".getBytes("UTF-8"), endStream = false)
+      wire.headers(1, trailer, endStream = false, endHeaders = true)
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+          assert(message.contains("without END_STREAM"), message)
+        case other => fail(s"expected PROTOCOL_ERROR for a trailer without END_STREAM, got $other")
+      }
+    }
+  }
+
+  test("forbidden and oversized trailer fields are rejected on the streaming receive path") {
+    requireHostileMode()
+    val cases = List(
+      "forbidden" -> headerBlock(List(("Content-Length", "5"))),
+      "65 fields" -> headerBlock((1 to 65).toList.map(i => s"x-t$i" -> "v")),
+      "over 8 KiB" -> headerBlock(List("x-big" -> ("a" * 8160)))
+    )
+    cases.foreach { case (label, trailer) =>
+      withConnection() { wire =>
+        wire.headers(1, status200, endStream = false)
+        wire.data(1, "body".getBytes("UTF-8"), endStream = false)
+        wire.headers(1, trailer, endStream = true)
+      } { (conn, _) =>
+        val stream = receiveStreaming(conn, 1) match {
+          case Outcome.Ok((_, Some(value))) => value
+          case other => fail(s"$label: expected a live stream, got $other")
+        }
+        val rest = pull(stream) match {
+          case Outcome.Ok(Some((chunk, continuation))) =>
+            assertEquals(new String(chunk.bytes.toArray, "UTF-8"), "body")
+            continuation
+          case other => fail(s"$label: expected the body chunk, got $other")
+        }
+        pull(rest) match {
+          case Outcome.Http(HttpError.ProtocolError(message, _)) =>
+            assert(
+              message.contains("forbidden") || message.contains("64 fields") || message.contains("8192 bytes"),
+              s"$label: unexpected message $message"
+            )
+          case other => fail(s"$label: expected mapped ProtocolError, got $other")
+        }
       }
     }
   }

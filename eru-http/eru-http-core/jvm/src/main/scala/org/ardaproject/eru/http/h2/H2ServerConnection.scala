@@ -4,7 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
 
 import org.ardaproject.eru.*
-import org.ardaproject.eru.http.{ChunkStream, SSLSocketChannel}
+import org.ardaproject.eru.http.{ChunkStream, SSLSocketChannel, TrailerLimits, Trailers}
 
 import H2ServerConnection.PeerGoaway
 
@@ -883,7 +883,8 @@ final class H2ServerConnection private (
               completeBlock.flatMap { trailerBlock =>
                 val buffer = java.nio.ByteBuffer.wrap(trailerBlock)
                 connection.decodeHeaders(buffer).mapError(_.toH2Error).flatMap { decoded =>
-                  val hasPseudoHeader = decoded.exists { case (name, _, _) => name.startsWith(":") }
+                  val trailerFields = decoded.map { case (name, value, _) => (name, value) }
+                  val hasPseudoHeader = trailerFields.exists { case (name, _) => name.startsWith(":") }
                   if hasPseudoHeader then {
                     sendRstStreamOnly(streamId, H2ErrorCode.ProtocolError).flatMap { _ =>
                       Eru.fail(
@@ -891,22 +892,35 @@ final class H2ServerConnection private (
                       )
                     }
                   } else {
-                    connection
-                      .getStream(streamId)
-                      .flatMap {
-                        case Some(stream) => stream.receiveData(true).map(_ => ())
-                        case None => Eru.unit
-                      }
-                      .flatMap { _ =>
-                        val totalSize = chunks.map(_.length).sum
-                        val result = new Array[Byte](totalSize)
-                        var offset = 0
-                        chunks.foreach { chunk =>
-                          System.arraycopy(chunk, 0, result, offset, chunk.length)
-                          offset += chunk.length
+                    Trailers.validate(trailerFields, TrailerLimits.default) match {
+                      case Left(violation) =>
+                        sendRstStreamOnly(streamId, H2ErrorCode.ProtocolError).flatMap { _ =>
+                          Eru.fail(
+                            H2Error.StreamError(
+                              streamId,
+                              H2ErrorCode.ProtocolError,
+                              Some(violation.message)
+                            )
+                          )
                         }
-                        Eru.succeed(result)
-                      }
+                      case Right(_) =>
+                        connection
+                          .getStream(streamId)
+                          .flatMap {
+                            case Some(stream) => stream.receiveData(true).map(_ => ())
+                            case None => Eru.unit
+                          }
+                          .flatMap { _ =>
+                            val totalSize = chunks.map(_.length).sum
+                            val result = new Array[Byte](totalSize)
+                            var offset = 0
+                            chunks.foreach { chunk =>
+                              System.arraycopy(chunk, 0, result, offset, chunk.length)
+                              offset += chunk.length
+                            }
+                            Eru.succeed(result)
+                          }
+                    }
                   }
                 }
               }
@@ -1040,21 +1054,34 @@ final class H2ServerConnection private (
     status: Int,
     headers: List[(String, String)],
     chunks: ChunkStream,
-    contentLength: Option[Long] = None
+    contentLength: Option[Long] = None,
+    trailers: Option[Eru[H2Error, List[(String, String)]]] = None
   ): Eru[H2Error, Unit] = {
-    connection.getStream(streamId).flatMap {
-      case None =>
-        Eru.fail(H2Error.StreamError(streamId, H2ErrorCode.ProtocolError, Some(s"Unknown stream $streamId")))
-      case Some(stream) =>
-        stream.state.flatMap { streamState =>
-          if streamState.isClosed then {
-            connection.removeStream(streamId)
-          } else {
-            withStreamRemoval(streamId) {
-              sendStreamingResponseOnStream(stream, status, headers, chunks, contentLength)
+    val hasDeclaredContentLength = contentLength.isDefined ||
+      headers.exists { case (name, _) => name.equalsIgnoreCase("content-length") }
+    if trailers.isDefined && hasDeclaredContentLength then {
+      Eru.fail(
+        H2Error.StreamError(
+          streamId,
+          H2ErrorCode.ProtocolError,
+          Some("Response trailers require contentLength = None")
+        )
+      )
+    } else {
+      connection.getStream(streamId).flatMap {
+        case None =>
+          Eru.fail(H2Error.StreamError(streamId, H2ErrorCode.ProtocolError, Some(s"Unknown stream $streamId")))
+        case Some(stream) =>
+          stream.state.flatMap { streamState =>
+            if streamState.isClosed then {
+              connection.removeStream(streamId)
+            } else {
+              withStreamRemoval(streamId) {
+                sendStreamingResponseOnStream(stream, status, headers, chunks, contentLength, trailers)
+              }
             }
           }
-        }
+      }
     }
   }
 
@@ -1063,7 +1090,8 @@ final class H2ServerConnection private (
     status: Int,
     headers: List[(String, String)],
     chunks: ChunkStream,
-    contentLength: Option[Long]
+    contentLength: Option[Long],
+    trailers: Option[Eru[H2Error, List[(String, String)]]]
   ): Eru[H2Error, Unit] = {
     val streamId = stream.streamId
     buildResponseHeaderFrames(streamId, status, headers, endStream = false).flatMap { headerFrames =>
@@ -1083,13 +1111,17 @@ final class H2ServerConnection private (
 
                 case Result.Success(None) =>
                   checkStreamActive(stream).flatMap { _ =>
-                    contentLength match {
-                      case Some(expected) if totalSent == expected =>
-                        sendStreamingData(stream, Array.emptyByteArray, endStream = true)
-                      case Some(expected) =>
-                        failContentLength(streamId, expected, totalSent)
+                    trailers match {
+                      case Some(trailerEffect) => sendTrailerHeaders(stream, trailerEffect)
                       case None =>
-                        sendStreamingData(stream, Array.emptyByteArray, endStream = true)
+                        contentLength match {
+                          case Some(expected) if totalSent == expected =>
+                            sendStreamingData(stream, Array.emptyByteArray, endStream = true)
+                          case Some(expected) =>
+                            failContentLength(streamId, expected, totalSent)
+                          case None =>
+                            sendStreamingData(stream, Array.emptyByteArray, endStream = true)
+                        }
                     }
                   }
 
@@ -1126,6 +1158,73 @@ final class H2ServerConnection private (
       }
     }
   }
+
+  /** Evaluate, validate, and write the trailer HEADERS block after a clean chunk-stream end.
+    *
+    * Validation runs before any frame is built or written, so a malformed generated section emits
+    * no partial trailer block. A trailer producer failure sends `RST_STREAM(INTERNAL_ERROR)` with a
+    * message-free `StreamError`; an invalid or oversized section sends `RST_STREAM(PROTOCOL_ERROR)`
+    * carrying the shared violation reason. Peer reset and GOAWAY checks precede evaluation and
+    * writing, preserving the rule that a peer reset receives no RST reply.
+    */
+  private def sendTrailerHeaders(
+    stream: H2Stream,
+    trailerEffect: Eru[H2Error, List[(String, String)]]
+  ): Eru[H2Error, Unit] = {
+    val streamId = stream.streamId
+    trailerEffect.attempt.flatMap {
+      case Result.Failure(_) =>
+        checkStreamActive(stream).flatMap { _ =>
+          sendStreamingRstAndFail(
+            streamId,
+            H2ErrorCode.InternalError,
+            H2Error.StreamError(streamId, H2ErrorCode.InternalError, None)
+          )
+        }
+      case Result.Success(fields) =>
+        checkStreamActive(stream).flatMap { _ =>
+          Trailers.validate(fields, TrailerLimits.default) match {
+            case Left(violation) =>
+              checkStreamActive(stream).flatMap { _ =>
+                sendStreamingRstAndFail(
+                  streamId,
+                  H2ErrorCode.ProtocolError,
+                  H2Error.StreamError(
+                    streamId,
+                    H2ErrorCode.ProtocolError,
+                    Some(violation.message)
+                  )
+                )
+              }
+            case Right(validatedFields) =>
+              buildTrailerHeaderFrames(streamId, validatedFields).flatMap { trailerFrames =>
+                checkStreamActive(stream).flatMap { _ =>
+                  writeFrames(trailerFrames).flatMap { _ =>
+                    stream.sendHeaders(endStream = true).map(_ => ())
+                  }
+                }
+              }
+          }
+        }
+    }
+  }
+
+  /** Encode validated trailer fields and split the trailer block with END_STREAM on HEADERS and
+    * END_HEADERS on the final frame.
+    */
+  private def buildTrailerHeaderFrames(
+    streamId: Int,
+    trailerFields: List[(String, String)]
+  ): Eru[H2Error, List[H2ParsedFrame]] =
+    connection.peerSettings.flatMap { peerSettings =>
+      val headerBuffer = ByteBuffer.allocate(H2Frame.DefaultSettings.MaxHeaderListSize)
+      connection.encodeHeaders(trailerFields, headerBuffer).mapError(_.toH2Error).map { _ =>
+        headerBuffer.flip()
+        val trailerBlock = new Array[Byte](headerBuffer.remaining)
+        headerBuffer.get(trailerBlock)
+        H2FrameCodec.headersFrames(streamId, trailerBlock, peerSettings.maxFrameSize, endStream = true)
+      }
+    }
 
   /** Send one DATA payload, splitting at min(peer maxFrameSize, LocalDataFrameCap) and at available
     * flow-control credit while reserving both windows before each frame write.
