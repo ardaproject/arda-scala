@@ -35,7 +35,7 @@ environment forwarding, restart it with `sbt --client shutdown`.
 
 ## Layout
 
-The test tree contains 46 hostile-gated specs (8 core, 32 server, 6 client);
+The test tree contains 47 hostile-gated specs (9 core, 32 server, 6 client);
 `HostileTestBase` and the client raw-server helpers are support files, not
 gated specs.
 
@@ -49,6 +49,7 @@ eru-http-core/jvm/src/test/scala/org/ardaproject/eru/http/hostile/
   H2SettingsFloodSpec.scala          — CVE-2019-9515 validation
   H2StreamExhaustionSpec.scala       — HTTP/2 stream-count and per-stream memory bounds
   H2StreamingWriteHostileSpec.scala  — HTTP/2 streaming write path bounds and stream-state cleanup
+  SseParserHostileSpec.scala         — bounded SSE line and event limits under endless streams
 
 eru-http-core/jvm/src/test/scala/org/ardaproject/eru/http/h2/
   H2ClientHostileSpec.scala          — hostile-gated; malformed server frames against the client
@@ -121,6 +122,7 @@ skipped unless `HOSTILE=true` or `-Dhostile=true`.
 | H2SettingsFloodSpec | SETTINGS flood capped with GOAWAY(ENHANCE_YOUR_CALM); one legitimate SETTINGS update is accepted without GOAWAY. |
 | H2StreamExhaustionSpec | Streams beyond `maxConcurrentStreams` get RST_STREAM(REFUSED_STREAM); per-stream memory overhead is bounded under attack. |
 | H2StreamingWriteHostileSpec | Zero-window parked streaming writer pulls once, emits no DATA, stays within heap/thread/FD bounds, cancels cleanly with no RST_STREAM, and leaves zero stream state; 500 sequential completed streams retain no stream state and stay within heap/thread/FD bounds. |
+| SseParserHostileSpec | Endless `data:` lines without a blank line fail at `maxEventSize=262144` in `Replace` and `Strict` modes with pulls stopped at the limit and heap/thread/FD deltas bounded; oversized lines without a newline fail at `maxLineLength=65536`; an oversized event fails at `maxEventSize=16` with a bounded generator, per-pull and parse-effect Eru `ensure` finalizers run, and pulls stop at the failure. |
 | H2ClientHostileSpec | Raw TLS servers drive malformed server behavior at the client: DATA after END_STREAM, HEADERS on a closed stream, RST_STREAM mid-body, split/interleaved CONTINUATION, SETTINGS and PING floods, frame and header-list limits, GOAWAY mid-body and new streams, response trailers including split trailer CONTINUATION, interleaved and wrong-stream sequences, missing `END_STREAM`, pseudo-headers, and the header-list cap, illegal server SETTINGS, WINDOW_UPDATE edges, DATA padding misuse, and unknown frame types. |
 | H2ParserHardeningSpec | Malformed HPACK (invalid Huffman padding, EOS symbol, table-size updates, index 0, overflowing prefix) and framing errors (stream 0 frames, reserved bit, unsolicited SETTINGS ACK, ACK storm bound). |
 

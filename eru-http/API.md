@@ -155,14 +155,32 @@ trailers. `reset()` preserves unread bytes of the next response, clears line sta
 
 ### Server-sent events
 
-`ServerSentEvent.parseChunks(stream, onEvent, charset, decoding)` reads a `ChunkStream`
+`ServerSentEvent.parseChunks(stream, onEvent, charset, decoding, limits)` reads a `ChunkStream`
 incrementally. It pulls one chunk per step, decodes bytes with `charset` across chunk boundaries
 using `decoding` (`SseDecoding.Replace` by default, or `SseDecoding.Strict`), and invokes `onEvent`
 as soon as a blank line completes an event. Returning `false` stops immediately: later events in
 the current chunk are not delivered and no further chunk is pulled. Returning `true` continues to
 the end of the stream. The error channel is `ParseError | HttpError`: a `ChunkStream.pull` failure
-is returned unchanged as its original `HttpError`, while SSE syntax and strict decoding errors are
-`ParseError`.
+is returned unchanged as its original `HttpError`, while SSE syntax, size-limit, and strict
+decoding errors are `ParseError`.
+
+`SseParserLimits(maxLineLength, maxEventSize)` bounds the parser buffers, with defaults
+`SseParserLimits.default` (`maxLineLength = 64 * 1024`, `maxEventSize = 256 * 1024`). Both limits
+count decoded characters (UTF-16 code units, matching `String`). `maxLineLength` bounds the current
+line excluding its CR/LF terminator; a line of exactly `maxLineLength` characters succeeds and the
+next non-terminator character fails before appending. `maxEventSize` bounds the pending event data:
+the sum of `data` field value lengths plus one `\n` separator between consecutive `data` fields
+(the eventual `data` string length); exactly `maxEventSize` succeeds and a `data` value that would
+exceed it fails before appending. Event state resets after dispatch so events are bounded
+independently, and `event`, `id`, and `retry` values are bounded only by `maxLineLength`. The
+`limits` parameter is a trailing defaulted parameter on `parse`, `parseChunks`, and `parseStream`,
+not an `HttpClientConfig` field. Construction rejects zero or negative limits with
+`IllegalArgumentException`. A limit failure returns `ParseError("limits", reason, "WHATWG HTML
+§9.2.6")` with `reason` naming `maxLineLength=<limit>` or `maxEventSize=<limit>`, in both `Replace`
+and `Strict` modes. On a limit failure the parser stops feeding at that character, delivers no
+event after the violation, keeps events delivered before it, discards parser state, and pulls no
+further chunk; `parse` and `parseStream` return the `ParseError`, while an earlier `ChunkStream.pull`
+`HttpError` in `parseStream` is still returned unchanged.
 
 ```scala
 import org.ardaproject.eru._
@@ -206,7 +224,7 @@ rejects unpaired UTF-16 surrogates. SSE syntax errors are `ParseError` values ci
 §9.2.6`. A `ChunkStream.pull` failure is returned unchanged as its original `HttpError` after any
 events already delivered. The only remaining declared divergence from WHATWG EventSource is that
 `data`, `event`, `id`, and `retry` reset after each blank line instead of `id`/`retry` persisting
-across blocks. `parseStream(stream, charset, decoding)` remains available as the whole-stream
+across blocks. `parseStream(stream, charset, decoding, limits)` remains available as the whole-stream
 compatibility API that materializes chunks before parsing and uses the same `ParseError | HttpError`
 channel.
 
@@ -221,7 +239,8 @@ channel.
 | `HttpDate` | RFC 9110 date parsing and formatting. |
 | `Cookie` / `SameSite` | Opaque RFC 6265 cookie. `Cookie.of` validates every field; `parseSetCookie` and `parseCookie` are the wire parsers; extensions `name`, `value`, `domain`, `path`, `expires`, `maxAge`, `secure`, `httpOnly`, `sameSite`, `toSetCookieHeader`, `toCookieHeader`; validated `withName`, `withValue`, `withDomain`, `withPath`; total `withExpires`, `withMaxAge`, `withSecure`, `withHttpOnly`, `withSameSite`. |
 | `Multipart` / `Part` | RFC 7578 form data. `Part.formField`, `Part.file`, `Part.fileFromBytes`; `Multipart.formData`, `toBody`, `contentType`. |
-| `ServerSentEvent` | Event construction (`data`, `event`, `comment`), `parse`, `parseChunks`, `parseStream`, `toSSE`, `toChunkStream`, `commentStream`, and `SseDecoding` (`Replace`, `Strict`). `parseChunks(stream, onEvent, charset, decoding)` incrementally pulls one chunk at a time and invokes `onEvent` on each completed event; returning `false` stops immediately without pulling another chunk. Supports split frames and split multi-byte sequences, CRLF/LF/CR endings including split CRLF, WHATWG HTML §9.2.6 line and field rules (colonless fields, `id` NUL ignored, ASCII-digit-only `retry`, leading U+FEFF stripped, pending state discarded at EOF, dispatch only when the block contains at least one `data` field), and `Replace` or `Strict` decoding per `SseDecoding`. The error channel is `ParseError | HttpError`: pull failures are returned unchanged as their original `HttpError`, and syntax or strict decode errors are `ParseError` citing `WHATWG HTML §9.2.6` or `WHATWG Encoding Standard UTF-8 decode`. Per-block reset of `data`, `event`, `id`, and `retry` is the only declared divergence from WHATWG EventSource. `parseStream` remains the whole-stream compatibility API. |
+| `ServerSentEvent` | Event construction (`data`, `event`, `comment`), `parse`, `parseChunks`, `parseStream`, `toSSE`, `toChunkStream`, `commentStream`, `SseDecoding` (`Replace`, `Strict`), and `SseParserLimits`. `parseChunks(stream, onEvent, charset, decoding, limits)` incrementally pulls one chunk at a time and invokes `onEvent` on each completed event; returning `false` stops immediately without pulling another chunk. Supports split frames and split multi-byte sequences, CRLF/LF/CR endings including split CRLF, WHATWG HTML §9.2.6 line and field rules (colonless fields, `id` NUL ignored, ASCII-digit-only `retry`, leading U+FEFF stripped, pending state discarded at EOF, dispatch only when the block contains at least one `data` field), and `Replace` or `Strict` decoding per `SseDecoding`. `SseParserLimits` bounds buffered characters: `maxLineLength` defaults to 64 KiB characters (excluding CR/LF) and `maxEventSize` defaults to 256 KiB characters (pending `data` length including `\n` separators), both positive and counted in decoded UTF-16 code units; a violation fails before appending with `ParseError("limits", reason, "WHATWG HTML §9.2.6")` naming the limit and configured value, clears parser state, delivers no later event, and pulls no further chunk in `parseChunks`. The error channel is `ParseError | HttpError`: pull failures are returned unchanged as their original `HttpError`, and syntax, limit, or strict decode errors are `ParseError` citing `WHATWG HTML §9.2.6` or `WHATWG Encoding Standard UTF-8 decode`. Per-block reset of `data`, `event`, `id`, and `retry` is the only declared divergence from WHATWG EventSource. `parseStream` remains the whole-stream compatibility API. |
+| `SseParserLimits` | `maxLineLength` (default `64 * 1024`) and `maxEventSize` (default `256 * 1024`) characters for the SSE parser; `SseParserLimits.default` returns the defaults. Both values must be positive (zero or negative throws `IllegalArgumentException`). Passed as the trailing defaulted `limits` parameter of `ServerSentEvent.parse`, `parseChunks`, and `parseStream`; not an `HttpClientConfig` field. |
 | `TlsConfig` / `TlsVersion` | TLS settings: `default`, `insecure`, `tls13Only`, `disabled`; versions `TLSv1_2`, `TLSv1_3`. |
 | `Port` | Opaque 1–65535. `Port.HTTP`, `HTTPS`; `apply(Int)` validates. |
 | `HttpError` | The shared error enum: `InvalidRequest`, `InvalidResponse`, `InvalidUri`, `InvalidMethod`, `InvalidStatusCode`, `InvalidMediaType`, `InvalidCookie`, `BodyEncodeError`, `BodyDecodeError`, `NetworkError`, `TimeoutError`, `ConnectionError`, `ProtocolError`, `PayloadTooLarge`, `UnsupportedContentEncoding(coding: String)`. |

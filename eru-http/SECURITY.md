@@ -108,6 +108,25 @@ does not decode.
 
 ---
 
+## Server-sent events parsing
+
+| Defense | Status | Config | Defended by | RFC / CVE |
+|---|---|---|---|---|
+| Bounded SSE line and event buffers | Enforced | `SseParserLimits.maxLineLength` (default 64 KiB characters, excluding the CR/LF terminator); `SseParserLimits.maxEventSize` (default 256 KiB characters, pending event `data` length including one `\n` separator between consecutive `data` fields) | `ServerSentEventSpec`, `ServerSentEventStreamSpec`, `SseParserLimitsSpec`, `SseParserHostileSpec` | WHATWG HTML §9.2.6; memory-exhaustion class |
+
+`SseParserLimits` is a parameter on `ServerSentEvent.parse`, `parseChunks`, and `parseStream`
+(trailing defaulted parameter after `decoding`, default `SseParserLimits.default`), not an
+`HttpClientConfig` field; no production caller invokes these parsers today. Both limits count
+decoded characters (UTF-16 code units, matching `String`). A line of exactly `maxLineLength`
+characters and an event of exactly `maxEventSize` characters succeed; the next character or `data`
+value fails before appending with `ParseError("limits", reason, "WHATWG HTML §9.2.6")` whose reason
+names the limit and configured value, in both `SseDecoding.Replace` and `SseDecoding.Strict` modes.
+On failure the parser discards its buffers, delivers no later event, and `parseChunks` pulls no
+further chunk while keeping events delivered earlier. Construction rejects zero or negative limits
+with `IllegalArgumentException`.
+
+---
+
 ## HTTP/2 specifics
 
 | Defense | Status | Config | Defended by | RFC / CVE |
