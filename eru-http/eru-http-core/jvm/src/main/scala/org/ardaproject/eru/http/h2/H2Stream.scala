@@ -23,8 +23,8 @@ final class H2Stream private (
   private val stateRef: Ref[H2StreamState],
   private val sendWindowRef: Ref[Int],
   private val receiveWindowRef: Ref[Int],
-  private val windowAvailableSemaphore: Semaphore
-) {
+  private val windowWaitersRef: Ref[List[Promise[Nothing, Unit]]]
+)(using private val eruRuntime: EruRuntime) {
 
   /** Current stream state. */
   def state: Eru[Nothing, H2StreamState] = stateRef.get
@@ -176,7 +176,7 @@ final class H2Stream private (
     *   Eru effect that always succeeds (RST_STREAM can be sent/received in any state)
     */
   def reset(): Eru[H2Error, H2StreamState] = {
-    stateRef.set(H2StreamState.Closed).map(_ => H2StreamState.Closed)
+    stateRef.set(H2StreamState.Closed).flatMap(_ => wakeAllWindowWaiters).map(_ => H2StreamState.Closed)
   }
 
   /** Consume from the send window (when sending DATA).
@@ -202,8 +202,7 @@ final class H2Stream private (
 
   /** Replenish the send window (when receiving WINDOW_UPDATE or SETTINGS change).
     *
-    * When the window transitions from ≤0 to >0, releases the windowAvailableSemaphore to wake up
-    * any waiting senders.
+    * When the new window is >0, wakes every registered window waiter.
     *
     * @param increment
     *   window size increment (can be negative for SETTINGS changes)
@@ -227,28 +226,66 @@ final class H2Stream private (
         (newWindow.toInt, Right((current, newWindow.toInt)))
       }
     }.flatMap {
-      case Right((oldWindow, newWindow)) =>
-        val shouldSignal = oldWindow <= 0 && newWindow > 0
-        if shouldSignal then {
-          windowAvailableSemaphore.release.eru.map(_ => newWindow)
-        } else {
-          Eru.succeed(newWindow)
-        }
+      case Right((_, newWindow)) =>
+        if newWindow > 0 then wakeAllWindowWaiters.map(_ => newWindow)
+        else Eru.succeed(newWindow)
       case Left((_, error)) => Eru.fail(error)
     }
   }
 
-  /** Wait until the send window becomes available (>0).
+  /** Wait until the send window becomes available (>0) or the stream is closed.
     *
-    * This suspends the current fiber until replenishSendWindow signals that the window has
-    * transitioned from ≤0 to >0.
+    * Returns immediately when the send window is positive or the stream state is Closed. Otherwise
+    * registers a waiter and re-checks after registration so a concurrent wakeup is not lost.
     *
     * @return
-    *   Suspending effect that completes when window is available
+    *   Suspending effect that completes when window is available or stream is closed
     */
-  def waitForWindowAvailable: Suspending[Nothing, Unit] = {
-    windowAvailableSemaphore.acquire
-  }
+  def waitForWindowAvailable: Suspending[Nothing, Unit] = new Suspending({
+    sendWindowRef.get.flatMap { window =>
+      stateRef.get.flatMap { state =>
+        if window > 0 || state == H2StreamState.Closed then Eru.unit
+        else {
+          Promise.make[Nothing, Unit](using eruRuntime).flatMap { promise =>
+            windowWaitersRef.update(promise :: _).flatMap { _ =>
+              sendWindowRef.get.flatMap { latestWindow =>
+                stateRef.get.flatMap { latestState =>
+                  if latestWindow > 0 || latestState == H2StreamState.Closed then {
+                    promise
+                      .succeed(())
+                      .eru
+                      .flatMap(_ => windowWaitersRef.update(_.filterNot(_ eq promise)))
+                      .map(_ => ())
+                  } else {
+                    promise.await.eru
+                      .flatMap(_ => windowWaitersRef.update(_.filterNot(_ eq promise)))
+                      .map(_ => ())
+                      .ensure(windowWaitersRef.update(_.filterNot(_ eq promise)).map(_ => ()))
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  })
+
+  /** Register an additional waiter completed by window replenishment, reset, or GOAWAY wakeups. */
+  private[h2] def addWindowWaiter(promise: Promise[Nothing, Unit]): Eru[Nothing, Unit] =
+    windowWaitersRef.update(promise :: _).map(_ => ())
+
+  /** Remove a previously registered waiter. Safe when the waiter list was already drained. */
+  private[h2] def removeWindowWaiter(promise: Promise[Nothing, Unit]): Eru[Nothing, Unit] =
+    windowWaitersRef.update(_.filterNot(_ eq promise)).map(_ => ())
+
+  /** Wake all registered waiters without changing stream state. Called on connection GOAWAY. */
+  private[h2] def wakeWindowWaiters: Eru[Nothing, Unit] = wakeAllWindowWaiters
+
+  private def wakeAllWindowWaiters: Eru[Nothing, Unit] =
+    windowWaitersRef.modify(waiters => (Nil, waiters)).flatMap { waiters =>
+      Eru.foreach(waiters)(promise => promise.succeed(()).eru).map(_ => ())
+    }
 
   /** Consume from the receive window (when receiving DATA).
     *
@@ -390,7 +427,7 @@ object H2Stream {
 
   /** Create a new stream in idle state.
     *
-    * The window semaphore starts at 0, so waiters block until the window becomes available.
+    * The window waiter list starts empty; waiters park only when the send window is not positive.
     *
     * @param streamId
     *   the stream identifier
@@ -407,8 +444,8 @@ object H2Stream {
       stateRef <- Ref.make(H2StreamState.Idle)
       sendWindowRef <- Ref.make(initialWindowSize)
       receiveWindowRef <- Ref.make(initialWindowSize)
-      windowSemaphore <- Semaphore.make(0)
-    } yield new H2Stream(streamId, stateRef, sendWindowRef, receiveWindowRef, windowSemaphore)
+      windowWaiters <- Ref.make(List.empty[Promise[Nothing, Unit]])
+    } yield new H2Stream(streamId, stateRef, sendWindowRef, receiveWindowRef, windowWaiters)
   }
 
   /** Create a stream reserved by local PUSH_PROMISE. */
@@ -419,8 +456,8 @@ object H2Stream {
       stateRef <- Ref.make(H2StreamState.ReservedLocal)
       sendWindowRef <- Ref.make(initialWindowSize)
       receiveWindowRef <- Ref.make(initialWindowSize)
-      windowSemaphore <- Semaphore.make(0)
-    } yield new H2Stream(streamId, stateRef, sendWindowRef, receiveWindowRef, windowSemaphore)
+      windowWaiters <- Ref.make(List.empty[Promise[Nothing, Unit]])
+    } yield new H2Stream(streamId, stateRef, sendWindowRef, receiveWindowRef, windowWaiters)
   }
 
   /** Create a stream reserved by remote PUSH_PROMISE. */
@@ -431,7 +468,7 @@ object H2Stream {
       stateRef <- Ref.make(H2StreamState.ReservedRemote)
       sendWindowRef <- Ref.make(initialWindowSize)
       receiveWindowRef <- Ref.make(initialWindowSize)
-      windowSemaphore <- Semaphore.make(0)
-    } yield new H2Stream(streamId, stateRef, sendWindowRef, receiveWindowRef, windowSemaphore)
+      windowWaiters <- Ref.make(List.empty[Promise[Nothing, Unit]])
+    } yield new H2Stream(streamId, stateRef, sendWindowRef, receiveWindowRef, windowWaiters)
   }
 }

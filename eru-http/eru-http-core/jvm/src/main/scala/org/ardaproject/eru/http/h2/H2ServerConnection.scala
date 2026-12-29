@@ -4,7 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
 
 import org.ardaproject.eru.*
-import org.ardaproject.eru.http.SSLSocketChannel
+import org.ardaproject.eru.http.{ChunkStream, SSLSocketChannel}
 
 import H2ServerConnection.PeerGoaway
 
@@ -34,7 +34,8 @@ final class H2ServerConnection private (
   channel: WritableByteChannel & ReadableByteChannel,
   val connection: H2Connection,
   private val runtime: EruRuntime,
-  private val maxRequestSize: Long
+  private val maxRequestSize: Long,
+  private val writeLock: Semaphore
 ) {
 
   /** Read buffer for incoming frames (large enough for max frame + header). */
@@ -192,26 +193,53 @@ final class H2ServerConnection private (
     *   Eru effect that succeeds if SETTINGS was sent
     */
   def sendConnectionPreface(): Eru[H2Error, Unit] = {
-    Eru.effect {
-      val settingsEntries = connection.localSettings.toEntries()
-      val settingsFrame = H2FrameCodec.settingsFrame(settingsEntries)
-      val encoded = H2FrameCodec.encode(settingsFrame)
-      while encoded.hasRemaining do {
-        channel.write(encoded): Unit
-      }
-    }.mapError(e => H2Error.NetworkError(s"Failed to send connection preface: ${e.getMessage}", Some(e)))
+    val settingsEntries = connection.localSettings.toEntries()
+    val settingsFrame = H2FrameCodec.settingsFrame(settingsEntries)
+    writeFrameWithContext(settingsFrame, "Failed to send connection preface")
   }
 
   /** Send SETTINGS ACK frame. */
   private def sendSettingsAck(): Eru[H2Error, Unit] = {
-    Eru.effect {
-      val ackFrame = H2FrameCodec.settingsAckFrame()
-      val encoded = H2FrameCodec.encode(ackFrame)
-      while encoded.hasRemaining do {
-        channel.write(encoded): Unit
-      }
-    }.mapError(e => H2Error.NetworkError(s"Failed to send SETTINGS ACK: ${e.getMessage}", Some(e)))
+    writeFrameWithContext(H2FrameCodec.settingsAckFrame(), "Failed to send SETTINGS ACK")
   }
+
+  /** Write an encoded frame while holding the connection write lock. Never call this while waiting
+    * for flow-control credit, pulling chunks, or sleeping.
+    */
+  private def writeFrameWithContext(frame: H2ParsedFrame, context: String): Eru[H2Error, Unit] = {
+    withWriteLock(
+      Eru.effect {
+        val encoded = H2FrameCodec.encode(frame)
+        while encoded.hasRemaining do {
+          channel.write(encoded): Unit
+        }
+      }.mapError(e => H2Error.NetworkError(s"$context: ${e.getMessage}", Some(e)))
+    )
+  }
+
+  /** Acquire the connection write lock, run the write effect, and release the lock immediately on
+    * typed success or failure. Finalizers registered with `ensure` can defer to fiber completion in
+    * Eru, so release is explicit to keep one-frame critical sections short.
+    */
+  private def withWriteLock[A](effect: => Eru[H2Error, A]): Eru[H2Error, A] =
+    writeLock.acquire.eru.flatMap { _ =>
+      effect.attempt.flatMap {
+        case Result.Success(value) =>
+          writeLock.release.eru.map(_ => value)
+        case Result.Failure(error) =>
+          writeLock.release.eru.flatMap(_ => Eru.fail(error))
+      }
+    }
+
+  /** Run an operation on `streamId` and remove the stream immediately on typed success or failure,
+    * with `ensure` covering interruption and defects.
+    */
+  private def withStreamRemoval[A](streamId: Int)(effect: => Eru[H2Error, A]): Eru[H2Error, A] =
+    effect.attempt.flatMap {
+      case Result.Success(value) => connection.removeStream(streamId).map(_ => value)
+      case Result.Failure(error) => connection.removeStream(streamId).flatMap(_ => Eru.fail(error))
+    }
+      .ensure(connection.removeStream(streamId))
 
   /** Read a single frame from the connection.
     *
@@ -238,23 +266,20 @@ final class H2ServerConnection private (
     */
   private def sendGoaway(errorCode: H2ErrorCode): Eru[H2Error, Unit] = {
     connection.initiateGoaway().flatMap { lastStreamId =>
-      Eru.effect {
-        val goawayFrame = H2FrameCodec.goAwayFrame(lastStreamId, errorCode, Array.emptyByteArray)
-        val encoded = H2FrameCodec.encode(goawayFrame)
-        while encoded.hasRemaining do {
-          channel.write(encoded): Unit
-        }
-        channel match {
-          case socketChannel: java.nio.channels.SocketChannel =>
-            try {
-              socketChannel.socket().shutdownOutput()
-            } catch {
-              case _: Exception => ()
-            }
-          case _ => ()
-        }
+      val goawayFrame = H2FrameCodec.goAwayFrame(lastStreamId, errorCode, Array.emptyByteArray)
+      writeFrameWithContext(goawayFrame, "Failed to send GOAWAY").flatMap { _ =>
+        Eru.effect {
+          channel match {
+            case socketChannel: java.nio.channels.SocketChannel =>
+              try {
+                socketChannel.socket().shutdownOutput()
+              } catch {
+                case _: Exception => ()
+              }
+            case _ => ()
+          }
+        }.mapError(e => H2Error.NetworkError(s"Failed to send GOAWAY: ${e.getMessage}", Some(e)))
       }
-        .mapError(e => H2Error.NetworkError(s"Failed to send GOAWAY: ${e.getMessage}", Some(e)))
         .flatMap(_ => runtime.sleep(java.time.Duration.ofMillis(50)))
         .recoverWith(_ => Eru.unit)
     }
@@ -339,28 +364,24 @@ final class H2ServerConnection private (
     * @return
     *   Eru effect that succeeds if the frame was written
     */
-  def writeFrame(frame: H2ParsedFrame): Eru[H2Error, Unit] = {
-    Eru.effect {
-      val encoded = H2FrameCodec.encode(frame)
-      while encoded.hasRemaining do {
-        channel.write(encoded): Unit
-      }
-    }.mapError(e => H2Error.NetworkError(s"Failed to write frame: ${e.getMessage}", Some(e)))
-  }
+  def writeFrame(frame: H2ParsedFrame): Eru[H2Error, Unit] =
+    writeFrameWithContext(frame, "Failed to write frame")
 
-  /** Write a frame sequence inside one effect so another fiber cannot interleave frames between
-    * HEADERS and its CONTINUATION frames (RFC 9113 Section 6.10).
+  /** Write a frame sequence while holding the connection write lock for the whole block so another
+    * fiber cannot interleave frames between HEADERS and its CONTINUATION frames (RFC 9113 Section
+    * 6.10).
     */
-  private def writeFrames(frames: List[H2ParsedFrame]): Eru[H2Error, Unit] = {
-    Eru.effect {
-      frames.foreach { frame =>
-        val encoded = H2FrameCodec.encode(frame)
-        while encoded.hasRemaining do {
-          channel.write(encoded): Unit
+  private def writeFrames(frames: List[H2ParsedFrame]): Eru[H2Error, Unit] =
+    withWriteLock(
+      Eru.effect {
+        frames.foreach { frame =>
+          val encoded = H2FrameCodec.encode(frame)
+          while encoded.hasRemaining do {
+            channel.write(encoded): Unit
+          }
         }
-      }
-    }.mapError(e => H2Error.NetworkError(s"Failed to write frames: ${e.getMessage}", Some(e)))
-  }
+      }.mapError(e => H2Error.NetworkError(s"Failed to write frames: ${e.getMessage}", Some(e)))
+    )
 
   /** Receive a request from a client.
     *
@@ -454,7 +475,10 @@ final class H2ServerConnection private (
               case Some(_) =>
                 applyPeerReset(rst.streamId).map(_ => None)
               case None =>
-                sendGoawayAndFail(H2ErrorCode.ProtocolError, s"RST_STREAM on idle stream ${rst.streamId}")
+                isClosedPeerStream(rst.streamId).flatMap { closed =>
+                  if closed then Eru.succeed(None)
+                  else sendGoawayAndFail(H2ErrorCode.ProtocolError, s"RST_STREAM on idle stream ${rst.streamId}")
+                }
             }
           }
 
@@ -508,11 +532,11 @@ final class H2ServerConnection private (
           }
       }
     } else {
-      if windowUpdate.windowSizeIncrement == 0 then {
-        sendRstStreamOnly(windowUpdate.streamId, H2ErrorCode.ProtocolError)
-      } else {
-        connection.getStream(windowUpdate.streamId).flatMap {
-          case Some(stream) =>
+      connection.getStream(windowUpdate.streamId).flatMap {
+        case Some(stream) =>
+          if windowUpdate.windowSizeIncrement == 0 then {
+            sendRstStreamOnly(windowUpdate.streamId, H2ErrorCode.ProtocolError)
+          } else {
             stream.state.flatMap { streamState =>
               if streamState.isClosed then {
                 Eru.unit
@@ -525,12 +549,29 @@ final class H2ServerConnection private (
                   }
               }
             }
-          case None =>
-            sendGoawayAndFail(H2ErrorCode.ProtocolError, s"WINDOW_UPDATE on idle stream ${windowUpdate.streamId}")
-        }
+          }
+        case None =>
+          isClosedPeerStream(windowUpdate.streamId).flatMap { closed =>
+            if closed then {
+              Eru.unit
+            } else if windowUpdate.windowSizeIncrement == 0 then {
+              sendRstStreamOnly(windowUpdate.streamId, H2ErrorCode.ProtocolError)
+            } else {
+              sendGoawayAndFail(H2ErrorCode.ProtocolError, s"WINDOW_UPDATE on idle stream ${windowUpdate.streamId}")
+            }
+          }
       }
     }
   }
+
+  /** True when a missing stream is a peer-initiated (odd on the server) stream that was already
+    * registered and is therefore closed (RFC 9113 Section 5.1: ignore late WINDOW_UPDATE and
+    * RST_STREAM for closed streams).
+    */
+  private def isClosedPeerStream(streamId: Int): Eru[Nothing, Boolean] =
+    connection.lastPeerStreamId.map { lastPeerId =>
+      streamId > 0 && (streamId % 2 == 1) && streamId <= lastPeerId
+    }
 
   /** Decode header block and finish header reception. */
   private def decodeAndFinishHeaders(
@@ -617,16 +658,22 @@ final class H2ServerConnection private (
     validate(headers, State(0, 0, 0, 0, false)).left.toOption
   }
 
+  /** Reset a stream if present and remove it from connection state. */
+  private def resetAndRemoveStream(streamId: Int): Eru[Nothing, Unit] = {
+    connection
+      .getStream(streamId)
+      .flatMap {
+        case Some(stream) => stream.reset().attempt.map(_ => ())
+        case None => Eru.unit
+      }
+      .flatMap(_ => connection.removeStream(streamId))
+  }
+
   /** Send RST_STREAM and return a stream error. */
   private def sendRstStreamAndFail(streamId: Int, errorCode: H2ErrorCode, message: String): Eru[H2Error, Nothing] = {
     val rstFrame = H2FrameCodec.rstStreamFrame(streamId, errorCode)
     writeFrame(rstFrame).flatMap { _ =>
-      connection
-        .getStream(streamId)
-        .flatMap {
-          case Some(stream) => stream.reset().map(_ => ())
-          case None => Eru.unit
-        }
+      resetAndRemoveStream(streamId)
         .flatMap(_ => Eru.fail(H2Error.StreamError(streamId, errorCode, Some(message))))
     }
   }
@@ -634,12 +681,7 @@ final class H2ServerConnection private (
   /** Send RST_STREAM without failing (for recoverable stream errors). */
   private def sendRstStreamOnly(streamId: Int, errorCode: H2ErrorCode): Eru[H2Error, Unit] = {
     val rstFrame = H2FrameCodec.rstStreamFrame(streamId, errorCode)
-    writeFrame(rstFrame).flatMap { _ =>
-      connection.getStream(streamId).flatMap {
-        case Some(stream) => stream.reset().map(_ => ())
-        case None => Eru.unit
-      }
-    }
+    writeFrame(rstFrame).flatMap(_ => resetAndRemoveStream(streamId))
   }
 
   /** Read CONTINUATION frames until END_HEADERS is set.
@@ -920,6 +962,27 @@ final class H2ServerConnection private (
     * sendChunks' yield-and-recheck picks up window changes from SETTINGS processed by the main
     * loop.
     */
+  /** Build the HEADERS/CONTINUATION frames for a response using `:status` first and filtered caller
+    * headers.
+    */
+  private def buildResponseHeaderFrames(
+    streamId: Int,
+    status: Int,
+    headers: List[(String, String)],
+    endStream: Boolean
+  ): Eru[H2Error, List[H2ParsedFrame]] = {
+    val allHeaders = List((":status", status.toString)) ++ filterResponseHeaders(headers)
+    connection.peerSettings.flatMap { peerSettings =>
+      val headerBuffer = ByteBuffer.allocate(H2Frame.DefaultSettings.MaxHeaderListSize)
+      connection.encodeHeaders(allHeaders, headerBuffer).mapError(_.toH2Error).map { _ =>
+        headerBuffer.flip()
+        val headerBlock = new Array[Byte](headerBuffer.remaining)
+        headerBuffer.get(headerBlock)
+        H2FrameCodec.headersFrames(streamId, headerBlock, peerSettings.maxFrameSize, endStream)
+      }
+    }
+  }
+
   def sendResponse(
     streamId: Int,
     status: Int,
@@ -933,23 +996,11 @@ final class H2ServerConnection private (
       case Some(stream) =>
         stream.state.flatMap { streamState =>
           if streamState.isClosed then {
-            Eru.unit
+            connection.removeStream(streamId)
           } else {
-            val pseudoHeaders = List((":status", status.toString))
-            val allHeaders = pseudoHeaders ++ filterResponseHeaders(headers)
-
-            connection.peerSettings.flatMap { peerSettings =>
-              val headerBuffer = ByteBuffer.allocate(H2Frame.DefaultSettings.MaxHeaderListSize)
-
-              connection.encodeHeaders(allHeaders, headerBuffer).mapError(_.toH2Error).flatMap { _ =>
-                headerBuffer.flip()
-                val headerBlock = new Array[Byte](headerBuffer.remaining)
-                headerBuffer.get(headerBlock)
-
-                val endStream = body.isEmpty || body.exists(_.isEmpty)
-                val headerFrames =
-                  H2FrameCodec.headersFrames(streamId, headerBlock, peerSettings.maxFrameSize, endStream)
-
+            val endStream = body.isEmpty || body.exists(_.isEmpty)
+            withStreamRemoval(streamId) {
+              buildResponseHeaderFrames(streamId, status, headers, endStream).flatMap { headerFrames =>
                 writeFrames(headerFrames).flatMap { _ =>
                   stream.sendHeaders(endStream).flatMap { _ =>
                     body match {
@@ -966,6 +1017,271 @@ final class H2ServerConnection private (
         }
     }
   }
+
+  /** Streaming response on one stream: HEADERS without END_STREAM followed by pull-driven DATA.
+    *
+    * `contentLength = Some(len)` enforces that the stream supplies exactly `len` DATA octets; a
+    * crossing chunk or a clean end before `len` sends RST_STREAM(PROTOCOL_ERROR) and fails with a
+    * counts-only StreamError. `contentLength = None` sends each non-empty chunk immediately and
+    * terminates with an empty DATA frame carrying END_STREAM. A chunk-stream pull failure after
+    * HEADERS maps to one RST_STREAM(INTERNAL_ERROR) and a StreamError with no message; exception
+    * text is not placed in frames, errors, or logs.
+    *
+    * The stream is removed from connection state on every terminal path through `ensure`.
+    */
+  def sendStreamingResponse(
+    streamId: Int,
+    status: Int,
+    headers: List[(String, String)],
+    chunks: ChunkStream,
+    contentLength: Option[Long] = None
+  ): Eru[H2Error, Unit] = {
+    connection.getStream(streamId).flatMap {
+      case None =>
+        Eru.fail(H2Error.StreamError(streamId, H2ErrorCode.ProtocolError, Some(s"Unknown stream $streamId")))
+      case Some(stream) =>
+        stream.state.flatMap { streamState =>
+          if streamState.isClosed then {
+            connection.removeStream(streamId)
+          } else {
+            withStreamRemoval(streamId) {
+              sendStreamingResponseOnStream(stream, status, headers, chunks, contentLength)
+            }
+          }
+        }
+    }
+  }
+
+  private def sendStreamingResponseOnStream(
+    stream: H2Stream,
+    status: Int,
+    headers: List[(String, String)],
+    chunks: ChunkStream,
+    contentLength: Option[Long]
+  ): Eru[H2Error, Unit] = {
+    val streamId = stream.streamId
+    buildResponseHeaderFrames(streamId, status, headers, endStream = false).flatMap { headerFrames =>
+      writeFrames(headerFrames).flatMap { _ =>
+        stream.sendHeaders(endStream = false).flatMap { _ =>
+          def bodyLoop(current: ChunkStream, totalSent: Long): Eru[H2Error, Unit] = {
+            checkStreamActive(stream).flatMap { _ =>
+              current.pull.attempt.flatMap {
+                case Result.Failure(_) =>
+                  checkStreamActive(stream).flatMap { _ =>
+                    sendStreamingRstAndFail(
+                      streamId,
+                      H2ErrorCode.InternalError,
+                      H2Error.StreamError(streamId, H2ErrorCode.InternalError, None)
+                    )
+                  }
+
+                case Result.Success(None) =>
+                  checkStreamActive(stream).flatMap { _ =>
+                    contentLength match {
+                      case Some(expected) if totalSent == expected =>
+                        sendStreamingData(stream, Array.emptyByteArray, endStream = true)
+                      case Some(expected) =>
+                        failContentLength(streamId, expected, totalSent)
+                      case None =>
+                        sendStreamingData(stream, Array.emptyByteArray, endStream = true)
+                    }
+                  }
+
+                case Result.Success(Some((chunk, rest))) =>
+                  checkStreamActive(stream).flatMap { _ =>
+                    val bytes = chunk.bytes.unsafeArray
+                    if bytes.isEmpty then {
+                      bodyLoop(rest, totalSent)
+                    } else {
+                      contentLength match {
+                        case Some(expected) =>
+                          val attempted = totalSent + bytes.length.toLong
+                          if attempted > expected then {
+                            failContentLength(streamId, expected, attempted)
+                          } else {
+                            val reachesEnd = attempted == expected
+                            sendStreamingData(stream, bytes, endStream = reachesEnd).flatMap { _ =>
+                              if reachesEnd then Eru.unit else bodyLoop(rest, attempted)
+                            }
+                          }
+                        case None =>
+                          sendStreamingData(stream, bytes, endStream = false).flatMap { _ =>
+                            bodyLoop(rest, totalSent + bytes.length.toLong)
+                          }
+                      }
+                    }
+                  }
+              }
+            }
+          }
+
+          bodyLoop(chunks, 0L)
+        }
+      }
+    }
+  }
+
+  /** Send one DATA payload, splitting at min(peer maxFrameSize, LocalDataFrameCap) and at available
+    * flow-control credit while reserving both windows before each frame write.
+    */
+  private def sendStreamingData(stream: H2Stream, data: Array[Byte], endStream: Boolean): Eru[H2Error, Unit] = {
+    if data.isEmpty then {
+      if endStream then {
+        checkStreamActive(stream).flatMap { _ =>
+          writeFrame(H2FrameCodec.dataFrame(stream.streamId, Array.emptyByteArray, endStream = true)).flatMap { _ =>
+            stream.sendData(endStream = true).map(_ => ())
+          }
+        }
+      } else {
+        Eru.unit
+      }
+    } else {
+      connection.peerSettings.flatMap { peerSettings =>
+        val frameLimit = dataFrameLimit(peerSettings)
+
+        def sendChunks(offset: Int): Eru[H2Error, Unit] = {
+          if offset >= data.length then {
+            Eru.unit
+          } else {
+            for {
+              _ <- checkStreamActive(stream)
+              streamWindow <- stream.sendWindow
+              connWindow <- connection.connectionSendWindow
+              result <-
+                if streamWindow <= 0 || connWindow <= 0 then {
+                  waitForWriterProgress(stream).flatMap(_ => sendChunks(offset))
+                } else {
+                  val remaining = data.length - offset
+                  val sliceSize = math.min(math.min(remaining, frameLimit), math.min(streamWindow, connWindow))
+                  reserveSendWindows(stream, sliceSize).flatMap { reserved =>
+                    if !reserved then sendChunks(offset)
+                    else {
+                      checkStreamActive(stream).attempt.flatMap {
+                        case Result.Failure(error) =>
+                          refundSendWindows(stream, sliceSize).flatMap(_ => Eru.fail(error))
+                        case Result.Success(_) =>
+                          val isLast = offset + sliceSize >= data.length
+                          val isEnd = isLast && endStream
+                          val slice =
+                            if sliceSize == data.length then data
+                            else java.util.Arrays.copyOfRange(data, offset, offset + sliceSize)
+                          writeFrame(H2FrameCodec.dataFrame(stream.streamId, slice, endStream = isEnd)).flatMap { _ =>
+                            stream.sendData(isEnd).flatMap { _ =>
+                              sendChunks(offset + sliceSize)
+                            }
+                          }
+                      }
+                    }
+                  }
+                }
+            } yield result
+          }
+        }
+
+        sendChunks(0)
+      }
+    }
+  }
+
+  /** Check that the stream still exists and is not Closed, then that the connection is not going
+    * away. Peer reset wins over GOAWAY when both are observed.
+    */
+  private def checkStreamActive(stream: H2Stream): Eru[H2Error, Unit] = {
+    val streamId = stream.streamId
+    connection.getStream(streamId).flatMap {
+      case None =>
+        Eru.fail(H2Error.StreamError(streamId, H2ErrorCode.Cancel, Some("stream reset by peer")))
+      case Some(current) =>
+        current.state.flatMap { state =>
+          if state == H2StreamState.Closed then {
+            Eru.fail(H2Error.StreamError(streamId, H2ErrorCode.Cancel, Some("stream reset by peer")))
+          } else {
+            connection.isGoingAway.flatMap { goingAway =>
+              if goingAway then {
+                connection.goawayErrorCode.flatMap { code =>
+                  Eru.fail(H2Error.ConnectionError(code, Some("connection going away")))
+                }
+              } else {
+                Eru.unit
+              }
+            }
+          }
+        }
+    }
+  }
+
+  /** Wait until a stream or connection window is positive, the stream resets/closes, or GOAWAY is
+    * set. Registers one promise on both waiter lists and re-checks after registration.
+    */
+  private def waitForWriterProgress(stream: H2Stream): Eru[H2Error, Unit] = {
+    Promise.make[Nothing, Unit](using runtime).flatMap { promise =>
+      stream.addWindowWaiter(promise).flatMap { _ =>
+        connection.addConnectionWindowWaiter(promise).flatMap { _ =>
+          val cleanup =
+            stream.removeWindowWaiter(promise).flatMap(_ => connection.removeConnectionWindowWaiter(promise))
+          for {
+            state <- stream.state
+            streamWindow <- stream.sendWindow
+            connWindow <- connection.connectionSendWindow
+            goingAway <- connection.isGoingAway
+            result <-
+              if state == H2StreamState.Closed || goingAway || (streamWindow > 0 && connWindow > 0) then {
+                promise.succeed(()).eru.flatMap(_ => cleanup)
+              } else {
+                promise.await.eru.flatMap(_ => cleanup).ensure(cleanup)
+              }
+          } yield result
+        }
+      }
+    }
+  }
+
+  private def sendStreamingRstAndFail(
+    streamId: Int,
+    errorCode: H2ErrorCode,
+    error: H2Error
+  ): Eru[H2Error, Nothing] = {
+    writeFrame(H2FrameCodec.rstStreamFrame(streamId, errorCode))
+      .flatMap(_ => resetAndRemoveStream(streamId))
+      .flatMap(_ => Eru.fail(error))
+  }
+
+  private def failContentLength(streamId: Int, expected: Long, actual: Long): Eru[H2Error, Nothing] = {
+    val error = H2Error.StreamError(
+      streamId,
+      H2ErrorCode.ProtocolError,
+      Some(s"Content-Length mismatch: expected $expected, got $actual")
+    )
+    sendStreamingRstAndFail(streamId, H2ErrorCode.ProtocolError, error)
+  }
+
+  private def dataFrameLimit(peerSettings: H2Settings): Int =
+    math.min(peerSettings.maxFrameSize, H2ServerConnection.LocalDataFrameCap)
+
+  /** Reserve connection then stream send window. If the stream reservation fails, refund the
+    * connection reservation and return false so the caller retries.
+    */
+  private def reserveSendWindows(stream: H2Stream, size: Int): Eru[H2Error, Boolean] =
+    connection
+      .consumeConnectionSendWindow(size)
+      .flatMap { _ =>
+        stream.consumeSendWindow(size).attempt.flatMap {
+          case Result.Success(_) => Eru.succeed(true)
+          case Result.Failure(_) =>
+            connection.replenishConnectionSendWindow(size).map(_ => false)
+        }
+      }
+      .recoverWith { case _: H2Error.FlowControlViolation =>
+        Eru.succeed(false)
+      }
+
+  private def refundSendWindows(stream: H2Stream, size: Int): Eru[Nothing, Unit] =
+    connection.replenishConnectionSendWindow(size).attempt.flatMap { _ =>
+      stream.state.flatMap { state =>
+        if state == H2StreamState.Closed then Eru.unit
+        else stream.replenishSendWindow(size).attempt.map(_ => ())
+      }
+    }
 
   /** Debug logging, enabled with `-Dh2.debug=true`. */
   private val h2Debug = java.lang.Boolean.getBoolean("h2.debug")
@@ -1054,7 +1370,7 @@ final class H2ServerConnection private (
     */
   private def sendData(stream: H2Stream, data: Array[Byte], endStream: Boolean): Eru[H2Error, Unit] = {
     connection.peerSettings.flatMap { peerSettings =>
-      val maxDataSize = peerSettings.maxFrameSize
+      val maxDataSize = dataFrameLimit(peerSettings)
       h2log(s"sendData: streamId=${stream.streamId}, dataLen=${data.length}, maxDataSize=$maxDataSize")
 
       def sendChunks(offset: Int): Eru[H2Error, Unit] = {
@@ -1090,8 +1406,9 @@ final class H2ServerConnection private (
                 val chunk = java.util.Arrays.copyOfRange(data, offset, offset + chunkSize)
                 h2log(s"sendChunks: sending $chunkSize bytes, isLast=$isLast")
 
-                connection.consumeConnectionSendWindow(chunkSize).flatMap { _ =>
-                  stream.consumeSendWindow(chunkSize).flatMap { _ =>
+                reserveSendWindows(stream, chunkSize).flatMap { reserved =>
+                  if !reserved then sendChunks(offset)
+                  else {
                     val dataFrame = H2FrameCodec.dataFrame(stream.streamId, chunk, endStream = isLast && endStream)
                     writeFrame(dataFrame).flatMap { _ =>
                       h2log("sendChunks: DATA frame sent")
@@ -1174,6 +1491,9 @@ object H2ServerConnection {
   val PingBudget: Int = 20
   val PingWindowNanos: Long = 10L * 1_000_000_000L
 
+  /** Cap for a single outgoing DATA frame payload, independent of the peer's maxFrameSize. */
+  val LocalDataFrameCap: Int = 16 * 1024
+
   /** Default request-body cap for callers that use the public `apply`/`accept` entry points. */
   private[http] val DefaultMaxRequestSize: Long = 10L * 1024 * 1024
 
@@ -1186,9 +1506,10 @@ object H2ServerConnection {
     localSettings: H2Settings,
     maxRequestSize: Long
   )(using runtime: EruRuntime): Eru[Nothing, H2ServerConnection] = {
-    H2Connection.server(localSettings).map { connection =>
-      new H2ServerConnection(channel, connection, runtime, maxRequestSize)
-    }
+    for {
+      connection <- H2Connection.server(localSettings)
+      writeLock <- Semaphore.make(1)
+    } yield new H2ServerConnection(channel, connection, runtime, maxRequestSize, writeLock)
   }
 
   /** Create a new HTTP/2 server connection.
