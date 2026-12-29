@@ -540,7 +540,7 @@ private[client] final class NativeHttpClient(
 
       validated <- response.validate.mapError(HttpError.InvalidResponse.apply)
 
-      encoded = hadSupportedEncoding(validated)
+      encoded <- hadSupportedEncoding(validated)
 
       decompressedResponse <-
         if config.automaticDecompression then decompressResponse(validated)
@@ -580,7 +580,7 @@ private[client] final class NativeHttpClient(
 
       response <- parseHttp1Response(reader, request.method)
 
-      encoded = hadSupportedEncoding(response)
+      encoded <- hadSupportedEncoding(response)
 
       decompressedResponse <-
         if config.automaticDecompression then decompressResponse(response)
@@ -610,7 +610,7 @@ private[client] final class NativeHttpClient(
   /** Per-connection streaming state for one `withStreamingResponse` scope. */
   private final class ScopedState {
     private var activeConn: Option[PooledConnection] = None
-    private var activeDecompressor: Option[Compression.ChunkDecompressor] = None
+    private var activeDecompressors: List[Compression.ChunkDecompressor] = Nil
     private var activeH2Send: Option[(Fiber[HttpError, Int], Int)] = None
     private var underlyingCompleted: Boolean = false
     private var underlyingError: Option[HttpError] = None
@@ -620,7 +620,7 @@ private[client] final class NativeHttpClient(
 
     def beginHop(conn: PooledConnection): Unit = synchronized {
       activeConn = Some(conn)
-      activeDecompressor = None
+      activeDecompressors = Nil
       activeH2Send = None
       underlyingCompleted = false
       underlyingError = None
@@ -646,18 +646,18 @@ private[client] final class NativeHttpClient(
     }
 
     def registerDecompressor(decompressor: Compression.ChunkDecompressor): Unit = synchronized {
-      activeDecompressor = Some(decompressor)
+      activeDecompressors = activeDecompressors :+ decompressor
       decompressorCreated = true
       decompressorCompleted = false
     }
 
     def closeDecompressor(): Unit = {
-      val decompressor = synchronized {
-        val current = activeDecompressor
-        activeDecompressor = None
+      val decompressors = synchronized {
+        val current = activeDecompressors
+        activeDecompressors = Nil
         current
       }
-      decompressor.foreach { codec =>
+      decompressors.foreach { codec =>
         try codec.close()
         catch { case NonFatal(_) => () }
       }
@@ -1019,41 +1019,75 @@ private[client] final class NativeHttpClient(
   ): Eru[HttpError, Response[Body]] =
     response.body match {
       case streamBody: Body.Stream =>
-        for {
-          rawStream <- streamBody.chunks
-          tracked = trackRawChunkStream(rawStream, state)
-          result <-
-            streamingContentEncoding(response.headers) match {
-              case Some(encoding) if config.automaticDecompression && Compression.isSupported(encoding) =>
-                Compression
-                  .decompressChunks(tracked, encoding, config.maxDecompressedBytes)
-                  .mapError(decompressionFailure)
-                  .map { decompressor =>
-                    state.registerDecompressor(decompressor)
-                    val adapted = decompressorChunkStream(decompressor, state)
-                    val headersWithoutEncoding = response.headers.remove(HeaderNames.ContentEncoding)
-                    val updatedHeaders = headersWithoutEncoding.remove(HeaderNames.ContentLength)
-                    response.copy(
-                      headers = updatedHeaders,
-                      body = Body.Stream(Eru.succeed(adapted), None, streamBody.mediaType)
-                    )
-                  }
-              case _ =>
-                Eru.succeed(
-                  response.copy(
-                    body = Body.Stream(Eru.succeed(tracked), streamBody.contentLength, streamBody.mediaType)
+        if !config.automaticDecompression then
+          for {
+            rawStream <- streamBody.chunks
+          } yield response.copy(
+            body = Body.Stream(
+              Eru.succeed(trackRawChunkStream(rawStream, state)),
+              streamBody.contentLength,
+              streamBody.mediaType
+            )
+          )
+        else
+          for {
+            encodings <- contentEncodingList(response.headers)
+            result <-
+              if encodings.isEmpty then
+                for {
+                  rawStream <- streamBody.chunks
+                } yield response.copy(
+                  body = Body.Stream(
+                    Eru.succeed(trackRawChunkStream(rawStream, state)),
+                    streamBody.contentLength,
+                    streamBody.mediaType
                   )
                 )
-            }
-        } yield result
+              else
+                unsupportedContentEncoding(encodings) match {
+                  case Some(coding) => Eru.fail(HttpError.UnsupportedContentEncoding(coding.value))
+                  case None =>
+                    for {
+                      rawStream <- streamBody.chunks
+                      tracked = trackRawChunkStream(rawStream, state)
+                      adapted <- buildDecompressionChain(tracked, encodings, state)
+                      headersWithoutEncoding = response.headers
+                        .remove(HeaderNames.ContentEncoding)
+                        .remove(HeaderNames.ContentLength)
+                    } yield response.copy(
+                      headers = headersWithoutEncoding,
+                      body = Body.Stream(Eru.succeed(adapted), None, streamBody.mediaType)
+                    )
+                }
+          } yield result
 
       case _ =>
         state.markUnderlyingCompleted()
         if config.automaticDecompression then decompressResponse(response) else Eru.succeed(response)
     }
 
-  private def streamingContentEncoding(headers: Headers): Option[ContentEncoding] =
-    headers.getFirst(HeaderNames.ContentEncoding).flatMap(header => parseContentEncoding(header.value))
+  /** Wrap `source` through one `decompressChunks` stage per listed coding in decode order (reverse
+    * applied order), skipping `Identity` entries. All created decompressors are registered in
+    * `state` so cleanup closes every stage.
+    */
+  private def buildDecompressionChain(
+    source: ChunkStream,
+    encodings: List[ContentEncoding],
+    state: ScopedState
+  ): Eru[HttpError, ChunkStream] = {
+    val stages = encodings.reverse.filterNot(_ == ContentEncoding.Identity)
+    stages.zipWithIndex.foldLeft(Eru.succeed(source): Eru[HttpError, ChunkStream]) { case (accEru, (encoding, index)) =>
+      accEru.flatMap { upstream =>
+        Compression
+          .decompressChunks(upstream, encoding, config.maxDecompressedBytes)
+          .mapError(decompressionFailure)
+          .map { decompressor =>
+            state.registerDecompressor(decompressor)
+            decompressorChunkStream(decompressor, state, isFinal = index == stages.length - 1)
+          }
+      }
+    }
+  }
 
   private def trackRawChunkStream(raw: ChunkStream, state: ScopedState): ChunkStream =
     ChunkStream.eval {
@@ -1076,23 +1110,35 @@ private[client] final class NativeHttpClient(
 
   private def decompressorChunkStream(
     decompressor: Compression.ChunkDecompressor,
-    state: ScopedState
-  ): ChunkStream =
+    state: ScopedState,
+    isFinal: Boolean
+  ): ChunkStream = {
+    val terminal = new java.util.concurrent.atomic.AtomicReference[Option[ChunkStream]](None)
     ChunkStream.eval {
-      decompressor.pull.attempt.map {
-        case Result.Success(None) =>
-          state.markDecompressorCompleted()
-          closeDecompressorQuietly(decompressor)
-          ChunkStream.Empty
-        case Result.Success(Some(chunk)) =>
-          ChunkStream.single(chunk) ++ decompressorChunkStream(decompressor, state)
-        case Result.Failure(error) =>
-          val mapped = mapCompressionError(error, state)
-          state.markDecompressorFailure(mapped)
-          closeDecompressorQuietly(decompressor)
-          ChunkStream.fail(mapped)
+      Eru.defer {
+        terminal.get() match {
+          case Some(cached) => Eru.succeed(cached)
+          case None =>
+            decompressor.pull.attempt.map {
+              case Result.Success(None) =>
+                closeDecompressorQuietly(decompressor)
+                if isFinal then state.markDecompressorCompleted()
+                terminal.set(Some(ChunkStream.Empty))
+                ChunkStream.Empty
+              case Result.Success(Some(chunk)) =>
+                ChunkStream.single(chunk) ++ decompressorChunkStream(decompressor, state, isFinal)
+              case Result.Failure(error) =>
+                val mapped = mapCompressionError(error, state)
+                state.markDecompressorFailure(mapped)
+                state.closeDecompressor()
+                val failed = ChunkStream.fail(mapped)
+                terminal.set(Some(failed))
+                failed
+            }
+        }
       }
     }
+  }
 
   private def closeDecompressorQuietly(decompressor: Compression.ChunkDecompressor): Unit =
     try decompressor.close()
@@ -1345,98 +1391,134 @@ private[client] final class NativeHttpClient(
       None
     )
 
-  /** Automatically decompress response body based on Content-Encoding header.
+  /** Automatically decompress a response body from its ordered Content-Encoding list.
     *
-    * If Content-Encoding header is present and matches a supported encoding (gzip, deflate, br),
-    * decompress the body and remove the Content-Encoding header. For binary bodies the
-    * Content-Length header is replaced with the decompressed length; for streams it is removed
-    * because the length becomes unknown. `identity` and unsupported encodings return the body
-    * unchanged.
+    * Codings are collected from every `Content-Encoding` field value in received order (RFC 9110
+    * Section 5.3) and decoded in reverse applied order (RFC 9110 Section 8.4.1). `Identity` entries
+    * are no-ops. Any `Compress`, custom, or runtime-unavailable `Brotli` coding fails with
+    * `HttpError.UnsupportedContentEncoding` naming the first unsupported coding before the body is
+    * delivered. Each decode step is bounded by `maxDecompressedBytes`. `Content-Encoding` is
+    * removed only after the full list decodes; for `Body.Text` and `Body.Binary` a present
+    * `Content-Length` is updated to the decoded byte length, and a stream response loses both
+    * headers because its decoded length is unknown.
     */
-  private def decompressResponse(response: Response[Body]): Eru[HttpError, Response[Body]] = {
-    response.headers.getFirst(HeaderNames.ContentEncoding) match {
-      case None =>
-        Eru.succeed(response)
-
-      case Some(encodingHeader) =>
-        parseContentEncoding(encodingHeader.value) match {
-          case Some(enc) =>
+  private def decompressResponse(response: Response[Body]): Eru[HttpError, Response[Body]] =
+    contentEncodingList(response.headers).flatMap { encodings =>
+      if encodings.isEmpty then Eru.succeed(response)
+      else
+        unsupportedContentEncoding(encodings) match {
+          case Some(coding) => Eru.fail(HttpError.UnsupportedContentEncoding(coding.value))
+          case None =>
+            val decodedHeaders = response.headers.remove(HeaderNames.ContentEncoding)
             response.body match {
-              case Body.Empty => Eru.succeed(response)
+              case Body.Empty =>
+                Eru.succeed(response.copy(headers = decodedHeaders))
 
               case Body.Text(text, mediaType, charset) =>
                 val bytes = Bytes.fromString(text, charset)
-                Compression
-                  .decompress(bytes, enc, config.maxDecompressedBytes)
-                  .flatMap { decompressed =>
-                    val decompressedText = decompressed.asString(charset)
-                    val headersWithoutEncoding = response.headers.remove(HeaderNames.ContentEncoding)
-                    Eru.succeed(
-                      response.copy(
-                        headers = headersWithoutEncoding,
-                        body = Body.Text(decompressedText, mediaType, charset)
-                      )
+                decompressBytesList(bytes, encodings).flatMap { decompressed =>
+                  val decompressedText = decompressed.asString(charset)
+                  updateContentLengthIfPresent(response.headers, decodedHeaders, decompressed.length).map { headers =>
+                    response.copy(
+                      headers = headers,
+                      body = Body.Text(decompressedText, mediaType, charset)
                     )
                   }
-                  .mapError(decompressionFailure)
+                }
 
               case Body.Binary(bytes, mediaType) =>
-                Compression
-                  .decompress(bytes, enc, config.maxDecompressedBytes)
-                  .flatMap { decompressed =>
-                    val headersWithoutEncoding = response.headers.remove(HeaderNames.ContentEncoding)
-                    val updatedHeaders =
-                      response.headers.getFirst(HeaderNames.ContentLength) match {
-                        case Some(_) =>
-                          headersWithoutEncoding
-                            .set(HeaderNames.ContentLength, decompressed.length.toString)
-                            .attempt
-                            .map {
-                              case Result.Success(h) => h
-                              case Result.Failure(_) => headersWithoutEncoding
-                            }
-                        case None => Eru.succeed(headersWithoutEncoding)
-                      }
-                    updatedHeaders.map { headers =>
-                      response.copy(
-                        headers = headers,
-                        body = Body.Binary(decompressed, mediaType)
-                      )
-                    }
+                decompressBytesList(bytes, encodings).flatMap { decompressed =>
+                  updateContentLengthIfPresent(response.headers, decodedHeaders, decompressed.length).map { headers =>
+                    response.copy(
+                      headers = headers,
+                      body = Body.Binary(decompressed, mediaType)
+                    )
                   }
-                  .mapError(decompressionFailure)
+                }
 
               case Body.Stream(chunks, _, mediaType) =>
                 chunks.flatMap { stream =>
-                  Compression
-                    .decompressStream(stream, enc, config.maxDecompressedBytes)
-                    .flatMap { decompressedStream =>
-                      val headersWithoutEncoding = response.headers.remove(HeaderNames.ContentEncoding)
-                      val updatedHeaders = headersWithoutEncoding.remove(HeaderNames.ContentLength)
-                      Eru.succeed(
-                        response.copy(
-                          headers = updatedHeaders,
-                          body = Body.Stream(Eru.succeed(decompressedStream), None, mediaType)
-                        )
-                      )
-                    }
-                    .mapError(decompressionFailure)
+                  decompressStreamList(stream, encodings).map { decompressedStream =>
+                    val headers = decodedHeaders.remove(HeaderNames.ContentLength)
+                    response.copy(
+                      headers = headers,
+                      body = Body.Stream(Eru.succeed(decompressedStream), None, mediaType)
+                    )
+                  }
                 }
             }
-
-          case None =>
-            Eru.succeed(response)
         }
     }
+
+  /** Parses every `Content-Encoding` field value as an ordered RFC 9110 Section 5.3 list.
+    *
+    * Multiple field lines are combined in received order, and each field value is split on commas
+    * with elements parsed in order. An absent or empty header yields an empty list.
+    */
+  private def contentEncodingList(headers: Headers): Eru[HttpError, List[ContentEncoding]] =
+    headers.get(HeaderNames.ContentEncoding) match {
+      case None => Eru.succeed(List.empty)
+      case Some(values) =>
+        values.foldLeft(Eru.succeed(List.empty[ContentEncoding]): Eru[HttpError, List[ContentEncoding]]) {
+          (accEru, value) =>
+            for {
+              acc <- accEru
+              parsed <- ContentEncoding
+                .parseMultiple(value.value)
+                .mapError(error => HttpError.ProtocolError(error.reason, error.rfc))
+            } yield acc ++ parsed
+        }
+    }
+
+  /** Returns the first coding in received order that the client cannot decode at runtime. */
+  private def unsupportedContentEncoding(encodings: List[ContentEncoding]): Option[ContentEncoding] =
+    encodings.find {
+      case ContentEncoding.Gzip | ContentEncoding.Deflate | ContentEncoding.Identity => false
+      case ContentEncoding.Brotli => !Compression.isSupported(ContentEncoding.Brotli)
+      case ContentEncoding.Compress | ContentEncoding.Custom(_) => true
+    }
+
+  private def isSizeChangingSupported(encoding: ContentEncoding): Boolean = encoding match {
+    case ContentEncoding.Gzip | ContentEncoding.Deflate => true
+    case ContentEncoding.Brotli => Compression.isSupported(ContentEncoding.Brotli)
+    case ContentEncoding.Identity | ContentEncoding.Compress | ContentEncoding.Custom(_) => false
   }
 
-  private def parseContentEncoding(value: String): Option[ContentEncoding] =
-    value.toLowerCase(java.util.Locale.ROOT).trim match {
-      case "gzip" => Some(ContentEncoding.Gzip)
-      case "deflate" => Some(ContentEncoding.Deflate)
-      case "br" => Some(ContentEncoding.Brotli)
-      case "identity" => None
-      case _ => None
+  private def decodeOrder(encodings: List[ContentEncoding]): List[ContentEncoding] =
+    encodings.reverse.filterNot(_ == ContentEncoding.Identity)
+
+  private def decompressBytesList(bytes: Bytes, encodings: List[ContentEncoding]): Eru[HttpError, Bytes] =
+    decodeOrder(encodings).foldLeft(Eru.succeed(bytes): Eru[HttpError, Bytes]) { (accEru, encoding) =>
+      accEru.flatMap { current =>
+        Compression.decompress(current, encoding, config.maxDecompressedBytes).mapError(decompressionFailure)
+      }
+    }
+
+  private def decompressStreamList(
+    stream: ChunkStream,
+    encodings: List[ContentEncoding]
+  ): Eru[HttpError, ChunkStream] =
+    decodeOrder(encodings).foldLeft(Eru.succeed(stream): Eru[HttpError, ChunkStream]) { (accEru, encoding) =>
+      accEru.flatMap { current =>
+        Compression.decompressStream(current, encoding, config.maxDecompressedBytes).mapError(decompressionFailure)
+      }
+    }
+
+  private def updateContentLengthIfPresent(
+    originalHeaders: Headers,
+    decodedHeaders: Headers,
+    decodedLength: Int
+  ): Eru[HttpError, Headers] =
+    originalHeaders.getFirst(HeaderNames.ContentLength) match {
+      case Some(_) =>
+        decodedHeaders
+          .set(HeaderNames.ContentLength, decodedLength.toString)
+          .attempt
+          .map {
+            case Result.Success(headers) => headers
+            case Result.Failure(_) => decodedHeaders
+          }
+      case None => Eru.succeed(decodedHeaders)
     }
 
   /** Determine whether an HTTP/1.x connection should be reused.
@@ -1498,13 +1580,8 @@ private[client] final class NativeHttpClient(
       sslChannel
     }.mapError(e => HttpError.NetworkError(s"TLS handshake failed: ${e.getMessage}", Some(e)))
 
-  private def hadSupportedEncoding(response: Response[Body]): Boolean =
-    response.headers.getFirst(HeaderNames.ContentEncoding).exists { header =>
-      header.value.toLowerCase(java.util.Locale.ROOT).trim match {
-        case "gzip" | "deflate" | "br" => true
-        case _ => false
-      }
-    }
+  private def hadSupportedEncoding(response: Response[Body]): Eru[HttpError, Boolean] =
+    contentEncodingList(response.headers).map(_.exists(isSizeChangingSupported))
 
   /** Convert response body to Bytes, enforcing the materialization cap.
     *

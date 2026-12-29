@@ -28,8 +28,11 @@ import org.ardaproject.eru.http.{ContentEncoding, TlsConfig}
   * @param acceptEncoding
   *   List of acceptable content encodings for Accept-Encoding header (default: gzip, deflate)
   * @param automaticDecompression
-  *   Whether to automatically decompress response bodies based on Content-Encoding header (default:
-  *   true)
+  *   Whether to decode response bodies from the ordered `Content-Encoding` list in reverse applied
+  *   order (default: true). `Identity` entries are no-ops. Gzip, deflate, and runtime-supported
+  *   brotli are decoded; `Compress`, custom, or unavailable brotli codings fail with
+  *   `HttpError.UnsupportedContentEncoding` when enabled. When disabled, response bodies and
+  *   `Content-Encoding`/`Content-Length` headers pass through unchanged.
   * @param maxResponseBytes
   *   Maximum raw response body size in bytes, before decompression (default 64 MiB). Content-Length
   *   bodies are rejected before allocation; chunked bodies are checked as they are read.
