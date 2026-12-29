@@ -216,10 +216,28 @@ class ServerSentEventSpec extends FunSuite {
     assertEquals(events.head.retry, None)
   }
 
-  test("parse fails on ID with null character") {
-    val text = "data: Test\nid: has\u0000null\n\n"
-    val result = ServerSentEvent.parse(text)
-    assert(result.isFailure)
+  test("parse ignores ID containing null character per WHATWG HTML §9.2.6") {
+    val text = "id: a\u0000b\ndata: x\n\n"
+    val events = ServerSentEvent.parse(text).assertSuccess
+    assertEquals(events, List(ServerSentEvent(data = "x")))
+  }
+
+  test("parse retains an earlier valid ID when a later ID contains null per WHATWG HTML §9.2.6") {
+    val text = "id: good\nid: bad\u0000id\ndata: x\n\nid: later\ndata: y\n\n"
+    val events = ServerSentEvent.parse(text).assertSuccess
+    assertEquals(
+      events,
+      List(
+        ServerSentEvent(data = "x", id = Some("good")),
+        ServerSentEvent(data = "y", id = Some("later"))
+      )
+    )
+  }
+
+  test("parse sets ID without null character per WHATWG HTML §9.2.6") {
+    val text = "id: valid\ndata: x\n\n"
+    val events = ServerSentEvent.parse(text).assertSuccess
+    assertEquals(events, List(ServerSentEvent(data = "x", id = Some("valid"))))
   }
 
   test("parse handles lines without colons") {
@@ -229,11 +247,60 @@ class ServerSentEventSpec extends FunSuite {
     assertEquals(events.head.data, "Test")
   }
 
-  test("parse dispatches event at end even without blank line") {
-    val text = "data: Last event"
-    val events = ServerSentEvent.parse(text).assertSuccess
-    assertEquals(events.length, 1)
-    assertEquals(events.head.data, "Last event")
+  test("parse processes colonless data line as field with empty value per WHATWG HTML §9.2.6") {
+    val events = ServerSentEvent.parse("data\n\n").assertSuccess
+    assertEquals(events, List(ServerSentEvent(data = "")))
+
+    val withUnknown = ServerSentEvent.parse("data: Test\nno colon here\n\n").assertSuccess
+    assertEquals(withUnknown, List(ServerSentEvent(data = "Test")))
+
+    val withComment = ServerSentEvent.parse(": comment\ndata\n\n").assertSuccess
+    assertEquals(withComment, List(ServerSentEvent(data = "")))
+  }
+
+  test("parse discards pending event at end of input per WHATWG HTML §9.2.6") {
+    assertEquals(ServerSentEvent.parse("data: x").assertSuccess, Nil)
+    assertEquals(ServerSentEvent.parse("data: x\n").assertSuccess, Nil)
+    assertEquals(ServerSentEvent.parse("data: a\n\ndata: b").assertSuccess, List(ServerSentEvent.data("a")))
+    assertEquals(ServerSentEvent.parse("data: x\n\n").assertSuccess, List(ServerSentEvent.data("x")))
+  }
+
+  test("parse dispatches only when a data field was present per WHATWG HTML §9.2.6") {
+    assertEquals(ServerSentEvent.parse("data:\n\n").assertSuccess, List(ServerSentEvent.data("")))
+    assertEquals(ServerSentEvent.parse("data: \n\n").assertSuccess, List(ServerSentEvent.data("")))
+    assertEquals(ServerSentEvent.parse("retry: 250\n\n").assertSuccess, Nil)
+    assertEquals(ServerSentEvent.parse("event: notice\n\n").assertSuccess, Nil)
+    assertEquals(ServerSentEvent.parse("id: 7\n\n").assertSuccess, Nil)
+    val afterDataLess = ServerSentEvent.parse("id: 7\nevent: notice\nretry: 250\n\ndata: x\n\n").assertSuccess
+    assertEquals(afterDataLess, List(ServerSentEvent(data = "x")))
+  }
+
+  test("parse strips one leading U+FEFF per WHATWG Encoding Standard UTF-8 decode") {
+    val events = ServerSentEvent.parse("\uFEFFdata: x\n\n").assertSuccess
+    assertEquals(events, List(ServerSentEvent(data = "x")))
+    assertEquals(
+      ServerSentEvent.parse("data: \uFEFFx\n\n").assertSuccess,
+      List(ServerSentEvent.data("\uFEFFx"))
+    )
+    assertEquals(ServerSentEvent.parse("\uFEFF\uFEFFdata: x\n\n").assertSuccess, Nil)
+  }
+
+  test("parse accepts only ASCII-digit retry values per WHATWG HTML §9.2.6") {
+    assertEquals(
+      ServerSentEvent.parse("data: x\nretry: 5000\n\n").assertSuccess,
+      List(ServerSentEvent(data = "x", retry = Some(5000)))
+    )
+    assertEquals(
+      ServerSentEvent.parse("data: x\nretry: 0\n\n").assertSuccess,
+      List(ServerSentEvent(data = "x", retry = Some(0)))
+    )
+    List("+5", "-1", "５", "invalid", "", "99999999999999999999").foreach { value =>
+      assertEquals(
+        ServerSentEvent.parse(s"data: x\nretry: $value\n\n").assertSuccess,
+        List(ServerSentEvent(data = "x")),
+        s"retry '$value' must be ignored"
+      )
+    }
   }
 
   test("parse handles event fields in different order") {
