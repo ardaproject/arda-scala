@@ -24,21 +24,46 @@ class ServerSentEventStreamSpec extends FunSuite {
 
   private def collectEvents(
     stream: ChunkStream,
-    charset: Charset = Charset.UTF8
+    charset: Charset = Charset.UTF8,
+    decoding: SseDecoding = SseDecoding.Replace
   )(using loc: Location): List[ServerSentEvent] = {
     val events = ListBuffer.empty[ServerSentEvent]
-    ServerSentEvent.parseChunks(stream, event => { events += event; true }, charset).assertSuccess
+    ServerSentEvent
+      .parseChunks(stream, event => { events += event; true }, charset, decoding)
+      .assertSuccess
     events.toList
   }
 
-  test("parseStream fails before delivering events on a failing stream") {
+  private def assertStrictDecodeError(error: ParseError | HttpError, expectedReason: String)(using
+    loc: Location
+  ): ParseError = {
+    error match {
+      case e: ParseError =>
+        assertEquals(e.value, "utf8")
+        assertEquals(e.reason, expectedReason)
+        assertEquals(e.rfc, "WHATWG Encoding Standard UTF-8 decode")
+        assert(e.message.contains("WHATWG Encoding Standard UTF-8 decode"), e.message)
+        e
+      case other => fail(s"expected ParseError, got $other")
+    }
+  }
+
+  private def assertOriginalHttpError(actual: ParseError | HttpError, expected: HttpError)(using
+    loc: Location
+  ): Unit = {
+    (actual, expected) match {
+      case (a: HttpError.NetworkError, e: HttpError.NetworkError) => assertEquals(a, e)
+      case (a: HttpError.TimeoutError, e: HttpError.TimeoutError) => assertEquals(a, e)
+      case (a: HttpError.PayloadTooLarge, e: HttpError.PayloadTooLarge) => assertEquals(a, e)
+      case (a, e) => fail(s"expected original HttpError $e, got $a")
+    }
+  }
+
+  test("parseStream returns the original typed HttpError on a failing stream (A4)") {
     val stream = ChunkStream.fromString("data: one\n\n") ++
       ChunkStream.fail(HttpError.NetworkError("boom"))
-    val error = ServerSentEvent.parseStream(stream).assertFailure
-    assertEquals(error.value, "stream")
-    assertEquals(error.reason, "stream failed before the end: boom")
-    assertEquals(error.rfc, "WHATWG HTML §9.2.6")
-    assert(error.message.contains("(WHATWG HTML §9.2.6)"), error.message)
+    val error: ParseError | HttpError = ServerSentEvent.parseStream(stream).assertFailure
+    assertOriginalHttpError(error, HttpError.NetworkError("boom"))
   }
 
   test("parseChunks handles every two-chunk split of an LF frame") {
@@ -117,6 +142,130 @@ class ServerSentEventStreamSpec extends FunSuite {
         )
         assertEquals(events, expected, s"${charset.name} byte split at $i")
       }
+    }
+  }
+
+  test("parseChunks with Strict decoding accepts valid UTF-8 including multi-byte characters (A2)") {
+    val text = "data: Hello 世界 🌍\n\n"
+    val expected = List(ServerSentEvent.data("Hello 世界 🌍"))
+    val bytes = Bytes.fromString(text, Charset.UTF8).toArray
+    assertEquals(
+      collectEvents(streamOfBytes(List(bytes)), decoding = SseDecoding.Strict),
+      expected
+    )
+    assertEquals(
+      ServerSentEvent
+        .parseStream(streamOfBytes(List(bytes)), Charset.UTF8, SseDecoding.Strict)
+        .assertSuccess,
+      expected
+    )
+  }
+
+  test("parseChunks with Strict decoding accepts split multi-byte UTF-8 and split BOM (A2)") {
+    val text = "data: 世界\n\n"
+    val expected = List(ServerSentEvent.data("世界"))
+    val bytes = Bytes.fromString(text, Charset.UTF8).toArray
+    for i <- 0 to bytes.length do {
+      val events = collectEvents(
+        streamOfBytes(List(bytes.slice(0, i), bytes.slice(i, bytes.length))),
+        decoding = SseDecoding.Strict
+      )
+      assertEquals(events, expected, s"byte split at $i")
+    }
+    val singleByteChunks = bytes.toList.map(byte => Array(byte))
+    assertEquals(
+      collectEvents(streamOfBytes(singleByteChunks), decoding = SseDecoding.Strict),
+      expected
+    )
+    val bom = Array(0xef.toByte, 0xbb.toByte, 0xbf.toByte)
+    val tail = Bytes.fromString("data: x\n\n", Charset.UTF8).toArray
+    val all = bom ++ tail
+    val bomExpected = List(ServerSentEvent.data("x"))
+    for i <- 0 to bom.length do {
+      val events = collectEvents(
+        streamOfBytes(List(all.slice(0, i), all.slice(i, all.length))),
+        decoding = SseDecoding.Strict
+      )
+      assertEquals(events, bomExpected, s"BOM split at $i")
+    }
+    val bomSingleBytes = all.toList.map(byte => Array(byte))
+    assertEquals(
+      collectEvents(streamOfBytes(bomSingleBytes), decoding = SseDecoding.Strict),
+      bomExpected
+    )
+    assertEquals(
+      ServerSentEvent
+        .parseStream(streamOfBytes(List(all)), Charset.UTF8, SseDecoding.Strict)
+        .assertSuccess,
+      bomExpected
+    )
+  }
+
+  test("parseChunks with Strict decoding fails malformed UTF-8 and keeps earlier events (A2)") {
+    val badChunk = Array(0x64.toByte, 0x61.toByte, 0x74.toByte, 0x61.toByte, 0x3a.toByte, 0x20.toByte) ++
+      Array(0xe4.toByte, 0xb8.toByte, 0x78.toByte, 0x0a.toByte, 0x0a.toByte)
+    val events = ListBuffer.empty[ServerSentEvent]
+    val stream = ChunkStream.fromString("data: one\n\n") ++ streamOfBytes(List(badChunk))
+    val error: ParseError | HttpError = ServerSentEvent
+      .parseChunks(stream, event => { events += event; true }, decoding = SseDecoding.Strict)
+      .assertFailure
+    assertEquals(events.toList, List(ServerSentEvent.data("one")))
+    assertStrictDecodeError(error, "malformed UTF-8 input")
+    val streamError: ParseError | HttpError = ServerSentEvent
+      .parseStream(streamOfBytes(List(badChunk)), Charset.UTF8, SseDecoding.Strict)
+      .assertFailure
+    assertStrictDecodeError(streamError, "malformed UTF-8 input")
+  }
+
+  test("parseChunks and parseStream with Strict decoding fail incomplete UTF-8 at EOF (A2)") {
+    val complete = Bytes.fromString("data: x\n\n", Charset.UTF8).toArray
+    val incomplete = Array(0xe4.toByte, 0xb8.toByte)
+    val partialFrame = Bytes.fromString("data: x\n\ndata: ", Charset.UTF8).toArray
+    val cases = List(
+      (complete ++ incomplete, List(ServerSentEvent.data("x"))),
+      (partialFrame ++ incomplete, List(ServerSentEvent.data("x"))),
+      (incomplete, Nil)
+    )
+    cases.foreach { case (bytes, earlierEvents) =>
+      val events = ListBuffer.empty[ServerSentEvent]
+      val error: ParseError | HttpError = ServerSentEvent
+        .parseChunks(streamOfBytes(List(bytes)), event => { events += event; true }, decoding = SseDecoding.Strict)
+        .assertFailure
+      assertEquals(events.toList, earlierEvents)
+      assertStrictDecodeError(error, "incomplete UTF-8 sequence at end of input")
+
+      val streamError: ParseError | HttpError = ServerSentEvent
+        .parseStream(streamOfBytes(List(bytes)), Charset.UTF8, SseDecoding.Strict)
+        .assertFailure
+      assertStrictDecodeError(streamError, "incomplete UTF-8 sequence at end of input")
+
+      assertEquals(
+        collectEvents(streamOfBytes(List(bytes)), decoding = SseDecoding.Replace),
+        earlierEvents
+      )
+      assertEquals(
+        ServerSentEvent
+          .parseStream(streamOfBytes(List(bytes)), Charset.UTF8, SseDecoding.Replace)
+          .assertSuccess,
+        earlierEvents
+      )
+    }
+  }
+
+  test("parseChunks distinguishes strict decode ParseError from pull HttpError (A2, A4)") {
+    val malformed = Array(0x64.toByte, 0x61.toByte, 0x74.toByte, 0x61.toByte, 0x3a.toByte, 0x20.toByte) ++
+      Array(0xe4.toByte, 0xb8.toByte, 0x78.toByte, 0x0a.toByte, 0x0a.toByte)
+    val decodeError: ParseError | HttpError = ServerSentEvent
+      .parseChunks(streamOfBytes(List(malformed)), _ => true, decoding = SseDecoding.Strict)
+      .assertFailure
+    assertStrictDecodeError(decodeError, "malformed UTF-8 input")
+
+    val pullError: ParseError | HttpError = ServerSentEvent
+      .parseChunks(ChunkStream.fail(HttpError.TimeoutError("read timeout")), _ => true)
+      .assertFailure
+    pullError match {
+      case e: HttpError.TimeoutError => assertEquals(e, HttpError.TimeoutError("read timeout"))
+      case other => fail(s"expected original HttpError.TimeoutError, got $other")
     }
   }
 
@@ -208,21 +357,21 @@ class ServerSentEventStreamSpec extends FunSuite {
     assertEquals(collectEvents(streamOf(List(retainedText))), retainedExpected)
   }
 
-  test("parseChunks delivers events before a stream failure and maps the failure") {
+  test("parseChunks delivers events before a stream failure and returns the original HttpError (A4)") {
     val events = ListBuffer.empty[ServerSentEvent]
     val stream = ChunkStream.fromString("data: one\n\n") ++
       ChunkStream.fail(HttpError.NetworkError("boom"))
-    val error = ServerSentEvent
+    val error: ParseError | HttpError = ServerSentEvent
       .parseChunks(stream, event => { events += event; true })
       .assertFailure
     assertEquals(events.toList, List(ServerSentEvent.data("one")))
-    assertEquals(error.value, "stream")
-    assertEquals(error.reason, "stream failed before the end: boom")
-    assertEquals(error.rfc, "WHATWG HTML §9.2.6")
-    assert(error.message.contains("(WHATWG HTML §9.2.6)"), error.message)
+    error match {
+      case e: HttpError.NetworkError => assertEquals(e, HttpError.NetworkError("boom"))
+      case other => fail(s"expected original HttpError.NetworkError, got $other")
+    }
   }
 
-  test("parseChunks ignores ID containing null character and pulls the tail (WHATWG HTML §9.2.6)") {
+  test("parseChunks ignores ID containing null character and pulls the tail (WHATWG HTML §9.2.6, A4)") {
     val tailPulls = new AtomicInteger(0)
     val tail = ChunkStream.eval(Eru.effectTotal {
       tailPulls.incrementAndGet()
@@ -230,14 +379,62 @@ class ServerSentEventStreamSpec extends FunSuite {
     })
     val events = ListBuffer.empty[ServerSentEvent]
     val stream = ChunkStream.fromString("data: ok\n\nid: bad\u0000id\n\n") ++ tail
-    val error = ServerSentEvent
+    val error: ParseError | HttpError = ServerSentEvent
       .parseChunks(stream, event => { events += event; true })
       .assertFailure
     assertEquals(events.toList, List(ServerSentEvent.data("ok")))
-    assertEquals(error.value, "stream")
-    assertEquals(error.reason, "stream failed before the end: tail must not be pulled")
-    assertEquals(error.rfc, "WHATWG HTML §9.2.6")
+    error match {
+      case e: HttpError.NetworkError =>
+        assertEquals(e, HttpError.NetworkError("tail must not be pulled"))
+      case other => fail(s"expected original HttpError.NetworkError, got $other")
+    }
     assertEquals(tailPulls.get(), 1)
+  }
+
+  test("parseChunks returns the original typed HttpError on a failing stream (A4)") {
+    val pullFailures: List[HttpError] = List(
+      HttpError.NetworkError("boom"),
+      HttpError.TimeoutError("read timeout"),
+      HttpError.PayloadTooLarge(declaredSize = 1000L, maxSize = 10)
+    )
+    pullFailures.foreach { expected =>
+      val events = ListBuffer.empty[ServerSentEvent]
+      val error: ParseError | HttpError = ServerSentEvent
+        .parseChunks(ChunkStream.fail(expected), event => { events += event; true })
+        .assertFailure
+      assertEquals(events.toList, Nil)
+      assertOriginalHttpError(error, expected)
+    }
+  }
+
+  test("parseChunks delivers earlier events and returns the original typed HttpError (A4)") {
+    val pullFailures: List[HttpError] = List(
+      HttpError.NetworkError("boom"),
+      HttpError.TimeoutError("read timeout"),
+      HttpError.PayloadTooLarge(declaredSize = 1000L, maxSize = 10)
+    )
+    pullFailures.foreach { expected =>
+      val events = ListBuffer.empty[ServerSentEvent]
+      val stream = ChunkStream.fromString("data: one\n\n") ++ ChunkStream.fail(expected)
+      val error: ParseError | HttpError = ServerSentEvent
+        .parseChunks(stream, event => { events += event; true })
+        .assertFailure
+      assertEquals(events.toList, List(ServerSentEvent.data("one")))
+      assertOriginalHttpError(error, expected)
+    }
+  }
+
+  test("parseStream returns the original typed HttpError without a list (A4)") {
+    val pullFailures: List[HttpError] = List(
+      HttpError.NetworkError("boom"),
+      HttpError.TimeoutError("read timeout"),
+      HttpError.PayloadTooLarge(declaredSize = 1000L, maxSize = 10)
+    )
+    pullFailures.foreach { expected =>
+      val stream = ChunkStream.fromString("data: one\n\n") ++ ChunkStream.fail(expected)
+      val error: ParseError | HttpError = ServerSentEvent.parseStream(stream).assertFailure
+      assertOriginalHttpError(error, expected)
+    }
   }
 
   test("parseChunks processes colonless lines as fields per WHATWG HTML §9.2.6") {

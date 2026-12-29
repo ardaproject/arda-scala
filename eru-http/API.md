@@ -167,7 +167,7 @@ import org.ardaproject.eru.http._
 def collectSse(
   stream: ChunkStream,
   charset: Charset = Charset.UTF8
-): Eru[ParseError, List[ServerSentEvent]] = {
+): Eru[ParseError | HttpError, List[ServerSentEvent]] = {
   var events = List.empty[ServerSentEvent]
   ServerSentEvent
     .parseChunks(
