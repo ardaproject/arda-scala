@@ -1642,16 +1642,19 @@ private[server] final class NativeHttpServer(
     }
   }
 
-  /** Drain the handlerTracker: interrupt any active fibers, await all to completion.
+  /** Drain the handlerTracker: interrupt any active fibers, await all to completion, then re-check
+    * the queue until empty or the overall deadline expires.
     *
-    * After this returns, every handler fiber has finished and its finalizers have run — sockets are
-    * closed, permits are released, buffers returned to the pool.
+    * A snapshot alone is not enough: an HTTP/2 connection fiber that is still processing a request
+    * when shutdown starts can fork a handler after an earlier snapshot. Looping re-polls the queue
+    * after each pass so helpers forked after the snapshot are also interrupted and awaited, and
+    * connection fibers are drained in the same loop so they cannot fork new handlers after it
+    * completes.
     *
-    * The queue is snapshotted before iteration — new fibers can't be added once accept loops have
-    * exited, but a stable list avoids mutation-during-iteration. Every fiber is awaited — even
-    * already-completed fibers may have pending finalizers — and each await is bounded by
-    * gracefulShutdownTimeout so a handler that ignores interruption cannot stall shutdown forever.
-    * Per-fiber errors are swallowed; shutdown must complete.
+    * Every await is bounded by the remaining share of `gracefulShutdownTimeout`, so a stuck handler
+    * cannot stall shutdown beyond the configured deadline. Completed fibers are awaited as well;
+    * their finalizers must have run before shutdown returns. Per-fiber errors are swallowed;
+    * shutdown must complete.
     *
     * Inspired by RuntimeBackendAdapter.shutdownRootFibers but operating on our per-server tracker
     * rather than the runtime-global queue. Also blocks on InterruptCause.ParentTerminated to signal
@@ -1661,29 +1664,49 @@ private[server] final class NativeHttpServer(
     val parentId = FiberId.fresh()
     val cause = InterruptCause.ParentTerminated(parentId, Exit.Success(()))
     val queue = handlerTracker.queue
+    val timeoutNanos = math.max(0L, gracefulShutdownTimeout.toNanos)
+    val deadline = System.nanoTime() + timeoutNanos
 
-    val fibers = scala.collection.mutable.ListBuffer.empty[UnifiedFiber[?, ?]]
-    var f = Option(queue.poll())
-    while f.nonEmpty do {
-      fibers += f.get
-      f = Option(queue.poll())
-    }
+    def remainingNanos(): Long = math.max(0L, deadline - System.nanoTime())
 
-    fibers.foreach { fiber =>
-      try {
-        val active = fiber.currentState match {
-          case _: UnifiedFiberState.Active[?, ?] => true
-          case _: UnifiedFiberState.Completed[?, ?] => false
+    var continue = true
+    while continue do {
+      val fibers = scala.collection.mutable.ListBuffer.empty[UnifiedFiber[?, ?]]
+      var f = Option(queue.poll())
+      while f.nonEmpty do {
+        fibers += f.get
+        f = Option(queue.poll())
+      }
+
+      if fibers.isEmpty then continue = false
+      else {
+        var deadlineReached = false
+        val iterator = fibers.iterator
+        while iterator.hasNext && !deadlineReached do {
+          val fiber = iterator.next()
+          if remainingNanos() <= 0L then deadlineReached = true
+          else {
+            try {
+              val active = fiber.currentState match {
+                case _: UnifiedFiberState.Active[?, ?] => true
+                case _: UnifiedFiberState.Completed[?, ?] => false
+              }
+              if active then {
+                fiber.interrupt(cause).attempt.unsafeRunSync(): Unit
+              }
+              val remaining = remainingNanos()
+              if remaining > 0L then {
+                fiber.await
+                  .timeout(java.time.Duration.ofNanos(remaining))
+                  .attempt
+                  .unsafeRunSync(): Unit
+              }
+            } catch {
+              case _: Exception => ()
+            }
+          }
         }
-        if active then {
-          fiber.interrupt(cause).attempt.unsafeRunSync(): Unit
-        }
-        fiber.await
-          .timeout(java.time.Duration.ofMillis(gracefulShutdownTimeout.toMillis))
-          .attempt
-          .unsafeRunSync(): Unit
-      } catch {
-        case _: Exception => ()
+        if deadlineReached || remainingNanos() <= 0L then continue = false
       }
     }
   }

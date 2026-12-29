@@ -255,31 +255,42 @@ object H2StreamingTestSupport {
     TlsServerHandle(server, address, keystorePath)
   }
 
-  def withRawH2[A](
+  def openRawH2(
     address: ServerAddress,
     clientSettings: List[(Int, Int)] = Nil
-  )(script: (SSLSocket, OutputStream, DataInputStream) => A): A = {
+  ): (SSLSocket, OutputStream, DataInputStream) = {
     val raw = new Socket(address.host, address.port)
     try {
       trustAllSocketFactory.createSocket(raw, address.host, address.port, true) match {
         case tls: SSLSocket =>
-          try {
-            val params = tls.getSSLParameters
-            params.setApplicationProtocols(Array("h2"))
-            tls.setSSLParameters(params)
-            tls.setSoTimeout(5000)
-            tls.startHandshake()
+          val params = tls.getSSLParameters
+          params.setApplicationProtocols(Array("h2"))
+          tls.setSSLParameters(params)
+          tls.setSoTimeout(5000)
+          tls.startHandshake()
 
-            val out = tls.getOutputStream
-            out.write(ClientPreface)
-            writeFrame(out, FrameSettings, 0, 0, settingsPayload(clientSettings))
-            val in = new DataInputStream(tls.getInputStream)
-            script(tls, out, in)
-          } finally Try(tls.close()): Unit
+          val out = tls.getOutputStream
+          out.write(ClientPreface)
+          writeFrame(out, FrameSettings, 0, 0, settingsPayload(clientSettings))
+          out.flush()
+          (tls, out, new DataInputStream(tls.getInputStream))
         case other =>
           throw new IllegalStateException(s"expected an SSLSocket, got: ${other.getClass.getName}")
       }
-    } finally Try(raw.close()): Unit
+    } catch {
+      case e: Throwable =>
+        Try(raw.close()): Unit
+        throw e
+    }
+  }
+
+  def withRawH2[A](
+    address: ServerAddress,
+    clientSettings: List[(Int, Int)] = Nil
+  )(script: (SSLSocket, OutputStream, DataInputStream) => A): A = {
+    val (tls, out, in) = openRawH2(address, clientSettings)
+    try script(tls, out, in)
+    finally Try(tls.close()): Unit
   }
 
   def connectH2Client(address: ServerAddress)(using runtime: EruRuntime): (SSLSocketChannel, H2ClientConnection) = {
