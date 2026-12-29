@@ -127,6 +127,12 @@ class H2ClientConnectionSpec extends FunSuite {
       case update: WindowUpdateFrame if update.streamId == streamId => update.windowSizeIncrement
     }
 
+  private def waitUntil(timeoutMillis: Long, condition: => Boolean): Unit = {
+    val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
+    while !condition && System.nanoTime() < deadline do Thread.sleep(2L)
+    assert(condition, s"condition not reached within ${timeoutMillis}ms")
+  }
+
   private final class CountingChannel(
     delegate: ReadableByteChannel & WritableByteChannel
   ) extends WritableByteChannel
@@ -296,6 +302,57 @@ class H2ClientConnectionSpec extends FunSuite {
         assert(last.isEndStream, "final DATA must carry END_STREAM")
       case other =>
         fail(s"expected HEADERS and two DATA frames, got ${other.map(_.getClass.getSimpleName)}")
+    }
+  }
+
+  test("sendRequest parked on a zero connection window fails with ConnectionError when GOAWAY arrives") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    conn.connection.consumeConnectionSendWindow(65535).assertSuccess
+
+    val fiber = runtime
+      .fork(conn.sendRequest("POST", "/", "localhost", body = Some(Array.fill[Byte](16)('a'.toByte))))
+      .assertSuccess
+    waitUntil(2000, conn.connection.streamCount.assertSuccess == 1)
+
+    conn.connection.receiveGoaway(1, H2ErrorCode.EnhanceYourCalm).assertSuccess
+
+    fiber.await.timeout(java.time.Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+      case Result.Success(
+            Exit.Failure(
+              H2Error.ConnectionError(H2ErrorCode.EnhanceYourCalm, Some("connection going away"))
+            )
+          ) =>
+        ()
+      case Result.Success(other) => fail(s"expected ConnectionError(EnhanceYourCalm) after GOAWAY, got $other")
+      case Result.Failure(error) => fail(s"sendRequest did not terminate within 2s after GOAWAY: $error")
+    }
+  }
+
+  test("sendRequest parked on a zero stream window fails with StreamError(Cancel) after stream reset") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    conn.connection
+      .applyPeerSettings(List(SettingsEntry(H2Frame.SettingsParam.InitialWindowSize, 0)))
+      .assertSuccess
+
+    val fiber = runtime
+      .fork(conn.sendRequest("POST", "/", "localhost", body = Some(Array.fill[Byte](8)('b'.toByte))))
+      .assertSuccess
+    waitUntil(
+      2000,
+      conn.connection.getStream(1).assertSuccess.exists(_.state.assertSuccess == H2StreamState.Open)
+    )
+
+    val stream = conn.connection.getStream(1).assertSuccess.getOrElse(fail("stream 1 missing"))
+    stream.reset().assertSuccess
+    conn.connection.removeStream(1).assertSuccess
+
+    fiber.await.timeout(java.time.Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+      case Result.Success(Exit.Failure(H2Error.StreamError(1, H2ErrorCode.Cancel, Some("stream reset by peer")))) =>
+        ()
+      case Result.Success(other) => fail(s"expected StreamError(Cancel) after peer reset, got $other")
+      case Result.Failure(error) => fail(s"sendRequest did not terminate within 2s after reset: $error")
     }
   }
 

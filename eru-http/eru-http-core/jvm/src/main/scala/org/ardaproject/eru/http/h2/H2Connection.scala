@@ -51,7 +51,7 @@ final class H2Connection private (
   private val goawayStateRef: Ref[GoawayState],
   private val hpackEncoder: HpackEncoder,
   private val hpackDecoder: HpackDecoder,
-  private val connectionWindowAvailableSemaphore: Semaphore
+  private val connectionWindowWaitersRef: Ref[List[Promise[Nothing, Unit]]]
 )(using private val eruRuntime: EruRuntime) {
 
   /** Get peer's settings. */
@@ -94,6 +94,9 @@ final class H2Connection private (
 
   /** Get the number of streams (for debugging). */
   def streamCount: Eru[Nothing, Int] = streamsRef.get.map(_.size)
+
+  /** Highest peer-initiated stream ID registered on this connection (0 when none). */
+  def lastPeerStreamId: Eru[Nothing, Int] = lastPeerStreamIdRef.get
 
   /** Get the number of active streams (Open, HalfClosedLocal, HalfClosedRemote).
     *
@@ -370,8 +373,7 @@ final class H2Connection private (
 
   /** Replenish the connection-level send window (from WINDOW_UPDATE).
     *
-    * When the window transitions from ≤0 to >0, releases the connectionWindowAvailableSemaphore to
-    * wake up any waiting senders.
+    * When the new window is >0, wakes every registered connection-window waiter.
     *
     * @param increment
     *   window size increment
@@ -387,28 +389,70 @@ final class H2Connection private (
         (newWindow.toInt, Right((current, newWindow.toInt)))
       }
     }.flatMap {
-      case Right((oldWindow, newWindow)) =>
-        val shouldSignal = oldWindow <= 0 && newWindow > 0
-        if shouldSignal then {
-          connectionWindowAvailableSemaphore.release.eru.map(_ => newWindow)
-        } else {
-          Eru.succeed(newWindow)
-        }
+      case Right((_, newWindow)) =>
+        if newWindow > 0 then wakeAllConnectionWaiters.map(_ => newWindow)
+        else Eru.succeed(newWindow)
       case Left((_, error)) => Eru.fail(error)
     }
   }
 
-  /** Wait until the connection-level send window becomes available (>0).
+  /** Wait until the connection-level send window becomes available (>0) or the connection is going
+    * away.
     *
-    * This suspends the current fiber until replenishConnectionSendWindow signals that the window
-    * has transitioned from ≤0 to >0.
+    * Returns immediately when the send window is positive or GOAWAY was sent/received. Otherwise
+    * registers a waiter and re-checks after registration so a concurrent wakeup is not lost.
     *
     * @return
-    *   Suspending effect that completes when window is available
+    *   Suspending effect that completes when window is available or connection is going away
     */
-  def waitForConnectionWindowAvailable: Suspending[Nothing, Unit] = {
-    connectionWindowAvailableSemaphore.acquire
-  }
+  def waitForConnectionWindowAvailable: Suspending[Nothing, Unit] = new Suspending({
+    connectionSendWindowRef.get.flatMap { window =>
+      goawayStateRef.get.flatMap { goaway =>
+        if window > 0 || goaway.isGoingAway then Eru.unit
+        else {
+          Promise.make[Nothing, Unit](using eruRuntime).flatMap { promise =>
+            connectionWindowWaitersRef.update(promise :: _).flatMap { _ =>
+              connectionSendWindowRef.get.flatMap { latestWindow =>
+                goawayStateRef.get.flatMap { latestGoaway =>
+                  if latestWindow > 0 || latestGoaway.isGoingAway then {
+                    promise
+                      .succeed(())
+                      .eru
+                      .flatMap(_ => connectionWindowWaitersRef.update(_.filterNot(_ eq promise)))
+                      .map(_ => ())
+                  } else {
+                    promise.await.eru
+                      .flatMap(_ => connectionWindowWaitersRef.update(_.filterNot(_ eq promise)))
+                      .map(_ => ())
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  })
+
+  /** Register an additional waiter completed by window replenishment or GOAWAY wakeups. */
+  private[h2] def addConnectionWindowWaiter(promise: Promise[Nothing, Unit]): Eru[Nothing, Unit] =
+    connectionWindowWaitersRef.update(promise :: _).map(_ => ())
+
+  /** Remove a previously registered waiter. Safe when the waiter list was already drained. */
+  private[h2] def removeConnectionWindowWaiter(promise: Promise[Nothing, Unit]): Eru[Nothing, Unit] =
+    connectionWindowWaitersRef.update(_.filterNot(_ eq promise)).map(_ => ())
+
+  private def wakeAllConnectionWaiters: Eru[Nothing, Unit] =
+    connectionWindowWaitersRef.modify(waiters => (Nil, waiters)).flatMap { waiters =>
+      Eru.foreach(waiters)(promise => promise.succeed(()).eru).map(_ => ())
+    }
+
+  private def wakeAllGoawayWaiters: Eru[Nothing, Unit] =
+    wakeAllConnectionWaiters.flatMap { _ =>
+      streamsRef.get.flatMap { streams =>
+        Eru.foreach(streams.values.toList)(_.wakeWindowWaiters).map(_ => ())
+      }
+    }
 
   /** Consume from the connection-level receive window.
     *
@@ -461,6 +505,7 @@ final class H2Connection private (
     for {
       lastPeerId <- lastPeerStreamIdRef.get
       _ <- goawayStateRef.update(_.copy(sent = true))
+      _ <- wakeAllGoawayWaiters
     } yield lastPeerId
   }
 
@@ -475,7 +520,9 @@ final class H2Connection private (
     *   the error code
     */
   def receiveGoaway(lastStreamId: Int, errorCode: H2ErrorCode): Eru[Nothing, Unit] = {
-    goawayStateRef.update(_.copy(received = true, lastStreamId = lastStreamId, errorCode = errorCode)).map(_ => ())
+    goawayStateRef
+      .update(_.copy(received = true, lastStreamId = lastStreamId, errorCode = errorCode))
+      .flatMap(_ => wakeAllGoawayWaiters)
   }
 
   /** Encode headers using HPACK.
@@ -567,8 +614,8 @@ object H2Connection {
 
   /** Create a client connection.
     *
-    * Locally-initiated client stream IDs start at 1 (odd). The connection-window semaphore starts
-    * with 0 permits and is signalled when the window becomes available.
+    * Locally-initiated client stream IDs start at 1 (odd). The connection-window waiter list starts
+    * empty; waiters park only when the send window is not positive and GOAWAY is not set.
     *
     * @param localSettings
     *   settings to send to server
@@ -585,7 +632,7 @@ object H2Connection {
       lastLocalStreamIdRef <- Ref.make(-1)
       settingsAckedRef <- Ref.make(false)
       goawayStateRef <- Ref.make(GoawayState())
-      connectionWindowSemaphore <- Semaphore.make(0)
+      connectionWindowWaiters <- Ref.make(List.empty[Promise[Nothing, Unit]])
     } yield new H2Connection(
       isClient = true,
       localSettings = localSettings,
@@ -599,14 +646,14 @@ object H2Connection {
       goawayStateRef = goawayStateRef,
       hpackEncoder = HpackEncoder(),
       hpackDecoder = HpackDecoder(),
-      connectionWindowAvailableSemaphore = connectionWindowSemaphore
+      connectionWindowWaitersRef = connectionWindowWaiters
     )
   }
 
   /** Create a server connection.
     *
-    * Locally-initiated server stream IDs start at 2 (even). The connection-window semaphore starts
-    * with 0 permits and is signalled when the window becomes available.
+    * Locally-initiated server stream IDs start at 2 (even). The connection-window waiter list
+    * starts empty; waiters park only when the send window is not positive and GOAWAY is not set.
     *
     * @param localSettings
     *   settings to send to client
@@ -623,7 +670,7 @@ object H2Connection {
       lastLocalStreamIdRef <- Ref.make(0)
       settingsAckedRef <- Ref.make(false)
       goawayStateRef <- Ref.make(GoawayState())
-      connectionWindowSemaphore <- Semaphore.make(0)
+      connectionWindowWaiters <- Ref.make(List.empty[Promise[Nothing, Unit]])
     } yield new H2Connection(
       isClient = false,
       localSettings = localSettings,
@@ -637,7 +684,7 @@ object H2Connection {
       goawayStateRef = goawayStateRef,
       hpackEncoder = HpackEncoder(),
       hpackDecoder = HpackDecoder(),
-      connectionWindowAvailableSemaphore = connectionWindowSemaphore
+      connectionWindowWaitersRef = connectionWindowWaiters
     )
   }
 }
