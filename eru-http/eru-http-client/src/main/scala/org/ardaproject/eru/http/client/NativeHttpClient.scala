@@ -1553,32 +1553,55 @@ private[client] final class NativeHttpClient(
 
   /** Wrap socket with TLS/SSL
     *
-    * Creates an SSLSocketChannel that encrypts/decrypts data transparently. The handshake is
-    * performed synchronously (fine on Virtual Threads).
+    * Creates an SSLSocketChannel that encrypts/decrypts data transparently and performs the TLS
+    * handshake under a deadline of `config.connectTimeout`. The deadline interrupts the blocking
+    * handshake and awaits its termination before failing with `HttpError.TimeoutError`. On timeout
+    * or handshake failure the underlying socket is closed without a TLS close-notify write, so no
+    * channel or pooled connection survives; non-timeout failures keep the `NetworkError` shape.
     */
   private def wrapWithTLS(
     socket: SocketChannel,
     host: String,
     port: Int,
     ctx: SSLContext
-  ): Eru[HttpError, SSLSocketChannel] =
-    Eru.effect {
-      val alpnProtocols =
-        if config.enableHttp2 then SSLSocketChannel.Http2Protocols else SSLSocketChannel.Http1Protocols
-      val sslChannel = SSLSocketChannel.client(
-        socket,
-        ctx,
-        host,
-        port,
-        verifyHostname = config.tlsConfig.verifyHostname,
-        alpnProtocols = alpnProtocols,
-        protocols = config.tlsConfig.protocols,
-        cipherSuites = config.tlsConfig.cipherSuites,
-        namedGroups = config.tlsConfig.namedGroups
-      )
-      sslChannel.doHandshake()
-      sslChannel
-    }.mapError(e => HttpError.NetworkError(s"TLS handshake failed: ${e.getMessage}", Some(e)))
+  ): Eru[HttpError, SSLSocketChannel] = {
+    val handshakeDeadline = java.time.Duration.ofMillis(config.connectTimeout.toMillis)
+    val handshake: Eru[HttpError, SSLSocketChannel] =
+      Eru.effect {
+        val alpnProtocols =
+          if config.enableHttp2 then SSLSocketChannel.Http2Protocols else SSLSocketChannel.Http1Protocols
+        val sslChannel = SSLSocketChannel.client(
+          socket,
+          ctx,
+          host,
+          port,
+          verifyHostname = config.tlsConfig.verifyHostname,
+          alpnProtocols = alpnProtocols,
+          protocols = config.tlsConfig.protocols,
+          cipherSuites = config.tlsConfig.cipherSuites,
+          namedGroups = config.tlsConfig.namedGroups
+        )
+        sslChannel.doHandshake()
+        sslChannel
+      }
+        .mapError(e => HttpError.NetworkError(s"TLS handshake failed: ${e.getMessage}", Some(e)))
+
+    handshake
+      .timeoutAwaitingCleanup(handshakeDeadline)
+      .mapError {
+        case _: TimeoutException =>
+          HttpError.TimeoutError(s"TLS handshake timeout to $host:$port after ${config.connectTimeout}")
+        case e: HttpError => e
+        case e: Throwable => HttpError.NetworkError(s"TLS handshake failed: ${e.getMessage}", Some(e))
+      }
+      .tapError { _ =>
+        Eru.effect {
+          try socket.close()
+          catch { case NonFatal(_) => () }
+        }.attempt
+          .map(_ => ())
+      }
+  }
 
   private def hadSupportedEncoding(response: Response[Body]): Eru[HttpError, Boolean] =
     contentEncodingList(response.headers).map(_.exists(isSizeChangingSupported))

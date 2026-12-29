@@ -7,7 +7,9 @@ import org.ardaproject.eru.http.{ContentEncoding, TlsConfig}
 /** Configuration for HTTP client behavior.
   *
   * @param connectTimeout
-  *   Maximum time to wait for a connection to be established
+  *   Maximum time to wait for a connection to be established: TCP connect and the TLS handshake,
+  *   including ALPN negotiation. A handshake that exceeds this deadline fails with
+  *   `HttpError.TimeoutError` and closes the socket.
   * @param requestTimeout
   *   Timeout applied independently to each phase of a request (request write and response read); a
   *   full cycle can take up to about twice this value
