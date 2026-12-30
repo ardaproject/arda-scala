@@ -4,6 +4,7 @@ import munit.FunSuite
 
 import java.io.{ByteArrayOutputStream, DataInputStream, EOFException, InputStream}
 import java.net.{Socket, SocketTimeoutException}
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Duration
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
@@ -210,6 +211,21 @@ class H2cServerSpec extends FunSuite {
       (frames, dataText(frames, 1))
     }
 
+  private def readFramesUntilEof(in: DataInputStream, maxFrames: Int = 64): List[RawFrame] = {
+    val frames = scala.collection.mutable.ListBuffer.empty[RawFrame]
+    var done = false
+    while !done && frames.length < maxFrames do {
+      try frames += readFrame(in)
+      catch {
+        case e: SocketTimeoutException => throw e
+        case _: EOFException => done = true
+        case e: java.io.IOException => throw new AssertionError(s"expected clean EOF, got: ${e.getMessage}")
+      }
+    }
+    assert(done, s"connection did not close within $maxFrames frames; frames: ${describe(frames.toList)}")
+    frames.toList
+  }
+
   test("plaintext listener with h2c enabled serves h2c GET and POST and an ordinary HTTP/1.1 GET and POST") {
     val handler: RequestHandler = req =>
       bodyAsString(req.body).flatMap { body =>
@@ -383,6 +399,70 @@ class H2cServerSpec extends FunSuite {
         s"expected Connection: close: $malformedResponse"
       )
       assert(!malformedResponse.contains("SM\r\n"), "malformed preface must not be routed to HTTP/2")
+    }
+  }
+
+  test("full h2c preface without a SETTINGS frame closes within readHeaderTimeout and later requests succeed") {
+    val calls = new AtomicInteger(0)
+    val handler: RequestHandler =
+      _ => Eru.effectTotal { calls.incrementAndGet(): Unit }.map(_ => Response.ok(Body.Text("ok")))
+
+    withH2cServer(handler, _.withReadHeaderTimeout(400.millis)) { address =>
+      val socket = new Socket(address.host, address.port)
+      try {
+        socket.setSoTimeout(3000)
+        val started = System.nanoTime()
+        val out = socket.getOutputStream
+        out.write(ClientPreface)
+        out.flush()
+        val frames = readFramesUntilEof(new DataInputStream(socket.getInputStream))
+        val elapsedMillis = (System.nanoTime() - started) / 1_000_000L
+        println(s"full-preface stall close elapsed=${elapsedMillis}ms frames=${describe(frames)}")
+        assert(elapsedMillis < 2500L, s"full-preface stall close took ${elapsedMillis}ms")
+        assert(
+          frames.forall(f => f.frameType == FrameSettings && f.streamId == 0 && (f.flags & FlagAck) == 0),
+          s"full-preface stall must not serve a request; frames: ${describe(frames)}"
+        )
+        assertEquals(calls.get(), 0, "no request may reach the handler without a SETTINGS frame")
+      } finally Try(socket.close()): Unit
+
+      val h1 = SimpleHttpClient.get(s"http://${address.host}:${address.port}/after-stall-h1", connectionClose = true)
+      assertEquals(h1.status, 200, s"h1 after full-preface stall: ${h1.status}")
+      val (frames, body) = h2cSimpleGet(address, "/after-stall-h2c")
+      assertEquals(statusOf(frames, 1), Some("200"), s"h2c after full-preface stall: ${describe(frames)}")
+      assertEquals(body, "ok")
+    }
+  }
+
+  test("plaintext peer GOAWAY answers one GOAWAY(NoError), closes cleanly, and a fresh h2c connection succeeds") {
+    val handler: RequestHandler = _ => Eru.succeed(Response.ok(Body.Text("ok")))
+    val peerCode = H2ErrorCode.ProtocolError.value
+
+    withH2cServer(handler) { address =>
+      withRawH2c(address) { (_, out, in) =>
+        val goawayPayload = ByteBuffer.allocate(8).putInt(0).putInt(peerCode).array()
+        writeFrame(out, FrameGoAway, 0, 0, goawayPayload)
+        writeFrame(out, FramePing, 0, 0, Array[Byte]('h', '2', 'c', 'g', 'o', 'a', 'w', 'y'))
+        out.flush()
+
+        val frames = readFramesUntilEof(in)
+        println(s"plaintext peer GOAWAY frames=${describe(frames)}")
+        val goaways = frames.filter(_.frameType == FrameGoAway)
+        assertEquals(goaways.length, 1, s"expected one server GOAWAY; frames: ${describe(frames)}")
+        assertEquals(goaways.head.goAwayErrorCode, Some(H2ErrorCode.NoError.value))
+        assert(
+          goaways.head.goAwayErrorCode != Some(peerCode),
+          s"server must not echo the peer GOAWAY code; frames: ${describe(frames)}"
+        )
+        assert(
+          !frames.exists(_.frameType == FrameRstStream),
+          s"peer GOAWAY must not produce RST_STREAM; frames: ${describe(frames)}"
+        )
+      }
+
+      val (freshFrames, freshBody) = h2cSimpleGet(address, "/fresh-after-goaway")
+      assertEquals(statusOf(freshFrames, 1), Some("200"), s"fresh h2c connection: ${describe(freshFrames)}")
+      assertEquals(freshBody, "ok")
     }
   }
 
