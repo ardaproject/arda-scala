@@ -1,6 +1,7 @@
 package org.ardaproject.sarati.xpath
 
 import org.ardaproject.sarati.ast.xml.*
+import org.ardaproject.sarati.codec.Eval
 
 object XPathEval {
 
@@ -8,17 +9,30 @@ object XPathEval {
   // String values
   // ==========================================================================
 
-  /** Concatenation of all descendant text (CDATA folded in) in document order. Recursion depth
-    * equals document depth — the same bound as Spark's own DOM.
+  /** Concatenation of all descendant text (CDATA folded in) in document order. The traversal uses
+    * an explicit heap worklist instead of host-stack recursion; time is linear in the visited nodes
+    * and memory is proportional to the document model and the accumulated result. [[stringValue]]
+    * uses this traversal for document and element nodes.
     */
-  def descendantText(node: XNode): String = node match {
-    case t: TextNode => t.text
-    case _ => node.children.map(descendantText).mkString
+  def descendantText(node: XNode): String = {
+    val builder = new StringBuilder
+    val worklist = new scala.collection.mutable.ArrayDeque[XNode]
+    worklist.append(node)
+    while worklist.nonEmpty do {
+      worklist.removeLast() match {
+        case t: TextNode => builder.append(t.text)
+        case other =>
+          val it = other.children.reverseIterator
+          while it.hasNext do worklist.append(it.next())
+      }
+    }
+    builder.toString
   }
 
   /** The XPath 1.0 string-value of a node: text and CDATA as-is, attribute values, comment and PI
     * content (no target), and for elements and the document the concatenation of all descendant
-    * text ([[descendantText]]).
+    * text ([[descendantText]]). Document and element nodes share the iterative traversal contract
+    * of [[descendantText]].
     */
   def stringValue(node: XNode): String = node match {
     case _: Document => descendantText(node)
@@ -35,6 +49,12 @@ object XPathEval {
 
   /** Entry point: evaluates `expr` against a parsed document. The context node is the document node
     * itself, with proximity position 1 and context size 1.
+    *
+    * Expression evaluation runs on an [[Eval]] trampoline: recursion over expression depth is
+    * heap-bounded through suspended frames, with no fixed expression-depth limit imposed by the
+    * evaluator. Document traversal ([[descendantText]] and [[stringValue]]) is iterative and linear
+    * in the visited nodes, and memory is proportional to the document model and the accumulated
+    * result. Operations over node-sets retain their existing sorting and merging costs.
     */
   def eval(expr: XPathExpr, doc: XmlDocument): Either[XPathError, XPathValue] = {
     val document = wrapDocument(doc)
@@ -42,99 +62,142 @@ object XPathEval {
   }
 
   /** Entry point: evaluates `expr` in the given [[Context]], for callers holding a document already
-    * wrapped with [[wrapDocument]].
+    * wrapped with [[wrapDocument]]. Expression evaluation is stack-safe through the [[Eval]]
+    * trampoline; see the document entry point for the depth and cost contract.
     */
   def eval(expr: XPathExpr, context: Context): Either[XPathError, XPathValue] =
-    evalExpr(expr, context)
+    evalExpr(expr, context).run()
 
   // ==========================================================================
   // Expression evaluation
   // ==========================================================================
 
-  private def evalExpr(expr: XPathExpr, ctx: Context): Either[XPathError, XPathValue] =
-    expr match {
-      case XPathExpr.Or(l, r) =>
-        evalExpr(l, ctx) match {
-          case Left(e) => Left(e)
-          case Right(lv) =>
-            if toBool(lv) then Right(XPathValue.Bool(true))
-            else evalExpr(r, ctx).map(rv => XPathValue.Bool(toBool(rv)))
-        }
-
-      case XPathExpr.And(l, r) =>
-        evalExpr(l, ctx) match {
-          case Left(e) => Left(e)
-          case Right(lv) =>
-            if !toBool(lv) then Right(XPathValue.Bool(false))
-            else evalExpr(r, ctx).map(rv => XPathValue.Bool(toBool(rv)))
-        }
-
-      case XPathExpr.Comparison(l, r, op) =>
-        for {
-          lv <- evalExpr(l, ctx)
-          rv <- evalExpr(r, ctx)
-          res <- compare(lv, rv, op)
-        } yield res
-
-      case XPathExpr.Arithmetic(l, r, op) =>
-        for {
-          lv <- evalExpr(l, ctx)
-          rv <- evalExpr(r, ctx)
-        } yield XPathValue.Number(applyArith(toNumberOrNaN(lv), toNumberOrNaN(rv), op))
-
-      case XPathExpr.Negation(inner) =>
-        evalExpr(inner, ctx).map(v => XPathValue.Number(-toNumberOrNaN(v)))
-
-      case XPathExpr.Union(l, r) =>
-        for {
-          lv <- evalExpr(l, ctx)
-          rv <- evalExpr(r, ctx)
-          res <- (lv, rv) match {
-            case (XPathValue.NodeSet(a), XPathValue.NodeSet(b)) =>
-              Right(XPathValue.NodeSet(mergeDocumentOrder(a, b)))
-            case _ => Left(XPathError.Invalid("union operands must be node-sets"))
+  private def evalExpr(
+    expr: XPathExpr,
+    ctx: Context
+  ): Eval[Either[XPathError, XPathValue]] =
+    Eval.defer {
+      expr match {
+        case XPathExpr.Or(l, r) =>
+          evalExpr(l, ctx).flatMap {
+            case Left(e) => Eval.now(Left(e))
+            case Right(lv) =>
+              if toBool(lv) then Eval.now(Right(XPathValue.Bool(true)))
+              else
+                evalExpr(r, ctx).map {
+                  case Left(e) => Left(e)
+                  case Right(rv) => Right(XPathValue.Bool(toBool(rv)))
+                }
           }
-        } yield res
 
-      case XPathExpr.Path(isAbsolute, steps) =>
-        if isAbsolute then {
-          val doc = ctx.node.doc
-          if steps.isEmpty then Right(XPathValue.NodeSet(List(doc)))
-          else
-            evalSteps(steps, Context(doc, 1, 1), List(doc)).map { nodes =>
-              XPathValue.NodeSet(sortDocumentOrder(nodes))
+        case XPathExpr.And(l, r) =>
+          evalExpr(l, ctx).flatMap {
+            case Left(e) => Eval.now(Left(e))
+            case Right(lv) =>
+              if !toBool(lv) then Eval.now(Right(XPathValue.Bool(false)))
+              else
+                evalExpr(r, ctx).map {
+                  case Left(e) => Left(e)
+                  case Right(rv) => Right(XPathValue.Bool(toBool(rv)))
+                }
+          }
+
+        case XPathExpr.Comparison(l, r, op) =>
+          evalExpr(l, ctx).flatMap {
+            case Left(e) => Eval.now(Left(e))
+            case Right(lv) =>
+              evalExpr(r, ctx).flatMap {
+                case Left(e) => Eval.now(Left(e))
+                case Right(rv) => Eval.now(compare(lv, rv, op))
+              }
+          }
+
+        case XPathExpr.Arithmetic(l, r, op) =>
+          evalExpr(l, ctx).flatMap {
+            case Left(e) => Eval.now(Left(e))
+            case Right(lv) =>
+              evalExpr(r, ctx).map {
+                case Left(e) => Left(e)
+                case Right(rv) =>
+                  Right(XPathValue.Number(applyArith(toNumberOrNaN(lv), toNumberOrNaN(rv), op)))
+              }
+          }
+
+        case XPathExpr.Negation(inner) =>
+          evalExpr(inner, ctx).map {
+            case Left(e) => Left(e)
+            case Right(v) => Right(XPathValue.Number(-toNumberOrNaN(v)))
+          }
+
+        case XPathExpr.Union(l, r) =>
+          evalExpr(l, ctx).flatMap {
+            case Left(e) => Eval.now(Left(e))
+            case Right(lv) =>
+              evalExpr(r, ctx).map {
+                case Left(e) => Left(e)
+                case Right(rv) =>
+                  (lv, rv) match {
+                    case (XPathValue.NodeSet(a), XPathValue.NodeSet(b)) =>
+                      Right(XPathValue.NodeSet(mergeDocumentOrder(a, b)))
+                    case _ => Left(XPathError.Invalid("union operands must be node-sets"))
+                  }
+              }
+          }
+
+        case XPathExpr.Path(isAbsolute, steps) =>
+          if isAbsolute then {
+            val doc = ctx.node.doc
+            if steps.isEmpty then Eval.now(Right(XPathValue.NodeSet(List(doc))))
+            else
+              evalSteps(steps, Context(doc, 1, 1), List(doc)).map {
+                case Left(e) => Left(e)
+                case Right(nodes) => Right(XPathValue.NodeSet(sortDocumentOrder(nodes)))
+              }
+          } else {
+            evalSteps(steps, ctx, List(ctx.node)).map {
+              case Left(e) => Left(e)
+              case Right(nodes) => Right(XPathValue.NodeSet(sortDocumentOrder(nodes)))
             }
-        } else {
-          evalSteps(steps, ctx, List(ctx.node)).map { nodes =>
-            XPathValue.NodeSet(sortDocumentOrder(nodes))
           }
-        }
 
-      case XPathExpr.Filter(primary, predicates, steps) =>
-        for {
-          pv <- evalExpr(primary, ctx)
-          startNodes <- pv match {
-            case XPathValue.NodeSet(nodes) => Right(nodes)
-            // the primary's node-set is document-ordered by construction, so predicate
-            // positions run in document order per XPath 1.0 §2.4/§3.3
-            case _ if predicates.nonEmpty =>
-              Left(XPathError.Invalid("filter predicates require a node-set primary"))
-            case _ =>
-              if steps.isEmpty then Right(List.empty)
-              else Left(XPathError.Invalid("location steps require a node-set primary"))
+        case XPathExpr.Filter(primary, predicates, steps) =>
+          evalExpr(primary, ctx).flatMap {
+            case Left(e) => Eval.now(Left(e))
+            case Right(pv) =>
+              val startNodes: Either[XPathError, List[XNode]] = pv match {
+                case XPathValue.NodeSet(nodes) => Right(nodes)
+                // the primary's node-set is document-ordered by construction, so predicate
+                // positions run in document order per XPath 1.0 §2.4/§3.3
+                case _ if predicates.nonEmpty =>
+                  Left(XPathError.Invalid("filter predicates require a node-set primary"))
+                case _ =>
+                  if steps.isEmpty then Right(List.empty)
+                  else Left(XPathError.Invalid("location steps require a node-set primary"))
+              }
+              startNodes match {
+                case Left(e) => Eval.now(Left(e))
+                case Right(nodes) =>
+                  val filteredEval: Eval[Either[XPathError, List[XNode]]] =
+                    if predicates.isEmpty then Eval.now(Right(nodes))
+                    else applyPredicates(nodes, predicates)
+                  filteredEval.flatMap {
+                    case Left(e) => Eval.now(Left(e))
+                    case Right(filtered) =>
+                      if steps.isEmpty then Eval.now(Right(XPathValue.NodeSet(sortDocumentOrder(filtered))))
+                      else
+                        evalSteps(steps, Context(ctx.node, ctx.position, ctx.size), filtered).map {
+                          case Left(e) => Left(e)
+                          case Right(out) => Right(XPathValue.NodeSet(sortDocumentOrder(out)))
+                        }
+                  }
+              }
           }
-          filtered <-
-            if predicates.isEmpty then Right(startNodes)
-            else applyPredicates(startNodes, predicates)
-          out <-
-            if steps.isEmpty then Right(filtered)
-            else evalSteps(steps, Context(ctx.node, ctx.position, ctx.size), filtered)
-        } yield XPathValue.NodeSet(sortDocumentOrder(out))
 
-      case XPathExpr.Literal(v) => Right(XPathValue.Str(v))
-      case XPathExpr.Number(v) => Right(XPathValue.Number(v))
-      case XPathExpr.VariableRef(n) => Left(XPathError.Unsupported(s"variable references ($n)"))
-      case XPathExpr.FunctionCall(name, args) => evalFunction(name, args, ctx)
+        case XPathExpr.Literal(v) => Eval.now(Right(XPathValue.Str(v)))
+        case XPathExpr.Number(v) => Eval.now(Right(XPathValue.Number(v)))
+        case XPathExpr.VariableRef(n) => Eval.now(Left(XPathError.Unsupported(s"variable references ($n)")))
+        case XPathExpr.FunctionCall(name, args) => evalFunction(name, args, ctx)
+      }
     }
 
   /** Multi-step evaluation: each step applies to every node the previous steps produced. Step
@@ -144,63 +207,88 @@ object XPathEval {
     steps: List[Step],
     ctx: Context,
     start: List[XNode]
-  ): Either[XPathError, List[XNode]] =
-    steps match {
-      case Nil => Right(start)
-      case step :: rest =>
-        val outcomes = start.map(n => evalStep(step, n))
-        outcomes.find(_.isLeft) match {
-          case Some(Left(e)) => Left(e)
-          case _ =>
-            val nodeLists = outcomes.collect { case Right(ns) => ns }
-            val merged = nodeLists.foldLeft(List.empty[XNode])((acc, l) => mergeDocumentOrder(acc, l))
-            evalSteps(rest, ctx, merged)
-        }
+  ): Eval[Either[XPathError, List[XNode]]] =
+    Eval.defer {
+      steps match {
+        case Nil => Eval.now(Right(start))
+        case step :: rest =>
+          evalStepOutcomes(step, start).flatMap { outcomes =>
+            outcomes.find(_.isLeft) match {
+              case Some(Left(e)) => Eval.now(Left(e))
+              case _ =>
+                val nodeLists = outcomes.collect { case Right(ns) => ns }
+                val merged = nodeLists.foldLeft(List.empty[XNode])((acc, l) => mergeDocumentOrder(acc, l))
+                evalSteps(rest, ctx, merged)
+            }
+          }
+      }
     }
+
+  /** Evaluates one step for every starting node in source order and keeps all outcomes before
+    * selecting the first failure, matching the original step-failure semantics.
+    */
+  private def evalStepOutcomes(
+    step: Step,
+    nodes: List[XNode]
+  ): Eval[List[Either[XPathError, List[XNode]]]] = {
+    def loop(
+      remaining: List[XNode],
+      acc: List[Either[XPathError, List[XNode]]]
+    ): Eval[List[Either[XPathError, List[XNode]]]] =
+      remaining match {
+        case Nil => Eval.now(acc.reverse)
+        case n :: tail =>
+          evalStep(step, n).flatMap(outcome => loop(tail, outcome :: acc))
+      }
+    Eval.defer(loop(nodes, Nil))
+  }
 
   /** One step from a single context node: axis walk (in proximity order), node-test filter,
     * predicates applied with per-node positions. The namespace axis returns empty (documented
     * divergence).
     */
-  private def evalStep(step: Step, node: XNode): Either[XPathError, List[XNode]] =
-    step.axis match {
-      case Axis.Namespace => Right(List.empty)
-      case axis =>
-        val axisNodes = walkAxis(axis, node)
-        val tested = axisNodes.filter(matchesTest(_, step.test))
-        val proximity = if Axis.isReverse(axis) then tested.reverse else tested
-        applyPredicates(proximity, step.predicates)
+  private def evalStep(step: Step, node: XNode): Eval[Either[XPathError, List[XNode]]] =
+    Eval.defer {
+      step.axis match {
+        case Axis.Namespace => Eval.now(Right(List.empty))
+        case axis =>
+          val axisNodes = walkAxis(axis, node)
+          val tested = axisNodes.filter(matchesTest(_, step.test))
+          val proximity = if Axis.isReverse(axis) then tested.reverse else tested
+          applyPredicates(proximity, step.predicates)
+      }
     }
 
   private def applyPredicates(
     nodes: List[XNode],
     predicates: List[XPathExpr]
-  ): Either[XPathError, List[XNode]] =
-    predicates match {
-      case Nil => Right(nodes)
-      case p :: rest =>
-        val size = nodes.size
-        val kept = scala.collection.mutable.ListBuffer.empty[XNode]
-        var idx = 0
-        var failure: Option[XPathError] = None
-        val it = nodes.iterator
-        while it.hasNext && failure.isEmpty do {
-          val n = it.next()
-          idx += 1
-          evalExpr(p, Context(n, idx, size)) match {
-            case Left(e) => failure = Some(e)
-            case Right(value) =>
-              val keep = value match {
-                case XPathValue.Number(d) => idx.toDouble == d // numeric predicate = position test
-                case other => toBool(other)
-              }
-              if keep then kept += n
-          }
-        }
-        failure match {
-          case Some(e) => Left(e)
-          case None => applyPredicates(kept.toList, rest)
-        }
+  ): Eval[Either[XPathError, List[XNode]]] =
+    Eval.defer {
+      predicates match {
+        case Nil => Eval.now(Right(nodes))
+        case p :: rest =>
+          val size = nodes.size
+          def loop(
+            remaining: List[XNode],
+            idx: Int,
+            kept: List[XNode]
+          ): Eval[Either[XPathError, List[XNode]]] =
+            remaining match {
+              case Nil => applyPredicates(kept.reverse, rest)
+              case n :: tail =>
+                val nextIdx = idx + 1
+                evalExpr(p, Context(n, nextIdx, size)).flatMap {
+                  case Left(e) => Eval.now(Left(e))
+                  case Right(value) =>
+                    val keep = value match {
+                      case XPathValue.Number(d) => nextIdx.toDouble == d // numeric predicate = position test
+                      case other => toBool(other)
+                    }
+                    loop(tail, nextIdx, if keep then n :: kept else kept)
+                }
+            }
+          loop(nodes, 0, Nil)
+      }
     }
 
   /** Axis walk. Forward axes return nodes in document order; reverse axes in reverse document order
@@ -415,65 +503,80 @@ object XPathEval {
     name: String,
     args: List[XPathExpr],
     ctx: Context
-  ): Either[XPathError, XPathValue] = {
-    def evalAll(as: List[XPathExpr]): Either[XPathError, List[XPathValue]] = {
-      as.foldLeft[Either[XPathError, List[XPathValue]]](Right(List.empty)) { (acc, a) =>
-        for {
-          tail <- acc
-          v <- evalExpr(a, ctx)
-        } yield tail :+ v
-      }
+  ): Eval[Either[XPathError, XPathValue]] = {
+    def evalAll(as: List[XPathExpr]): Eval[Either[XPathError, List[XPathValue]]] = {
+      def loop(
+        remaining: List[XPathExpr],
+        acc: List[XPathValue]
+      ): Eval[Either[XPathError, List[XPathValue]]] =
+        remaining match {
+          case Nil => Eval.now(Right(acc.reverse))
+          case a :: tail =>
+            evalExpr(a, ctx).flatMap {
+              case Left(e) => Eval.now(Left(e))
+              case Right(v) => loop(tail, v :: acc)
+            }
+        }
+      Eval.defer(loop(as, Nil))
     }
 
-    def expectArgs(n: Int): Either[XPathError, List[XPathValue]] = {
+    def expectArgs(n: Int): Eval[Either[XPathError, List[XPathValue]]] =
       if args.length != n then {
-        Left(XPathError.Invalid(s"$name expects $n argument(s), got ${args.length}"))
+        Eval.now(Left(XPathError.Invalid(s"$name expects $n argument(s), got ${args.length}")))
       } else {
         evalAll(args)
       }
-    }
 
-    def expectArgsAtLeast(n: Int): Either[XPathError, List[XPathValue]] = {
+    def expectArgsAtLeast(n: Int): Eval[Either[XPathError, List[XPathValue]]] =
       if args.length < n then {
-        Left(XPathError.Invalid(s"$name expects at least $n argument(s), got ${args.length}"))
+        Eval.now(Left(XPathError.Invalid(s"$name expects at least $n argument(s), got ${args.length}")))
       } else {
         evalAll(args)
       }
-    }
 
     def nodesOf(v: XPathValue): Either[XPathError, List[XNode]] = v match {
       case XPathValue.NodeSet(ns) => Right(ns)
       case _ => Left(XPathError.Invalid(s"$name requires a node-set argument"))
     }
 
+    def withResults(
+      vs: Eval[Either[XPathError, List[XPathValue]]]
+    )(f: List[XPathValue] => Either[XPathError, XPathValue]): Eval[Either[XPathError, XPathValue]] =
+      vs.map {
+        case Left(e) => Left(e)
+        case Right(list) => f(list)
+      }
+
     name match {
       case "last" => {
         if args.nonEmpty then {
-          Left(XPathError.Invalid("last() takes no arguments"))
+          Eval.now(Left(XPathError.Invalid("last() takes no arguments")))
         } else {
-          Right(XPathValue.Number(ctx.size.toDouble))
+          Eval.now(Right(XPathValue.Number(ctx.size.toDouble)))
         }
       }
       case "position" => {
         if args.nonEmpty then {
-          Left(XPathError.Invalid("position() takes no arguments"))
+          Eval.now(Left(XPathError.Invalid("position() takes no arguments")))
         } else {
-          Right(XPathValue.Number(ctx.position.toDouble))
+          Eval.now(Right(XPathValue.Number(ctx.position.toDouble)))
         }
       }
       case "count" => {
-        expectArgs(1).flatMap { vs =>
+        withResults(expectArgs(1)) { vs =>
           nodesOf(vs.head).map(ns => XPathValue.Number(ns.size.toDouble))
         }
       }
       case "id" => {
         // Documented divergence: no DTD ID-typing, so no ID attributes can exist.
-        expectArgs(1).map(_ => XPathValue.NodeSet(List.empty))
+        withResults(expectArgs(1))(_ => Right(XPathValue.NodeSet(List.empty)))
       }
       case "local-name" | "name" | "namespace-uri" => {
-        val vs = if args.isEmpty then Right(List(XPathValue.NodeSet(List(ctx.node)))) else evalAll(args)
-        vs.map { list =>
-          list.head match {
+        val vs: Eval[Either[XPathError, List[XPathValue]]] =
+          if args.isEmpty then Eval.now(Right(List(XPathValue.NodeSet(List(ctx.node)))))
+          else evalAll(args)
+        withResults(vs) { list =>
+          Right(list.head match {
             case XPathValue.NodeSet(ns) =>
               ns.minByOption(_.order) match {
                 case None => XPathValue.Str("")
@@ -486,40 +589,42 @@ object XPathEval {
               }
             // a non-node argument has no node and therefore no name/uri (an X0-pinned decision)
             case _ => XPathValue.Str("")
-          }
+          })
         }
       }
       case "string" => {
-        val vs = if args.isEmpty then Right(List(XPathValue.Str(stringValue(ctx.node)))) else evalAll(args)
-        vs.map(list => XPathValue.Str(asString(list.head)))
+        val vs: Eval[Either[XPathError, List[XPathValue]]] =
+          if args.isEmpty then Eval.now(Right(List(XPathValue.Str(stringValue(ctx.node)))))
+          else evalAll(args)
+        withResults(vs)(list => Right(XPathValue.Str(asString(list.head))))
       }
       case "concat" => {
-        expectArgsAtLeast(2).map(vs => XPathValue.Str(vs.map(asString).mkString))
+        withResults(expectArgsAtLeast(2))(vs => Right(XPathValue.Str(vs.map(asString).mkString)))
       }
       case "starts-with" => {
-        expectArgs(2).map(vs => XPathValue.Bool(asString(vs(0)).startsWith(asString(vs(1)))))
+        withResults(expectArgs(2))(vs => Right(XPathValue.Bool(asString(vs(0)).startsWith(asString(vs(1))))))
       }
       case "contains" => {
-        expectArgs(2).map(vs => XPathValue.Bool(asString(vs(0)).contains(asString(vs(1)))))
+        withResults(expectArgs(2))(vs => Right(XPathValue.Bool(asString(vs(0)).contains(asString(vs(1))))))
       }
       case "substring-before" => {
-        expectArgs(2).map { vs =>
+        withResults(expectArgs(2)) { vs =>
           val s = asString(vs(0))
           val sep = asString(vs(1))
           val i = s.indexOf(sep)
-          XPathValue.Str(if i < 0 then "" else s.substring(0, i))
+          Right(XPathValue.Str(if i < 0 then "" else s.substring(0, i)))
         }
       }
       case "substring-after" => {
-        expectArgs(2).map { vs =>
+        withResults(expectArgs(2)) { vs =>
           val s = asString(vs(0))
           val sep = asString(vs(1))
           val i = s.indexOf(sep)
-          XPathValue.Str(if i < 0 then "" else s.substring(i + sep.length))
+          Right(XPathValue.Str(if i < 0 then "" else s.substring(i + sep.length)))
         }
       }
       case "substring" => {
-        evalAll(args).flatMap { list =>
+        withResults(evalAll(args)) { list =>
           if list.length < 2 || list.length > 3 then {
             Left(XPathError.Invalid(s"substring expects 2 or 3 arguments, got ${list.length}"))
           } else {
@@ -535,15 +640,21 @@ object XPathEval {
         }
       }
       case "string-length" => {
-        val vs = if args.isEmpty then Right(List(XPathValue.Str(stringValue(ctx.node)))) else evalAll(args)
-        vs.map(list => XPathValue.Number(asString(list.head).length.toDouble))
+        val vs: Eval[Either[XPathError, List[XPathValue]]] =
+          if args.isEmpty then Eval.now(Right(List(XPathValue.Str(stringValue(ctx.node)))))
+          else evalAll(args)
+        withResults(vs)(list => Right(XPathValue.Number(asString(list.head).length.toDouble)))
       }
       case "normalize-space" => {
-        val vs = if args.isEmpty then Right(List(XPathValue.Str(stringValue(ctx.node)))) else evalAll(args)
-        vs.map(list => XPathValue.Str(asString(list.head).trim.split("\\s+").filter(_.nonEmpty).mkString(" ")))
+        val vs: Eval[Either[XPathError, List[XPathValue]]] =
+          if args.isEmpty then Eval.now(Right(List(XPathValue.Str(stringValue(ctx.node)))))
+          else evalAll(args)
+        withResults(vs)(list =>
+          Right(XPathValue.Str(asString(list.head).trim.split("\\s+").filter(_.nonEmpty).mkString(" ")))
+        )
       }
       case "translate" => {
-        expectArgs(3).map { vs =>
+        withResults(expectArgs(3)) { vs =>
           val s = asString(vs(0))
           val from = asString(vs(1))
           val to = asString(vs(2))
@@ -553,31 +664,31 @@ object XPathEval {
             else if i < to.length then to.charAt(i)
             else 0.toChar
           }.filter(_ != 0.toChar)
-          XPathValue.Str(mapped.mkString)
+          Right(XPathValue.Str(mapped.mkString))
         }
       }
       case "boolean" => {
-        expectArgs(1).map(vs => XPathValue.Bool(toBool(vs.head)))
+        withResults(expectArgs(1))(vs => Right(XPathValue.Bool(toBool(vs.head))))
       }
       case "not" => {
-        expectArgs(1).map(vs => XPathValue.Bool(!toBool(vs.head)))
+        withResults(expectArgs(1))(vs => Right(XPathValue.Bool(!toBool(vs.head))))
       }
       case "true" => {
         if args.nonEmpty then {
-          Left(XPathError.Invalid("true() takes no arguments"))
+          Eval.now(Left(XPathError.Invalid("true() takes no arguments")))
         } else {
-          Right(XPathValue.Bool(true))
+          Eval.now(Right(XPathValue.Bool(true)))
         }
       }
       case "false" => {
         if args.nonEmpty then {
-          Left(XPathError.Invalid("false() takes no arguments"))
+          Eval.now(Left(XPathError.Invalid("false() takes no arguments")))
         } else {
-          Right(XPathValue.Bool(false))
+          Eval.now(Right(XPathValue.Bool(false)))
         }
       }
       case "lang" => {
-        expectArgs(1).map { vs =>
+        withResults(expectArgs(1)) { vs =>
           val wanted = asString(vs.head).toLowerCase
           var cur: Option[XNode] = Some(ctx.node)
           var found: Option[String] = None
@@ -592,33 +703,35 @@ object XPathEval {
             cur = cur.get.parent
           }
           found match {
-            case None => XPathValue.Bool(false)
+            case None => Right(XPathValue.Bool(false))
             case Some(actual) =>
-              XPathValue.Bool(actual == wanted || actual.startsWith(wanted + "-"))
+              Right(XPathValue.Bool(actual == wanted || actual.startsWith(wanted + "-")))
           }
         }
       }
       case "number" => {
-        val vs = if args.isEmpty then Right(List(XPathValue.Str(stringValue(ctx.node)))) else evalAll(args)
-        vs.map(list => XPathValue.Number(toNumberOrNaN(list.head)))
+        val vs: Eval[Either[XPathError, List[XPathValue]]] =
+          if args.isEmpty then Eval.now(Right(List(XPathValue.Str(stringValue(ctx.node)))))
+          else evalAll(args)
+        withResults(vs)(list => Right(XPathValue.Number(toNumberOrNaN(list.head))))
       }
       case "sum" => {
-        expectArgs(1).flatMap { vs =>
+        withResults(expectArgs(1)) { vs =>
           nodesOf(vs.head).map(ns =>
             XPathValue.Number(ns.foldLeft(0.0)((acc, n) => acc + numberFromString(stringValue(n))))
           )
         }
       }
       case "floor" => {
-        expectArgs(1).map(vs => XPathValue.Number(math.floor(toNumberOrNaN(vs.head))))
+        withResults(expectArgs(1))(vs => Right(XPathValue.Number(math.floor(toNumberOrNaN(vs.head)))))
       }
       case "ceiling" => {
-        expectArgs(1).map(vs => XPathValue.Number(math.ceil(toNumberOrNaN(vs.head))))
+        withResults(expectArgs(1))(vs => Right(XPathValue.Number(math.ceil(toNumberOrNaN(vs.head)))))
       }
       case "round" => {
-        expectArgs(1).map(vs => XPathValue.Number(xpathRound(toNumberOrNaN(vs.head))))
+        withResults(expectArgs(1))(vs => Right(XPathValue.Number(xpathRound(toNumberOrNaN(vs.head)))))
       }
-      case other => Left(XPathError.Unsupported(s"function $other()"))
+      case other => Eval.now(Left(XPathError.Unsupported(s"function $other()")))
     }
   }
 
