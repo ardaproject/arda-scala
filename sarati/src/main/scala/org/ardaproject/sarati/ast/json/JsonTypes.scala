@@ -1,6 +1,9 @@
 package org.ardaproject.sarati.ast.json
 
+import scala.collection.mutable.ArrayDeque
 import scala.language.strictEquality
+
+import org.ardaproject.sarati.StringSink
 
 /** A parsed JSON value. Numbers are `Double` — JSON integers outside the exact-`Double` range
   * (2^53) lose precision once parsed; there is no integer variant.
@@ -51,25 +54,108 @@ val prettyFormat: JsonFormatConfig = (
   * standard short escapes; whole numbers within `Long` range print without a decimal point (`1` not
   * `1.0`), larger whole numbers print in exponent form (`1.0E20`), and non-finite doubles (`NaN`,
   * the infinities — unrepresentable in JSON) print as `null`. The formatter is canonical: a
-  * [[JsonValue.Number]]'s preserved `raw` token is not consulted.
+  * [[JsonValue.Number]]'s preserved `raw` token is not consulted. The traversal uses an explicit
+  * heap worklist, so host stack use is constant in nesting depth. Indented output is Θ(depth²)
+  * bytes in the nesting depth; use [[formatJsonTo]] to stream it without retaining the result.
   */
-def formatJson(value: JsonValue, config: JsonFormatConfig = compactFormat): String =
-  formatJsonValue(value, 0, config)
+def formatJson(value: JsonValue, config: JsonFormatConfig = compactFormat): String = {
+  val builder = new StringBuilder
+  formatJsonTo(value, StringSink.forBuilder(builder), config)
+  builder.toString
+}
 
-private def formatJsonValue(value: JsonValue, depth: Int, config: JsonFormatConfig): String =
-  value match {
-    case JsonValue.Null => "null"
-    case JsonValue.Bool(b) => b.toString
-    case JsonValue.Number(n, _) =>
-      n match {
-        case _ if n.isNaN || n.isInfinite => "null"
-        case _ if n.isWhole && n.abs <= Long.MaxValue.toDouble => n.toLong.toString
-        case _ => n.toString
-      }
-    case JsonValue.Str(s) => formatJsonString(s)
-    case JsonValue.Array(elements) => formatJsonArray(elements, depth, config)
-    case JsonValue.Object(fields) => formatJsonObject(fields, depth, config)
+/** Streams `value` as JSON text to `sink` in emission order using an explicit heap worklist, so
+  * host stack use is constant in nesting depth. Output matches [[formatJson]] for the same
+  * `config`. Indented output is Θ(depth²) bytes in the nesting depth; streaming bounds retained
+  * memory rather than emitted bytes.
+  */
+def formatJsonTo(value: JsonValue, sink: StringSink, config: JsonFormatConfig = compactFormat): Unit = {
+  sealed trait JsonStep
+  final case class ValueStep(value: JsonValue, depth: Int) extends JsonStep
+  final case class TextStep(text: String) extends JsonStep
+
+  val worklist = new ArrayDeque[JsonStep]
+  worklist.append(ValueStep(value, 0))
+  while worklist.nonEmpty do {
+    worklist.removeLast() match {
+      case TextStep(text) => sink.write(text)
+      case ValueStep(current, depth) =>
+        current match {
+          case JsonValue.Null => sink.write("null")
+          case JsonValue.Bool(b) => sink.write(b.toString)
+          case JsonValue.Number(n, _) =>
+            n match {
+              case _ if n.isNaN || n.isInfinite => sink.write("null")
+              case _ if n.isWhole && n.abs <= Long.MaxValue.toDouble => sink.write(n.toLong.toString)
+              case _ => sink.write(n.toString)
+            }
+          case JsonValue.Str(s) => sink.write(formatJsonString(s))
+          case JsonValue.Array(elements) =>
+            elements match {
+              case Nil => sink.write("[]")
+              case _ =>
+                config.newlines match {
+                  case true =>
+                    val pad = " " * (config.indent * (depth + 1))
+                    val closePad = " " * (config.indent * depth)
+                    sink.write("[\n")
+                    worklist.append(TextStep(s"\n$closePad]"))
+                    val it = elements.reverseIterator
+                    while it.hasNext do {
+                      val elem = it.next()
+                      worklist.append(ValueStep(elem, depth + 1))
+                      worklist.append(TextStep(pad))
+                      if it.hasNext then worklist.append(TextStep(",\n"))
+                    }
+                  case false =>
+                    sink.write("[")
+                    worklist.append(TextStep("]"))
+                    val it = elements.reverseIterator
+                    while it.hasNext do {
+                      val elem = it.next()
+                      worklist.append(ValueStep(elem, depth + 1))
+                      if it.hasNext then worklist.append(TextStep(","))
+                    }
+                }
+            }
+          case JsonValue.Object(fields) =>
+            val pairs = fields.toList
+            pairs match {
+              case Nil => sink.write("{}")
+              case _ =>
+                val sorted = if config.sortKeys then pairs.sortBy(_._1) else pairs
+                config.newlines match {
+                  case true =>
+                    val pad = " " * (config.indent * (depth + 1))
+                    val closePad = " " * (config.indent * depth)
+                    sink.write("{\n")
+                    worklist.append(TextStep(s"\n$closePad}"))
+                    val it = sorted.reverseIterator
+                    while it.hasNext do {
+                      val (k, v) = it.next()
+                      worklist.append(ValueStep(v, depth + 1))
+                      worklist.append(TextStep(":"))
+                      worklist.append(TextStep(formatJsonString(k)))
+                      worklist.append(TextStep(pad))
+                      if it.hasNext then worklist.append(TextStep(",\n"))
+                    }
+                  case false =>
+                    sink.write("{")
+                    worklist.append(TextStep("}"))
+                    val it = sorted.reverseIterator
+                    while it.hasNext do {
+                      val (k, v) = it.next()
+                      worklist.append(ValueStep(v, depth + 1))
+                      worklist.append(TextStep(":"))
+                      worklist.append(TextStep(formatJsonString(k)))
+                      if it.hasNext then worklist.append(TextStep(","))
+                    }
+                }
+            }
+        }
+    }
   }
+}
 
 private def formatJsonString(s: String): String = {
   val escaped = s.flatMap {
@@ -85,44 +171,3 @@ private def formatJsonString(s: String): String = {
   }
   s"\"$escaped\""
 }
-
-private def formatJsonArray(
-  elements: List[JsonValue],
-  depth: Int,
-  config: JsonFormatConfig
-): String =
-  elements match {
-    case Nil => "[]"
-    case _ =>
-      val inner = elements.map(e => formatJsonValue(e, depth + 1, config))
-      config.newlines match {
-        case true =>
-          val pad = " " * (config.indent * (depth + 1))
-          val closePad = " " * (config.indent * depth)
-          inner.map(s => s"$pad$s").mkString("[\n", ",\n", s"\n$closePad]")
-        case false =>
-          inner.mkString("[", ",", "]")
-      }
-  }
-
-private def formatJsonObject(
-  fields: Map[String, JsonValue],
-  depth: Int,
-  config: JsonFormatConfig
-): String =
-  fields.toList match {
-    case Nil => "{}"
-    case pairs =>
-      val sorted = if config.sortKeys then pairs.sortBy(_._1) else pairs
-      val inner = sorted.map { case (k, v) =>
-        s"${formatJsonString(k)}:${formatJsonValue(v, depth + 1, config)}"
-      }
-      config.newlines match {
-        case true =>
-          val pad = " " * (config.indent * (depth + 1))
-          val closePad = " " * (config.indent * depth)
-          inner.map(s => s"$pad$s").mkString("{\n", ",\n", s"\n$closePad}")
-        case false =>
-          inner.mkString("{", ",", "}")
-      }
-  }

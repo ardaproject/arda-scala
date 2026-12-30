@@ -85,7 +85,7 @@ Sarati defines the value trees that text parsers produce and codecs consume:
 * `org.ardaproject.sarati.ast.yaml.YamlValue`
 * `org.ardaproject.sarati.ast.xml.XmlNode` (+ `XmlDocument`, `XmlConfig` presets)
 
-Each package provides a formatter (`formatJson`, `formatToml`, `formatYaml`, `formatXml`/`formatXmlDocument`); text parsing itself is out of sarati's scope, which keeps the trees decoupled from any one parser.
+Each package provides a formatter (`formatJson`, `formatToml`, `formatYaml`, `formatXml`/`formatXmlDocument`); text parsing itself is out of sarati's scope, which keeps the trees decoupled from any one parser. The formatters and TOML `toInlineValue` traversal use explicit heap worklists instead of host-stack recursion. Each formatter also has a streaming `*To` variant (`formatJsonTo`, `formatXmlTo`, `formatYamlTo`, `formatTomlValueTo`, `formatTomlTo`) that writes text in emission order to an `org.ardaproject.sarati.StringSink`. Indented output is Θ(depth²) bytes in the nesting depth; streaming bounds retained memory and does not bound the emitted byte count.
 
 ## The structural codec layer
 

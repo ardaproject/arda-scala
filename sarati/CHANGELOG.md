@@ -7,11 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `StringSink` and streaming formatter entry points `formatJsonTo`, `formatXmlTo`,
+  `formatYamlTo`, `formatTomlValueTo`, and `formatTomlTo`. The sink receives formatter text
+  in emission order and the caller controls retention; streaming bounds retained memory, not
+  the emitted byte count.
+
 ### Changed
 
 - **License** — moved from GPL-3.0-or-later to LGPL-3.0-or-later across the LICENSE file
   and build metadata. LGPL keeps the copyleft protection of the source while permitting
   applications to link and use the library without license obligations on application code.
+
+### Fixed
+
+- `formatJson`, `formatXml`, `formatYaml`, `formatToml`, `formatTomlValue`, and TOML
+  `toInlineValue` now use explicit heap worklists instead of host-stack recursion, so deeply
+  nested values render and convert without `StackOverflowError` under `-Xss1m`. Indented
+  formatter output remains Θ(depth²) bytes in the nesting depth because each level repeats its
+  indentation.
 
 ## [1.0.0-alpha] - 2026-09
 
