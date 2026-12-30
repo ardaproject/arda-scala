@@ -324,6 +324,8 @@ lazy val sarati = (project in file("sarati"))
       Dependencies.munitScalacheck % Test
     ),
     testFrameworks += new TestFramework("munit.Framework"),
+    Test / fork := true,
+    Test / javaOptions ++= Seq("-Xss1m"),
     coverageMinimumStmtTotal := 68.0,
     coverageMinimumBranchTotal := 60.0,
     coverageFailOnMinimum := true,

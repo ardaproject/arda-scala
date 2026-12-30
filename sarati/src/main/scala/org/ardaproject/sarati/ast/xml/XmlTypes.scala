@@ -1,6 +1,9 @@
 package org.ardaproject.sarati.ast.xml
 
+import scala.collection.mutable.ArrayDeque
 import scala.language.strictEquality
+
+import org.ardaproject.sarati.StringSink
 
 /** An XML name: optional prefix plus local name. `qname("ns:b")` splits at the colon; names with
   * more than one colon keep the full string as the local name with no prefix.
@@ -116,34 +119,59 @@ val xmlEntities: Map[String, String] = Map(
 
 /** Renders one node. An element with a single text child prints inline; otherwise children print
   * one per line at `depth + 1`. Text and attribute values escape `&`, `<`, `>` (and quotes in
-  * attributes). The `standalone` declaration field is not rendered.
+  * attributes). The `standalone` declaration field is not rendered. The traversal uses an explicit
+  * heap worklist, so host stack use is constant in nesting depth. Indented output is Θ(depth²)
+  * bytes in the nesting depth; use [[formatXmlTo]] to stream it without retaining the result.
   */
 def formatXml(node: XmlNode, indent: Int = 2, depth: Int = 0): String = {
-  val pad = " " * (indent * depth)
-  node match {
-    case XmlNode.Element(name, attrs, children) =>
-      val tag = formatQName(name)
-      val attrsStr = attrs match {
-        case Nil => ""
-        case as => " " + as.map { a => s"${formatQName(a.name)}=\"${escapeXmlAttr(a.value)}\"" }.mkString(" ")
-      }
-      children match {
-        case Nil =>
-          s"$pad<$tag$attrsStr/>"
-        case List(XmlNode.Text(content)) =>
-          s"$pad<$tag$attrsStr>${escapeXmlText(content)}</$tag>"
-        case _ =>
-          val inner = children.map(c => formatXml(c, indent, depth + 1)).mkString("\n")
-          s"$pad<$tag$attrsStr>\n$inner\n$pad</$tag>"
-      }
-    case XmlNode.Text(content) =>
-      s"$pad${escapeXmlText(content)}"
-    case XmlNode.CData(content) =>
-      s"$pad<![CDATA[$content]]>"
-    case XmlNode.Comment(content) =>
-      s"$pad<!--$content-->"
-    case XmlNode.ProcessingInstruction(target, content) =>
-      s"$pad<?$target $content?>"
+  val builder = new StringBuilder
+  formatXmlTo(node, StringSink.forBuilder(builder), indent, depth)
+  builder.toString
+}
+
+/** Streams one XML node to `sink` in emission order using an explicit heap worklist, so host stack
+  * use is constant in nesting depth. Output matches [[formatXml]] for the same `indent` and
+  * `depth`. Indented output is Θ(depth²) bytes in the nesting depth; streaming bounds retained
+  * memory rather than emitted bytes.
+  */
+def formatXmlTo(node: XmlNode, sink: StringSink, indent: Int = 2, depth: Int = 0): Unit = {
+  sealed trait XmlStep
+  final case class NodeStep(node: XmlNode, depth: Int) extends XmlStep
+  final case class TextStep(text: String) extends XmlStep
+
+  val worklist = new ArrayDeque[XmlStep]
+  worklist.append(NodeStep(node, depth))
+  while worklist.nonEmpty do {
+    worklist.removeLast() match {
+      case TextStep(text) => sink.write(text)
+      case NodeStep(current, currentDepth) =>
+        val pad = " " * (indent * currentDepth)
+        current match {
+          case XmlNode.Element(name, attrs, children) =>
+            val tag = formatQName(name)
+            val attrsStr = attrs match {
+              case Nil => ""
+              case as => " " + as.map { a => s"${formatQName(a.name)}=\"${escapeXmlAttr(a.value)}\"" }.mkString(" ")
+            }
+            children match {
+              case Nil => sink.write(s"$pad<$tag$attrsStr/>")
+              case List(XmlNode.Text(content)) =>
+                sink.write(s"$pad<$tag$attrsStr>${escapeXmlText(content)}</$tag>")
+              case _ =>
+                sink.write(s"$pad<$tag$attrsStr>\n")
+                worklist.append(TextStep(s"\n$pad</$tag>"))
+                val it = children.reverseIterator
+                while it.hasNext do {
+                  worklist.append(NodeStep(it.next(), currentDepth + 1))
+                  if it.hasNext then worklist.append(TextStep("\n"))
+                }
+            }
+          case XmlNode.Text(content) => sink.write(s"$pad${escapeXmlText(content)}")
+          case XmlNode.CData(content) => sink.write(s"$pad<![CDATA[$content]]>")
+          case XmlNode.Comment(content) => sink.write(s"$pad<!--$content-->")
+          case XmlNode.ProcessingInstruction(target, content) => sink.write(s"$pad<?$target $content?>")
+        }
+    }
   }
 }
 
@@ -151,7 +179,12 @@ def formatXml(node: XmlNode, indent: Int = 2, depth: Int = 0): String = {
 def formatXmlDocument(doc: XmlDocument, indent: Int = 2): String = {
   val encoding = doc.encoding.map(e => s""" encoding="$e"""").getOrElse("")
   val decl = s"""<?xml version="${doc.version}"$encoding?>"""
-  s"$decl\n${formatXml(doc.root, indent, 0)}"
+  val builder = new StringBuilder
+  val sink = StringSink.forBuilder(builder)
+  sink.write(decl)
+  sink.write("\n")
+  formatXmlTo(doc.root, sink, indent, 0)
+  builder.toString
 }
 
 private def formatQName(qn: QName): String =
