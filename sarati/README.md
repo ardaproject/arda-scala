@@ -99,6 +99,6 @@ Details worth knowing before use:
 
 ## XPath
 
-`org.ardaproject.sarati.xpath` evaluates XPath 1.0 expressions over `XmlNode` documents: all 13 axes, predicates with proximity positions, the full operator ladder, and the 27-function core library. `wrapDocument` builds the immutable node model (document-order indices, parent/ancestor navigation) from a parsed document; `xpathXmlConfig` is the `XmlConfig` preset XPath evaluation needs (whitespace preserved, comments/PIs/entities on).
+`org.ardaproject.sarati.xpath` evaluates XPath 1.0 expressions over `XmlNode` documents: all 13 axes, predicates with proximity positions, the full operator ladder, and the 27-function core library. `wrapDocument` builds the immutable node model (document-order indices, parent/ancestor navigation) from a parsed document in time linear in the node count; `xpathXmlConfig` is the `XmlConfig` preset XPath evaluation needs (whitespace preserved, comments/PIs/entities on).
 
 Documented divergences: `id()` and `namespace-uri()` return empty results, the namespace axis is empty, and variable references evaluate to `Unsupported` errors. Evaluation errors are values (`Either[XPathError, XPathValue]`), not exceptions.

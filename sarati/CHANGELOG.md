@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nested values render and convert without `StackOverflowError` under `-Xss1m`. Indented
   formatter output remains Θ(depth²) bytes in the nesting depth because each level repeats its
   indentation.
+- `org.ardaproject.sarati.xpath.wrapDocument` computes its parent-to-child entry map once
+  instead of rebuilding it for each element, so wrapping a document takes linear rather than
+  quadratic time in its node count.
 
 ## [1.0.0-alpha] - 2026-09
 
