@@ -157,6 +157,10 @@ clean `None`, or a chunked `Body.Stream` is fully consumed through its terminati
 trailers. `reset()` preserves unread bytes of the next response, clears line state, and leaves
 `readTimeoutMillis` unchanged; `hasBufferedData` reports whether unread bytes are buffered.
 
+### Request parsing
+
+`HttpParser.parseRequest(reader: BufferedSocketReader, maxBodySize: Int = Int.MaxValue, onHeaders: Headers => Eru[HttpError, Unit] = _ => Eru.unit, onRequestLine: Method => Eru[HttpError, Unit] = _ => Eru.unit)` parses one HTTP/1.1 request from a `BufferedSocketReader`. `maxBodySize` bounds the body in bytes; a `Content-Length` above the cap fails with `HttpError.PayloadTooLarge` before any body buffer is allocated. `onHeaders` runs after the request line and headers are parsed and framing headers are validated, before the body is read; the server uses it to emit `100 Continue`. `onRequestLine` is additive and defaults to a no-op, so existing call sites remain source compatible. It runs as soon as the request line is parsed and validated, before headers are read; `NativeHttpServer` uses it to remember the parsed method so an error response to an HTTP/1.1 HEAD request is headers-only. A failure from `onRequestLine` fails the parse with its `HttpError`. `parseRequest(socket: SocketChannel)` remains unchanged and delegates to the `BufferedSocketReader` overload with the defaults.
+
 ### Server-sent events
 
 `ServerSentEvent.parseChunks(stream, onEvent, charset, decoding, limits)` reads a `ChunkStream`

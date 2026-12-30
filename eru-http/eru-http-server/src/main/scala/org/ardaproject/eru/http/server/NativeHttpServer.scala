@@ -1745,19 +1745,21 @@ private[server] final class NativeHttpServer(
     }
   }
 
-  /** Drain the handlerTracker: interrupt any active fibers, await all to completion, then re-check
-    * the queue until empty or the overall deadline expires.
+  /** Drain the handlerTracker: interrupt every active fiber in a snapshot before awaiting any,
+    * await the snapshot within the remaining budget, then re-poll the queue until empty or the
+    * overall deadline expires.
     *
     * A snapshot alone is not enough: an HTTP/2 connection fiber that is still processing a request
     * when shutdown starts can fork a handler after an earlier snapshot. Looping re-polls the queue
-    * after each pass so helpers forked after the snapshot are also interrupted and awaited, and
+    * after each pass so handlers forked after the snapshot are also interrupted and awaited, and
     * connection fibers are drained in the same loop so they cannot fork new handlers after it
     * completes.
     *
-    * Every await is bounded by the remaining share of `gracefulShutdownTimeout`, so a stuck handler
-    * cannot stall shutdown beyond the configured deadline. Completed fibers are awaited as well;
-    * their finalizers must have run before shutdown returns. Per-fiber errors are swallowed;
-    * shutdown must complete.
+    * Interrupting all snapshot fibers before the first await prevents one handler whose finalizer
+    * blocks from delaying interruption of every later fiber in the snapshot. Every await is bounded
+    * by the remaining share of `gracefulShutdownTimeout`, so a stuck handler cannot stall shutdown
+    * beyond the configured deadline. Completed fibers are awaited as well; their finalizers must
+    * have run before shutdown returns. Per-fiber errors are swallowed; shutdown must complete.
     *
     * Inspired by RuntimeBackendAdapter.shutdownRootFibers but operating on our per-server tracker
     * rather than the runtime-global queue. Also blocks on InterruptCause.ParentTerminated to signal
@@ -1783,33 +1785,33 @@ private[server] final class NativeHttpServer(
 
       if fibers.isEmpty then continue = false
       else {
-        var deadlineReached = false
-        val iterator = fibers.iterator
-        while iterator.hasNext && !deadlineReached do {
-          val fiber = iterator.next()
-          if remainingNanos() <= 0L then deadlineReached = true
-          else {
+        fibers.foreach { fiber =>
+          try {
+            val active = fiber.currentState match {
+              case _: UnifiedFiberState.Active[?, ?] => true
+              case _: UnifiedFiberState.Completed[?, ?] => false
+            }
+            if active then {
+              fiber.interrupt(cause).attempt.unsafeRunSync(): Unit
+            }
+          } catch {
+            case _: Exception => ()
+          }
+        }
+        fibers.foreach { fiber =>
+          val remaining = remainingNanos()
+          if remaining > 0L then {
             try {
-              val active = fiber.currentState match {
-                case _: UnifiedFiberState.Active[?, ?] => true
-                case _: UnifiedFiberState.Completed[?, ?] => false
-              }
-              if active then {
-                fiber.interrupt(cause).attempt.unsafeRunSync(): Unit
-              }
-              val remaining = remainingNanos()
-              if remaining > 0L then {
-                fiber.await
-                  .timeout(java.time.Duration.ofNanos(remaining))
-                  .attempt
-                  .unsafeRunSync(): Unit
-              }
+              fiber.await
+                .timeout(java.time.Duration.ofNanos(remaining))
+                .attempt
+                .unsafeRunSync(): Unit
             } catch {
               case _: Exception => ()
             }
           }
         }
-        if deadlineReached || remainingNanos() <= 0L then continue = false
+        if remainingNanos() <= 0L then continue = false
       }
     }
   }

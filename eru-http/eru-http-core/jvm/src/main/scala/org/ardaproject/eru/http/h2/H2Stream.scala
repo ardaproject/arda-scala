@@ -248,23 +248,19 @@ final class H2Stream private (
         if window > 0 || state == H2StreamState.Closed then Eru.unit
         else {
           Promise.make[Nothing, Unit](using eruRuntime).flatMap { promise =>
-            windowWaitersRef.update(promise :: _).flatMap { _ =>
-              sendWindowRef.get.flatMap { latestWindow =>
-                stateRef.get.flatMap { latestState =>
-                  if latestWindow > 0 || latestState == H2StreamState.Closed then {
-                    promise
-                      .succeed(())
-                      .eru
-                      .flatMap(_ => windowWaitersRef.update(_.filterNot(_ eq promise)))
-                      .map(_ => ())
-                  } else {
-                    promise.await.eru
-                      .flatMap(_ => windowWaitersRef.update(_.filterNot(_ eq promise)))
-                      .map(_ => ())
+            val cleanup = windowWaitersRef.update(_.filterNot(_ eq promise)).map(_ => ())
+            val waitEffect = windowWaitersRef
+              .update(promise :: _)
+              .flatMap { _ =>
+                sendWindowRef.get.flatMap { latestWindow =>
+                  stateRef.get.flatMap { latestState =>
+                    if latestWindow > 0 || latestState == H2StreamState.Closed then promise.succeed(()).eru.map(_ => ())
+                    else promise.await.eru.map(_ => ())
                   }
                 }
               }
-            }
+              .ensure(cleanup)
+            H2Connection.runWithWaiterCleanup(eruRuntime)(waitEffect)
           }
         }
       }

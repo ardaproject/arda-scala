@@ -356,6 +356,42 @@ class H2ClientConnectionSpec extends FunSuite {
     }
   }
 
+  test("interrupted sendRequest parked on a zero window clears stream and connection waiters") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    conn.connection.consumeConnectionSendWindow(65535).assertSuccess
+
+    val fiber = runtime
+      .fork(conn.sendRequest("POST", "/", "localhost", body = Some(Array.fill[Byte](16)('a'.toByte))))
+      .assertSuccess
+    waitUntil(
+      2000,
+      conn.connection.streamCount.assertSuccess == 1 &&
+        conn.connection.connectionWindowWaiterCount.assertSuccess == 1 &&
+        conn.connection.getStream(1).assertSuccess.exists(_.windowWaiterCount.assertSuccess == 1)
+    )
+    val stream = conn.connection.getStream(1).assertSuccess.getOrElse(fail("stream 1 missing"))
+
+    fiber.interrupt(InterruptCause.Cancelled(Some("test interrupt"))).attempt.unsafeRunSync(): Unit
+    fiber.await.timeout(java.time.Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+      case Result.Success(Exit.Interrupt(_, _)) => ()
+      case Result.Success(other) => fail(s"expected interrupted sendRequest, got: $other")
+      case Result.Failure(error) => fail(s"sendRequest did not terminate within 2s of interruption: $error")
+    }
+    assertEquals(
+      conn.connection.connectionWindowWaiterCount.assertSuccess,
+      0,
+      "connection waiter must be removed on interruption"
+    )
+    assertEquals(stream.windowWaiterCount.assertSuccess, 0, "stream waiter must be removed on interruption")
+    assertEquals(
+      stream.state.assertSuccess,
+      H2StreamState.Open,
+      "client stream state is left unchanged on interruption"
+    )
+    assertEquals(conn.connection.streamCount.assertSuccess, 1, "client sendRequest failure leaves stream bookkeeping")
+  }
+
   test("sendRequest splits a large header block across HEADERS and CONTINUATION frames") {
     val channel = new MockChannel()
     val conn = H2ClientConnection(channel).assertSuccess
