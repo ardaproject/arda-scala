@@ -2,12 +2,13 @@ package org.ardaproject.sarati.codec
 
 import scala.annotation.tailrec
 
-/** Stack-safe trampoline for the `Decoder` and `Encoder` value layer.
+/** Stack-safe trampoline for the `Decoder` and `Encoder` value layer and the XPath evaluator.
   *
   * The derived product and sum codecs and the composite `Option`, `List`, `Seq`, `Vector`, and
-  * `Map` codecs suspend recursive steps with `Eval.defer`. Reifying the work as an [[Eval]] program
-  * and draining it with [[run]] bounds recursion depth by heap instead of the JVM call stack. The
-  * recursive binary `SaratiCodec` layer does not use this trampoline.
+  * `Map` codecs suspend recursive steps with `Eval.defer`. The XPath evaluator suspends recursive
+  * expression branches and internal re-entry points with `Eval.defer`. Reifying the work as an
+  * [[Eval]] program and draining it with [[run]] bounds recursion depth by heap instead of the JVM
+  * call stack. The recursive binary `SaratiCodec` layer does not use this trampoline.
   *
   * Combinators are pure; [[run]] is the single consuming operation, a `@tailrec` interpreter over
   * an immutable continuation stack.

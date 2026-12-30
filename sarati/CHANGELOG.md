@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- XPath `descendantText` and `stringValue` traverse with an explicit heap worklist instead of
+  host-stack recursion, and the XPath evaluator suspends recursive expression branches (`Or`, `And`,
+  `Comparison`, `Arithmetic`, `Negation`, `Union`, `Filter`, and `FunctionCall`) and its internal
+  re-entry points on the `Eval` trampoline, so deeply nested documents and expression ASTs evaluate
+  without `StackOverflowError` under `-Xss1m`.
 - `formatJson`, `formatXml`, `formatYaml`, `formatToml`, `formatTomlValue`, and TOML
   `toInlineValue` now use explicit heap worklists instead of host-stack recursion, so deeply
   nested values render and convert without `StackOverflowError` under `-Xss1m`. Indented
