@@ -683,15 +683,16 @@ private[server] final class NativeHttpServer(
     forkH2Handler(handlerEffect).map(_ => ())
   }
 
-  /** Fork one HTTP/2 request handler without joining it to the connection fiber's structured scope,
-    * and register it in `handlerTracker` so `shutdown` interrupts it and awaits it within
+  /** Fork one HTTP/2 request handler as a daemon child of the connection fiber's structured scope
+    * and register it in `handlerTracker` so `shutdown` awaits its finalizer within
     * `gracefulShutdownTimeout`.
     *
     * The connection fiber runs inside a structured scope, where a non-daemon fork is joined by that
     * scope; `forkDaemon` lets the connection scope interrupt the handler without an unbounded
-    * await. The explicit tracker entry gives `drainHandlerTracker` the bounded interrupt-and-await
-    * path. One completed entry is pruned per fork so the tracker stays bounded across many
-    * requests.
+    * await. On connection end (including shutdown) the connection scope interrupts the handler
+    * exactly once. The explicit tracker entry gives `drainHandlerTracker` the bounded await path
+    * without issuing a second interrupt. One completed entry is pruned per fork so the tracker
+    * stays bounded across many requests.
     */
   private def forkH2Handler(effect: Eru[HttpError, Unit]): Eru[Nothing, Unit] =
     runtime.forkDaemon(effect).map { fiber =>
@@ -1708,11 +1709,13 @@ private[server] final class NativeHttpServer(
     *      unblock promptly instead of waiting for readHeaderTimeout/idleTimeout — otherwise a
     *      handler parked on a long-lived keep-alive connection could keep shutdown running for up
     *      to idleTimeout.
-    *   3. Drains the handler tracker: each tracked handler fiber is interrupted (if still active)
-    *      and awaited. This runs the `.ensure(cleanup)` finalizer registered in handleClient —
-    *      socket close, permit release, write-buffer pool return — SYNCHRONOUSLY before shutdown
-    *      returns. Each await is bounded by gracefulShutdownTimeout so a stuck handler cannot stall
-    *      shutdown indefinitely.
+    *   3. Drains the handler tracker: each tracked HTTP/2 handler fiber is awaited. Interruption is
+    *      owned by the connection fiber's structured scope, which interrupts its daemon handler
+    *      children once when the connection ends; the drain does not issue a second interrupt. The
+    *      await runs the `.ensure(cleanup)` finalizer registered in handleClient — socket close,
+    *      permit release, write-buffer pool return — SYNCHRONOUSLY before shutdown returns. Each
+    *      await is bounded by gracefulShutdownTimeout so a stuck handler cannot stall shutdown
+    *      indefinitely.
     *
     * A second call is a no-op (`running` is only flipped true→false once).
     */
@@ -1745,29 +1748,24 @@ private[server] final class NativeHttpServer(
     }
   }
 
-  /** Drain the handlerTracker: interrupt every active fiber in a snapshot before awaiting any,
-    * await the snapshot within the remaining budget, then re-poll the queue until empty or the
-    * overall deadline expires.
+  /** Drain the handlerTracker: snapshot the tracked HTTP/2 handler fibers, await each within the
+    * remaining budget, then re-poll the queue until empty or the overall deadline expires.
+    *
+    * Interruption belongs to each connection fiber's structured scope. Shutdown closes the server
+    * sockets (so each accept loop exits and its scope interrupts its connection fibers) and the
+    * client sockets (so any active connection read/write fails and the connection fiber exits);
+    * when a connection fiber's scope unwinds it interrupts its daemon handler children exactly
+    * once. Interrupting a handler fiber here would interrupt its finalizer thread a second time, so
+    * this drain only awaits the tracked fibers.
     *
     * A snapshot alone is not enough: an HTTP/2 connection fiber that is still processing a request
     * when shutdown starts can fork a handler after an earlier snapshot. Looping re-polls the queue
-    * after each pass so handlers forked after the snapshot are also interrupted and awaited, and
-    * connection fibers are drained in the same loop so they cannot fork new handlers after it
-    * completes.
-    *
-    * Interrupting all snapshot fibers before the first await prevents one handler whose finalizer
-    * blocks from delaying interruption of every later fiber in the snapshot. Every await is bounded
+    * after each pass so handlers forked after the snapshot are also awaited. Every await is bounded
     * by the remaining share of `gracefulShutdownTimeout`, so a stuck handler cannot stall shutdown
     * beyond the configured deadline. Completed fibers are awaited as well; their finalizers must
     * have run before shutdown returns. Per-fiber errors are swallowed; shutdown must complete.
-    *
-    * Inspired by RuntimeBackendAdapter.shutdownRootFibers but operating on our per-server tracker
-    * rather than the runtime-global queue. Also blocks on InterruptCause.ParentTerminated to signal
-    * why we're cancelling.
     */
   private def drainHandlerTracker(gracefulShutdownTimeout: scala.concurrent.duration.Duration): Unit = {
-    val parentId = FiberId.fresh()
-    val cause = InterruptCause.ParentTerminated(parentId, Exit.Success(()))
     val queue = handlerTracker.queue
     val timeoutNanos = math.max(0L, gracefulShutdownTimeout.toNanos)
     val deadline = System.nanoTime() + timeoutNanos
@@ -1785,19 +1783,6 @@ private[server] final class NativeHttpServer(
 
       if fibers.isEmpty then continue = false
       else {
-        fibers.foreach { fiber =>
-          try {
-            val active = fiber.currentState match {
-              case _: UnifiedFiberState.Active[?, ?] => true
-              case _: UnifiedFiberState.Completed[?, ?] => false
-            }
-            if active then {
-              fiber.interrupt(cause).attempt.unsafeRunSync(): Unit
-            }
-          } catch {
-            case _: Exception => ()
-          }
-        }
         fibers.foreach { fiber =>
           val remaining = remainingNanos()
           if remaining > 0L then {
