@@ -13,7 +13,7 @@ Rumil is a parser combinator library for Scala 3. Parsers are pure, immutable va
 - Parsers are immutable, composable values
 - 40+ combinators for building complex parsers
 - **Left Recursion Support** — write natural grammars via the `rule` combinator (seed-growth algorithm)
-- **Stack-Safe Parsing** — sequential chains, `flatMap` chains, deep `many`, and recursive grammars all run on a heap trampoline: a 7,000,000-parser `~` chain and 200,000-deep structural nesting pass in the test suite
+- **Heap-trampolined parsing through `run`** — sequential `~` and `flatMap` chains, deep repetition, structural recursion (deferred grammars), and the `Memo`, `Trace`, `Debug`, and `InternedGreen` wrapper frames run through `TrampolineOpt` continuation frames. The test suite covers a 5,000,000-parser `~` chain, a 100,000-parser `flatMap` chain, 1,000,000 `many` repetitions, 200,000-deep structural nesting, and 50,000-deep `rule`, `memoize`, `trace`, `debug`, `internToken`, and `internTree` nesting. `runRecursive` and `interpret` call the recursive `interpretI` interpreter directly and are not stack-safe; `TrampolineOpt` also calls `interpretI` for `Pratt` operator dispatch (`getOp`) and leaf parser cases.
 - Error tracking with line, column, and offset information
 - Memoized interpreter (`memoize`) and left-recursive rules (`rule`)
 - Monadic interface with for-comprehension support
@@ -507,7 +507,7 @@ Note: Debug output goes to stderr, keeping it separate from normal program outpu
 
 Rumil defers error materialization: failed backtracking branches do not allocate error objects until an error actually surfaces (`LazyFailure`), and recovery paths defer their error construction too (`LazyPartial`). Or-chains flatten into a single dispatch (`Choice`, radix `StringChoice` for string alternatives), so nested alternatives pay one walk, not one per branch.
 
-**Stack safety:** everything runs on a heap trampoline (`TrampolineOpt`): sequential `~`/`flatMap` chains to 7,000,000 operations and structural recursion (deferred grammars) to 200,000 nesting depth pass in the test suite — depth is bounded by heap, not the JVM stack. Left recursion runs through `rule`'s seed-growth memo table.
+**Stack safety:** `run` executes parsers on the heap-trampolined `TrampolineOpt` interpreter. The test suite covers sequential `~` chains to 5,000,000 parsers, `flatMap` chains to 100,000 parsers, 1,000,000 repetitions of `many`, structural recursion (deferred grammars) to 200,000 nesting depth, and `rule`, `memoize`, `trace`, `debug`, `internToken`, and `internTree` nesting to 50,000 depth. Depth on those shapes is bounded by heap, not the JVM stack. Left recursion runs through `rule`'s seed-growth memo table. `runRecursive` and `interpret` call the recursive `interpretI` interpreter directly and are not stack-safe; `TrampolineOpt` also calls `interpretI` for `Pratt` operator dispatch (`getOp`) and leaf parser cases.
 
 **Measured results:** the library's benchmarks run under the CI smoke step (fat jar runnable,
 no measurement) and the measurement sources live under `benchmarks/`. The comparison against

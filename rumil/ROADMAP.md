@@ -15,7 +15,7 @@
 - **GreenNode/RedTree** — lossless syntax trees (Rowan-style architecture)
 - **7 Format Parsers** — JSON, XML, TOML, CSV, YAML, Protobuf, XPath 1.0
 - **Codec layer** — JSON/XML/TOML/YAML AST decoding with derivation lives in sarati (`org.ardaproject::sarati`); the rumil-interop predecessor is deprecated for 0.4.0
-- **Stack Safety** — heap-trampolined execution: sequential chains, deep repetition, and structural recursion are depth-bounded by heap, pinned in the test suite
+- **Stack Safety** — heap-trampolined `run` path: sequential chains, deep repetition, structural recursion, and the `Memo`/`Trace`/`Debug`/`InternedGreen` wrapper frames are depth-bounded by heap on the tested shapes (5,000,000-parser `~` chain, 100,000 `flatMap` chain, 1,000,000 `many` repetitions, 200,000 structural nesting, 50,000 wrapper/memo/trace/intern nesting); `runRecursive` and `interpret` use the recursive `interpretI` interpreter and are not stack-safe
 - **Type Safety** — minimal casts, all localized with safety proofs
 - **Property Tests** — monad law property tests (`MonadLaws.scala`) plus ScalaCheck parser tests
 - **724 Tests** — across core, parsers, and interop

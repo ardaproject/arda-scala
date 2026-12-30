@@ -117,8 +117,9 @@ def runRecursive[E, A](parser: Parser[E, A], input: String): Result[E, A] = {
 
 /** Public interpret function that returns Result directly.
   *
-  * This is exposed for advanced use cases (e.g., pre-created state). Most users should use `run`
-  * instead.
+  * This is exposed for advanced use cases (e.g., pre-created state). It calls the direct recursive
+  * `interpretI` interpreter and may stack overflow on deeply nested parsers. Use `run` as the
+  * stack-safe entry point.
   */
 def interpret[E, A](parser: Parser[E, A], state: ParserState): Result[E, A] =
   toResult(interpretI(parser, state))
