@@ -298,7 +298,11 @@ class H2ServerConnectionWriterSpec extends FunSuite {
     val fiber = runtime
       .fork(conn.sendResponse(1, 200, Nil, Some("payload".getBytes("UTF-8"))))
       .assertSuccess
-    waitUntil(3000, channel.writtenBytes.nonEmpty)
+    waitUntil(
+      3000,
+      stream.windowWaiterCount.assertSuccess == 1 &&
+        conn.connection.connectionWindowWaiterCount.assertSuccess == 1
+    )
 
     stream.reset().assertSuccess
     conn.connection.removeStream(1).assertSuccess
@@ -322,7 +326,11 @@ class H2ServerConnectionWriterSpec extends FunSuite {
     val fiber = runtime
       .fork(conn.sendResponse(1, 200, Nil, Some("payload".getBytes("UTF-8"))))
       .assertSuccess
-    waitUntil(3000, channel.writtenBytes.nonEmpty)
+    waitUntil(
+      3000,
+      stream.windowWaiterCount.assertSuccess == 1 &&
+        conn.connection.connectionWindowWaiterCount.assertSuccess == 1
+    )
 
     conn.connection.receiveGoaway(1, H2ErrorCode.EnhanceYourCalm).assertSuccess
 
@@ -365,6 +373,52 @@ class H2ServerConnectionWriterSpec extends FunSuite {
       case Result.Success(Exit.Interrupt(_, _)) => ()
       case Result.Success(other) => fail(s"expected first writer to be interrupted, got $other")
       case Result.Failure(error) => fail(s"first writer did not terminate after unblocking: $error")
+    }
+  }
+
+  test("interrupted direct connection-window waiters leave no stale waiter entries") {
+    val conn = H2Connection.server().assertSuccess
+    conn.consumeConnectionSendWindow(65535).assertSuccess
+    val cycles = 100
+    var i = 0
+    while i < cycles do {
+      val fiber = runtime.fork(conn.waitForConnectionWindowAvailable.eru).assertSuccess
+      waitUntil(2000, conn.connectionWindowWaiterCount.assertSuccess == 1)
+      fiber.interrupt(InterruptCause.Cancelled(Some("test interrupt"))).attempt.unsafeRunSync(): Unit
+      fiber.await.timeout(Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+        case Result.Success(Exit.Interrupt(_, _)) => ()
+        case Result.Success(other) => fail(s"cycle $i: expected interrupted waiter, got: $other")
+        case Result.Failure(error) => fail(s"cycle $i: waiter did not terminate within 2s of interruption: $error")
+      }
+      assertEquals(
+        conn.connectionWindowWaiterCount.assertSuccess,
+        0,
+        s"cycle $i: interrupted connection waiter must be removed"
+      )
+      i += 1
+    }
+  }
+
+  test("interrupted direct stream-window waiters leave no stale waiter entries") {
+    val stream = H2Stream(1).assertSuccess
+    stream.consumeSendWindow(65535).assertSuccess
+    val cycles = 100
+    var i = 0
+    while i < cycles do {
+      val fiber = runtime.fork(stream.waitForWindowAvailable.eru).assertSuccess
+      waitUntil(2000, stream.windowWaiterCount.assertSuccess == 1)
+      fiber.interrupt(InterruptCause.Cancelled(Some("test interrupt"))).attempt.unsafeRunSync(): Unit
+      fiber.await.timeout(Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+        case Result.Success(Exit.Interrupt(_, _)) => ()
+        case Result.Success(other) => fail(s"cycle $i: expected interrupted waiter, got: $other")
+        case Result.Failure(error) => fail(s"cycle $i: waiter did not terminate within 2s of interruption: $error")
+      }
+      assertEquals(
+        stream.windowWaiterCount.assertSuccess,
+        0,
+        s"cycle $i: interrupted stream waiter must be removed"
+      )
+      i += 1
     }
   }
 

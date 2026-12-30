@@ -1981,24 +1981,23 @@ final class H2ServerConnection private (
     */
   private def waitForWriterProgress(stream: H2Stream): Eru[H2Error, Unit] = {
     Promise.make[Nothing, Unit](using runtime).flatMap { promise =>
-      stream.addWindowWaiter(promise).flatMap { _ =>
-        connection.addConnectionWindowWaiter(promise).flatMap { _ =>
-          val cleanup =
-            stream.removeWindowWaiter(promise).flatMap(_ => connection.removeConnectionWindowWaiter(promise))
-          (for {
-            state <- stream.state
-            streamWindow <- stream.sendWindow
-            connWindow <- connection.connectionSendWindow
-            goingAway <- connection.isGoingAway
-            result <-
-              if state == H2StreamState.Closed || goingAway || (streamWindow > 0 && connWindow > 0) then {
-                promise.succeed(()).eru.map(_ => ())
-              } else {
-                awaitWriterProgress(promise)
-              }
-          } yield result).ensure(cleanup)
-        }
-      }
+      val cleanup =
+        stream.removeWindowWaiter(promise).flatMap(_ => connection.removeConnectionWindowWaiter(promise))
+      val waitEffect = (for {
+        _ <- stream.addWindowWaiter(promise)
+        _ <- connection.addConnectionWindowWaiter(promise)
+        state <- stream.state
+        streamWindow <- stream.sendWindow
+        connWindow <- connection.connectionSendWindow
+        goingAway <- connection.isGoingAway
+        result <-
+          if state == H2StreamState.Closed || goingAway || (streamWindow > 0 && connWindow > 0) then {
+            promise.succeed(()).eru.map(_ => ())
+          } else {
+            awaitWriterProgress(promise)
+          }
+      } yield result).ensure(cleanup)
+      H2Connection.runWithWaiterCleanupH2(runtime)(waitEffect)
     }
   }
 

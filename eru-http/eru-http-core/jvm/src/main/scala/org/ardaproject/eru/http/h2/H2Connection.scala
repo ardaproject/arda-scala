@@ -411,23 +411,19 @@ final class H2Connection private (
         if window > 0 || goaway.isGoingAway then Eru.unit
         else {
           Promise.make[Nothing, Unit](using eruRuntime).flatMap { promise =>
-            connectionWindowWaitersRef.update(promise :: _).flatMap { _ =>
-              connectionSendWindowRef.get.flatMap { latestWindow =>
-                goawayStateRef.get.flatMap { latestGoaway =>
-                  if latestWindow > 0 || latestGoaway.isGoingAway then {
-                    promise
-                      .succeed(())
-                      .eru
-                      .flatMap(_ => connectionWindowWaitersRef.update(_.filterNot(_ eq promise)))
-                      .map(_ => ())
-                  } else {
-                    promise.await.eru
-                      .flatMap(_ => connectionWindowWaitersRef.update(_.filterNot(_ eq promise)))
-                      .map(_ => ())
+            val cleanup = connectionWindowWaitersRef.update(_.filterNot(_ eq promise)).map(_ => ())
+            val waitEffect = connectionWindowWaitersRef
+              .update(promise :: _)
+              .flatMap { _ =>
+                connectionSendWindowRef.get.flatMap { latestWindow =>
+                  goawayStateRef.get.flatMap { latestGoaway =>
+                    if latestWindow > 0 || latestGoaway.isGoingAway then promise.succeed(()).eru.map(_ => ())
+                    else promise.await.eru.map(_ => ())
                   }
                 }
               }
-            }
+              .ensure(cleanup)
+            H2Connection.runWithWaiterCleanup(eruRuntime)(waitEffect)
           }
         }
       }
@@ -615,6 +611,45 @@ case class H2ConnectionSnapshot(
 }
 
 object H2Connection {
+
+  private val WaiterParticipantSleep = java.time.Duration.ofDays(1)
+
+  /** Run a parked-window wait as a race participant so its `.ensure(cleanup)` finalizer drains on
+    * the participant thread instead of accumulating one finalizer per wait on a long-lived caller
+    * fiber. `raceAwaitingLoser` interrupts both participants when the caller fiber is interrupted
+    * and returns only after both participant threads have terminated, including finalizers, so the
+    * waiter entry is removed before the interruption reaches the caller.
+    */
+  private[h2] def runWithWaiterCleanup[A](
+    runtime: EruRuntime
+  )(effect: Eru[Nothing, A]): Eru[Nothing, A] =
+    runtime
+      .raceAwaitingLoser(effect, runtime.sleep(WaiterParticipantSleep))
+      .attempt
+      .flatMap {
+        case Result.Success(Left(value)) => Eru.succeed(value)
+        case Result.Success(Right(_)) =>
+          Eru.defect(new IllegalStateException("window waiter sleep participant completed first"))
+        case Result.Failure(t) => Eru.defect(t)
+      }
+
+  /** Errorful variant of [[runWithWaiterCleanup]] preserving [[H2Error]] failures. */
+  private[h2] def runWithWaiterCleanupH2[A](
+    runtime: EruRuntime
+  )(effect: Eru[H2Error, A]): Eru[H2Error, A] =
+    runtime
+      .raceAwaitingLoser(effect, runtime.sleep(WaiterParticipantSleep))
+      .attempt
+      .flatMap {
+        case Result.Success(Left(value)) => Eru.succeed(value)
+        case Result.Success(Right(_)) =>
+          Eru.defect(new IllegalStateException("window waiter sleep participant completed first"))
+        case Result.Failure(t) =>
+          t match {
+            case error: H2Error => Eru.fail(error)
+            case throwable: Throwable => Eru.defect(throwable)
+          }
+      }
 
   /** Create a client connection.
     *
