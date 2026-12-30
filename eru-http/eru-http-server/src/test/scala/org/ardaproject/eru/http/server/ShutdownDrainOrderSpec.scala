@@ -59,6 +59,7 @@ class ShutdownDrainOrderSpec extends FunSuite {
     val gate = Promise.make[Nothing, Unit](using runtime).assertSuccess
     val aStarted = Promise.make[Nothing, Unit](using runtime).assertSuccess
     val bStarted = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val bFinalized = Promise.make[Nothing, Unit](using runtime).assertSuccess
     val aObservedB = new AtomicBoolean(false)
     val aFinalized = new AtomicBoolean(false)
     val bFinalizedFlag = new AtomicBoolean(false)
@@ -69,21 +70,21 @@ class ShutdownDrainOrderSpec extends FunSuite {
         .map(_ => Response.ok(Body.Empty))
         .ensure {
           if req.uri.path == "/a" then {
-            Eru.effect {
-              val deadline = System.nanoTime() + 900_000_000L
-              var observed = false
-              while !observed && System.nanoTime() < deadline do {
-                if bFinalizedFlag.get() then observed = true
-                else
-                  try Thread.sleep(1L)
-                  catch { case _: InterruptedException => () }
+            bFinalized.await.eru
+              .timeout(Duration.ofMillis(900))
+              .attempt
+              .map { result =>
+                result match {
+                  case Result.Success(_) => aObservedB.set(true): Unit
+                  case Result.Failure(_) => ()
+                }
+                aFinalized.set(true): Unit
               }
-              if observed then aObservedB.set(true)
-              aFinalized.set(true)
-              ()
-            }.attempt.map(_ => ())
           } else {
-            Eru.effect { bFinalizedFlag.set(true); () }.attempt.map(_ => ())
+            Eru.effect { bFinalizedFlag.set(true); () }
+              .flatMap(_ => bFinalized.succeed(()).eru.map(_ => ()))
+              .attempt
+              .map(_ => ())
           }
         }
 
