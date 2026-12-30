@@ -3,7 +3,8 @@ package org.ardaproject.eru.http.server.hostile
 import java.io.{EOFException, IOException}
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 import scala.concurrent.duration.*
 import scala.util.Try
 
@@ -83,6 +84,38 @@ class H2RequestStreamingHostileSpec extends HostileTestBase {
       .find(f => f.streamId == streamId && f.frameType == FrameHeaders)
       .map(decodeHeaders)
       .flatMap(_.collectFirst { case (":status", value) => value })
+
+  private val FrameContinuation = 0x9
+
+  private def renderTrailerState(state: InboundTrailers.State): String = state match {
+    case InboundTrailers.State.Unavailable => "Unavailable"
+    case InboundTrailers.State.Available(fields) =>
+      "Available(" + fields.map { case (n, v) => s"$n:$v" }.mkString(",") + ")"
+    case InboundTrailers.State.Failed(error) => s"Failed(${error.message})"
+  }
+
+  private def encodeHpackString(s: String): Array[Byte] = {
+    val bytes = s.getBytes(UTF_8)
+    val out = new java.io.ByteArrayOutputStream()
+    if bytes.length < 127 then out.write(bytes.length)
+    else {
+      out.write(127)
+      var rest = bytes.length - 127
+      while rest >= 128 do {
+        out.write((rest % 128) + 128)
+        rest = rest / 128
+      }
+      out.write(rest)
+    }
+    out.write(bytes)
+    out.toByteArray
+  }
+
+  private def encodeTrailerHeader(name: String, value: String): Array[Byte] =
+    Array[Byte](0x00) ++ encodeHpackString(name) ++ encodeHpackString(value)
+
+  private def encodeTrailerBlock(fields: List[(String, String)]): Array[Byte] =
+    fields.map { case (name, value) => encodeTrailerHeader(name, value) }.foldLeft(Array.emptyByteArray)(_ ++ _)
 
   test(
     "request flood without handler consumption stays bounded, sends no receive credit, and the connection survives"
@@ -501,6 +534,251 @@ class H2RequestStreamingHostileSpec extends HostileTestBase {
         assertEquals(streamStatus(rest, 3), Some("200"), s"frames: ${describe(rest)}")
         assertEquals(dataText(rest, 3), "ok")
       }
+    }
+  }
+
+  test(
+    "active-stream trailer floods reject with RST_STREAM(PROTOCOL_ERROR), expose no Available, and leave no leaked stream state"
+  ) {
+    requireHostileMode()
+    warmServer()
+    val baseline = ResourceSnapshot.capture()
+
+    val availableSeen = new AtomicBoolean(false)
+    val observed = new ConcurrentHashMap[String, String]()
+    val done = new ConcurrentHashMap[String, Promise[Nothing, Unit]]()
+    val cases = List(
+      ("65-fields", (1 to 65).toList.map(i => s"x-t$i" -> "v"), true, "exceeds 64 fields"),
+      ("over-8-KiB", List("x-big" -> ("a" * 8160)), true, "exceeds 8192 bytes"),
+      ("pseudo-header", List(":path" -> "/evil"), true, "Pseudo-header in trailers"),
+      ("forbidden", List("content-length" -> "5"), true, "forbidden in the trailer section"),
+      ("missing-end-stream", List("x-trailer" -> "value"), false, "Second HEADERS without END_STREAM")
+    )
+    val rounds = 3
+    (0 until rounds).foreach { round =>
+      cases.indices.foreach { index =>
+        val path = s"/r$round-$index"
+        done.put(path, Promise.make[Nothing, Unit](using runtime).assertSuccess)
+      }
+    }
+
+    def record(state: InboundTrailers.State): Unit = state match {
+      case _: InboundTrailers.State.Available => availableSeen.set(true): Unit
+      case _ => ()
+    }
+
+    val handler: RequestHandler = req =>
+      req.body match {
+        case stream: Body.Stream =>
+          req.trailers.read.flatMap { before =>
+            val path = req.uri.path
+            Eru.effectTotal {
+              record(before)
+              observed.put(path, renderTrailerState(before)): Unit
+            }.flatMap { _ =>
+              stream.asString().attempt.flatMap {
+                case Result.Success(_) =>
+                  req.trailers.read.flatMap { after =>
+                    Eru.effectTotal {
+                      record(after)
+                      observed.put(path, s"${renderTrailerState(before)}|${renderTrailerState(after)}"): Unit
+                    }.flatMap(_ => Option(done.get(path)).fold(Eru.unit)(_.succeed(()).eru.map(_ => ())))
+                      .map(_ => Response.ok(Body.Empty))
+                  }
+                case Result.Failure(_) =>
+                  req.trailers.read.flatMap { after =>
+                    Eru.effectTotal {
+                      record(after)
+                      observed.put(path, s"${renderTrailerState(before)}|${renderTrailerState(after)}"): Unit
+                    }.flatMap(_ => Option(done.get(path)).fold(Eru.unit)(_.succeed(()).eru.map(_ => ())))
+                      .map(_ => Response.ok(Body.Empty))
+                  }
+              }
+            }
+          }
+        case _ => Eru.succeed(Response.ok(Body.Text("ok")))
+      }
+
+    val handle = startTlsH2Server(handler, _.withGracefulShutdownTimeout(1.second))
+    try {
+      withRawH2(handle.address) { (_, out, in) =>
+        var streamId = 1
+        (0 until rounds).foreach { round =>
+          cases.zipWithIndex.foreach { case ((label, fields, endStream, expectedFragment), index) =>
+            val path = s"/r$round-$index"
+            sendRequest(out, streamId, handle.address, method = "POST", path = path, endStream = false)
+            writeFrame(out, FrameData, 0, streamId, "body".getBytes(UTF_8))
+            val flags = FlagEndHeaders | (if endStream then FlagEndStream else 0)
+            writeFrame(out, FrameHeaders, flags, streamId, encodeTrailerBlock(fields))
+            out.flush()
+
+            val frames =
+              readFramesUntil(in, maxFrames = 256)(f => f.streamId == streamId && f.frameType == FrameRstStream)
+            val rst = frames.find(f => f.streamId == streamId && f.frameType == FrameRstStream)
+            assert(rst.isDefined, s"$label round $round expected RST_STREAM(PROTOCOL_ERROR); ${describe(frames)}")
+            assertEquals(ByteBuffer.wrap(rst.get.payload).getInt, H2ErrorCode.ProtocolError.value, label)
+            assert(
+              !frames.exists(f => f.streamId == streamId && f.frameType == FrameHeaders),
+              s"$label round $round must not deliver a response; frames: ${describe(frames)}"
+            )
+            await(done.get(path))
+            val recorded = observed.get(path)
+            assertEquals(recorded.takeWhile(_ != '|'), "Unavailable", s"$label round $round before pull")
+            assert(recorded.contains("|Failed("), s"$label round $round after failed pull: $recorded")
+            assert(recorded.contains(expectedFragment), s"$label round $round after failed pull: $recorded")
+            assert(!recorded.contains("Available"), s"$label round $round exposed fields: $recorded")
+            streamId += 2
+          }
+        }
+
+        val freshId = streamId
+        sendRequest(out, freshId, handle.address, path = "/fresh-after-trailer-flood")
+        out.flush()
+        val fresh = readFramesForStreams(in, out, Set(freshId))
+        assertEquals(streamStatus(fresh, freshId), Some("200"), s"fresh frames: ${describe(fresh)}")
+        assertEquals(dataText(fresh, freshId), "ok")
+        assert(
+          !fresh.exists(f => f.frameType == FrameRstStream || f.frameType == FrameGoAway),
+          s"fresh stream after trailer flood must succeed; frames: ${describe(fresh)}"
+        )
+      }
+    } finally {
+      handle.shutdown()
+    }
+
+    sleepMillis(300)
+    val after = ResourceSnapshot.capture()
+    val delta = after.minus(baseline)
+    println(s"hostile active-stream trailer flood delta: $delta")
+    assert(!availableSeen.get(), "no trailer flood case may expose Available fields")
+    assert(
+      delta.heapUsedBytes < 30L * 1024 * 1024,
+      s"heap retained ${delta.heapUsedBytes / 1024 / 1024}MB after trailer flood. Baseline=$baseline After=$after"
+    )
+    assert(
+      delta.threadCount <= 64,
+      s"thread delta ${delta.threadCount} after trailer flood. Baseline=$baseline After=$after"
+    )
+    if ResourceSnapshot.fdCountSupported then {
+      assert(
+        delta.openFileDescriptors < 10L,
+        s"FD delta ${delta.openFileDescriptors} after trailer flood. Baseline=$baseline After=$after"
+      )
+    }
+  }
+
+  test(
+    "repeated malformed trailer continuation frames reject with GOAWAY(PROTOCOL_ERROR), expose no Available, and stay bounded"
+  ) {
+    requireHostileMode()
+    warmServer()
+    val baseline = ResourceSnapshot.capture()
+
+    val availableSeen = new AtomicBoolean(false)
+    val observed = new ConcurrentHashMap[String, String]()
+    val attempts = 6
+    (0 until attempts).foreach { index =>
+      observed.put(s"/malformed-$index", "Unavailable"): Unit
+    }
+
+    def record(state: InboundTrailers.State): Unit = state match {
+      case _: InboundTrailers.State.Available => availableSeen.set(true): Unit
+      case _ => ()
+    }
+
+    val handler: RequestHandler = req =>
+      req.trailers.read.flatMap { before =>
+        val path = req.uri.path
+        Eru.effectTotal {
+          record(before)
+          observed.put(path, renderTrailerState(before)): Unit
+        }.flatMap { _ =>
+          req.body match {
+            case stream: Body.Stream =>
+              stream.asString().attempt.flatMap {
+                case Result.Success(_) =>
+                  req.trailers.read.flatMap { after =>
+                    Eru.effectTotal {
+                      record(after)
+                      observed.put(path, s"${renderTrailerState(before)}|${renderTrailerState(after)}"): Unit
+                    }.map(_ => Response.ok(Body.Empty))
+                  }
+                case Result.Failure(_) =>
+                  req.trailers.read.flatMap { after =>
+                    Eru.effectTotal {
+                      record(after)
+                      observed.put(path, s"${renderTrailerState(before)}|${renderTrailerState(after)}"): Unit
+                    }.map(_ => Response.ok(Body.Empty))
+                  }
+              }
+            case _ => Eru.succeed(Response.ok(Body.Text("ok")))
+          }
+        }
+      }
+
+    val handle = startTlsH2Server(handler, _.withGracefulShutdownTimeout(1.second))
+    try {
+      (0 until attempts).foreach { index =>
+        val path = s"/malformed-$index"
+        withRawH2(handle.address) { (_, out, in) =>
+          sendRequest(out, 1, handle.address, method = "POST", path = path, endStream = false)
+          writeFrame(out, FrameData, 0, 1, "body".getBytes(UTF_8))
+          val block = encodeTrailerHeader("x-trailer", "value")
+          val split = block.length / 2
+          writeFrame(out, FrameHeaders, FlagEndStream, 1, block.take(split))
+          if index % 2 == 0 then writeFrame(out, FramePing, 0, 0, Array[Byte](7, 7, 7, 7, 7, 7, 7, 7))
+          else {
+            writeFrame(out, FrameContinuation, FlagEndHeaders, 3, block.drop(split))
+            writeFrame(out, FrameContinuation, FlagEndHeaders, 1, block.drop(split))
+          }
+          out.flush()
+
+          val frames = scala.collection.mutable.ListBuffer.empty[RawFrame]
+          var closed = false
+          while !closed && frames.length < 128 do {
+            try frames += readFrame(in)
+            catch { case _: EOFException | _: IOException => closed = true }
+          }
+          assert(
+            frames.exists(f =>
+              f.frameType == FrameGoAway && f.goAwayErrorCode.contains(H2ErrorCode.ProtocolError.value)
+            ),
+            s"$path expected GOAWAY(PROTOCOL_ERROR); frames: ${describe(frames.toList)}"
+          )
+          assert(
+            !frames.exists(f => f.streamId == 1 && f.frameType == FrameHeaders),
+            s"$path must not deliver a response; frames: ${describe(frames.toList)}"
+          )
+          val recorded = observed.get(path)
+          assert(
+            recorded == "Unavailable" || recorded.startsWith("Unavailable|Failed("),
+            s"$path recorded trailer state: $recorded"
+          )
+          assert(!recorded.contains("Available"), s"$path exposed fields: $recorded")
+        }
+      }
+    } finally {
+      handle.shutdown()
+    }
+
+    sleepMillis(300)
+    val after = ResourceSnapshot.capture()
+    val delta = after.minus(baseline)
+    println(s"hostile malformed trailer continuation delta: $delta")
+    assert(!availableSeen.get(), "no malformed trailer run may expose Available fields")
+    assert(
+      delta.heapUsedBytes < 30L * 1024 * 1024,
+      s"heap retained ${delta.heapUsedBytes / 1024 / 1024}MB after malformed trailers. Baseline=$baseline After=$after"
+    )
+    assert(
+      delta.threadCount <= 64,
+      s"thread delta ${delta.threadCount} after malformed trailers. Baseline=$baseline After=$after"
+    )
+    if ResourceSnapshot.fdCountSupported then {
+      assert(
+        delta.openFileDescriptors < 10L,
+        s"FD delta ${delta.openFileDescriptors} after malformed trailers. Baseline=$baseline After=$after"
+      )
     }
   }
 }

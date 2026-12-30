@@ -2,11 +2,12 @@ package org.ardaproject.eru.http.server.hostile
 
 import java.io.{BufferedReader, InputStreamReader}
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.util.Try
 
 import org.ardaproject.eru.*
 import org.ardaproject.eru.http.*
-import org.ardaproject.eru.http.hostile.HostileTestBase
+import org.ardaproject.eru.http.hostile.{HostileTestBase, ResourceSnapshot}
 import org.ardaproject.eru.http.server.*
 import org.ardaproject.eru.http.server.TestHelpers.*
 import org.ardaproject.eru.prelude.*
@@ -360,5 +361,162 @@ class ChunkedTrailerSpec extends HostileTestBase {
   test("chunked: pseudo-header request trailer field is rejected as 400") {
     requireHostileMode()
     assertEquals(postChunkedWithTrailers(":path: /evil\r\n"), 400)
+  }
+
+  test("chunked: repeated valid trailer requests surface fields and keep pipelined follow-ups aligned") {
+    requireHostileMode()
+
+    val trailerHandler: RequestHandler = req =>
+      if req.uri.path == "/follow" then Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Text("follow")))
+      else
+        req.body match {
+          case stream: Body.Stream =>
+            stream.asString().flatMap { _ =>
+              req.trailers.read.map {
+                case InboundTrailers.State.Available(fields) =>
+                  Response(
+                    StatusCode.Ok,
+                    Headers.empty,
+                    Body.Text(fields.map { case (n, v) => s"$n:$v" }.mkString(","))
+                  )
+                case other =>
+                  Response(StatusCode.InternalServerError, Headers.empty, Body.Text(s"unexpected: $other"))
+              }
+            }
+          case _ =>
+            Eru.succeed(Response(StatusCode.BadRequest, Headers.empty, Body.Text("no stream")))
+        }
+
+    HttpServer
+      .scoped(cfg)(trailerHandler) { server =>
+        server.start.flatMap { address =>
+          Eru.effect {
+            val s = new Socket(address.host, address.port)
+            try {
+              s.setSoTimeout(3000)
+              val out = s.getOutputStream
+              val in = new BufferedReader(new InputStreamReader(s.getInputStream))
+              (1 to 5).foreach { round =>
+                val post =
+                  "POST / HTTP/1.1\r\n" +
+                    "Host: x\r\n" +
+                    "Transfer-Encoding: chunked\r\n" +
+                    "Connection: keep-alive\r\n" +
+                    "\r\n" +
+                    "5\r\nhello\r\n" +
+                    "0\r\n" +
+                    "X-A: one\r\n" +
+                    "X-B: two\r\n" +
+                    "\r\n"
+                val follow =
+                  "GET /follow HTTP/1.1\r\n" +
+                    "Host: x\r\n" +
+                    "Connection: keep-alive\r\n" +
+                    "\r\n"
+                out.write((post + follow).getBytes("US-ASCII"))
+                out.flush()
+                val (status1, body1) = readOneResponse(in)
+                val (status2, body2) = readOneResponse(in)
+                assertEquals(status1, 200, s"round $round trailer response status")
+                assertEquals(body1, "X-A:one,X-B:two", s"round $round trailer fields")
+                assertEquals(status2, 200, s"round $round follow-up status")
+                assertEquals(body2, "follow", s"round $round follow-up body")
+              }
+            } finally Try(s.close()): Unit
+          }.mapError(e => HttpError.NetworkError(s"test: ${e.getMessage}", Some(e)))
+        }
+      }
+      .assertSuccess
+  }
+
+  test(
+    "chunked: repeated trailer floods and malformed trailers reject as 400, expose no Available fields, and stay bounded"
+  ) {
+    requireHostileMode()
+
+    val availableSeen = new AtomicBoolean(false)
+    val observeHandler: RequestHandler = req =>
+      req.body match {
+        case stream: Body.Stream =>
+          def record(state: InboundTrailers.State): Unit = state match {
+            case _: InboundTrailers.State.Available => availableSeen.set(true): Unit
+            case _ => ()
+          }
+          req.trailers.read.flatMap { before =>
+            Eru.effectTotal { record(before) }.flatMap { _ =>
+              stream.asString().attempt.flatMap {
+                case Result.Failure(error) =>
+                  req.trailers.read.flatMap { after =>
+                    Eru.effectTotal { record(after) }.flatMap(_ => Eru.fail(error))
+                  }
+                case Result.Success(_) =>
+                  req.trailers.read.flatMap { after =>
+                    Eru.effectTotal { record(after) }.map(_ =>
+                      Response(StatusCode.InternalServerError, Headers.empty, Body.Text("unexpected trailer success"))
+                    )
+                  }
+              }
+            }
+          }
+        case _ => Eru.succeed(Response(StatusCode.BadRequest, Headers.empty, Body.Text("no stream")))
+      }
+
+    val variants = List(
+      "65 fields" -> (1 to 65).map(i => s"X-T-$i: v\r\n").mkString,
+      "over-8-KiB" -> (1 to 30).map(i => s"X-T-$i: ${"a" * 280}\r\n").mkString,
+      "pseudo-header" -> ":path: /evil\r\n",
+      "forbidden" -> "Content-Length: 5\r\n",
+      "malformed line" -> "BadTrailer\r\n"
+    )
+
+    val server = HttpServer.create(cfg, observeHandler).assertSuccess
+    val address = server.start.assertSuccess
+    val baseline = ResourceSnapshot.capture()
+    try {
+      variants.foreach { case (label, trailerLines) =>
+        (1 to 5).foreach { round =>
+          val s = new Socket(address.host, address.port)
+          try {
+            s.setSoTimeout(3000)
+            val req =
+              "POST / HTTP/1.1\r\n" +
+                "Host: x\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "Connection: close\r\n" +
+                "\r\n" +
+                "5\r\nhello\r\n" +
+                "0\r\n" +
+                trailerLines +
+                "\r\n"
+            s.getOutputStream.write(req.getBytes("US-ASCII"))
+            s.getOutputStream.flush()
+            val in = new BufferedReader(new InputStreamReader(s.getInputStream))
+            val (status, _) = readOneResponse(in)
+            assertEquals(status, 400, s"$label round $round must reject as 400")
+          } finally Try(s.close()): Unit
+        }
+      }
+    } finally {
+      Try(server.shutdown.assertSuccess): Unit
+    }
+    Thread.sleep(300)
+    val after = ResourceSnapshot.capture()
+    val delta = after.minus(baseline)
+    println(s"hostile chunked trailer flood delta: $delta")
+    assert(!availableSeen.get(), "no invalid trailer run may expose Available fields")
+    assert(
+      delta.heapUsedBytes < 30L * 1024 * 1024,
+      s"heap retained ${delta.heapUsedBytes / 1024 / 1024}MB after trailer flood. Baseline=$baseline After=$after"
+    )
+    assert(
+      delta.threadCount <= 64,
+      s"thread delta ${delta.threadCount} after trailer flood. Baseline=$baseline After=$after"
+    )
+    if ResourceSnapshot.fdCountSupported then {
+      assert(
+        delta.openFileDescriptors < 10L,
+        s"FD delta ${delta.openFileDescriptors} after trailer flood. Baseline=$baseline After=$after"
+      )
+    }
   }
 }

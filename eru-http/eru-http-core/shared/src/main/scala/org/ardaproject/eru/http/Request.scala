@@ -46,6 +46,18 @@ final case class Request[+A](
   def withAttribute[B](key: AttributeKey[B], value: B): Request[A] =
     copy(attributes = attributes.updated(key, value))
 
+  /** Handle for validated inbound request trailer fields.
+    *
+    * The handle is attached by the server after request framing and advances only when the
+    * handler-observed body stream reaches clean `None` or fails. A locally constructed request or
+    * one without a server handle reports `Available(Nil)`.
+    */
+  def trailers: InboundTrailers =
+    attribute(InboundTrailers.Key).getOrElse(InboundTrailers.empty)
+
+  private[http] def withInboundTrailers(trailers: InboundTrailers): Request[A] =
+    withAttribute(InboundTrailers.Key, trailers)
+
   /** Adds a header to the request with validation.
     */
   def addHeader(
