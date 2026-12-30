@@ -102,11 +102,13 @@ object YamlEncoders {
       def encode(value: List[A]): YamlValue = encodeEval(value).run()
 
       override def encodeEval(value: List[A]): Eval[YamlValue] =
-        Encoder.drainElements[A, YamlValue, YamlValue](
-          value,
-          encoder.encodeEval,
-          finish = YamlValue.Sequence.apply
-        )
+        Eval.defer {
+          Encoder.drainElements[A, YamlValue, YamlValue](
+            value,
+            encoder.encodeEval,
+            finish = YamlValue.Sequence.apply
+          )
+        }
     }
 
   given [A] => (encoder: Encoder[A, YamlValue]) => Encoder[Seq[A], YamlValue] =
@@ -114,11 +116,13 @@ object YamlEncoders {
       def encode(value: Seq[A]): YamlValue = encodeEval(value).run()
 
       override def encodeEval(value: Seq[A]): Eval[YamlValue] =
-        Encoder.drainElements[A, YamlValue, YamlValue](
-          value.toList,
-          encoder.encodeEval,
-          finish = YamlValue.Sequence.apply
-        )
+        Eval.defer {
+          Encoder.drainElements[A, YamlValue, YamlValue](
+            value.toList,
+            encoder.encodeEval,
+            finish = YamlValue.Sequence.apply
+          )
+        }
     }
 
   given [A] => (encoder: Encoder[A, YamlValue]) => Encoder[Vector[A], YamlValue] =
@@ -126,11 +130,13 @@ object YamlEncoders {
       def encode(value: Vector[A]): YamlValue = encodeEval(value).run()
 
       override def encodeEval(value: Vector[A]): Eval[YamlValue] =
-        Encoder.drainElements[A, YamlValue, YamlValue](
-          value.toList,
-          encoder.encodeEval,
-          finish = YamlValue.Sequence.apply
-        )
+        Eval.defer {
+          Encoder.drainElements[A, YamlValue, YamlValue](
+            value.toList,
+            encoder.encodeEval,
+            finish = YamlValue.Sequence.apply
+          )
+        }
     }
 
   given [A] => (encoder: Encoder[A, YamlValue]) => Encoder[Map[String, A], YamlValue] =
@@ -138,10 +144,12 @@ object YamlEncoders {
       def encode(value: Map[String, A]): YamlValue = encodeEval(value).run()
 
       override def encodeEval(value: Map[String, A]): Eval[YamlValue] =
-        Encoder.drainElements[(String, A), (String, YamlValue), YamlValue](
-          value.toList,
-          encodeElem = { case (key, a) => encoder.encodeEval(a).map(fv => key -> fv) },
-          finish = entries => YamlValue.Mapping(entries.toMap)
-        )
+        Eval.defer {
+          Encoder.drainElements[(String, A), (String, YamlValue), YamlValue](
+            value.toList,
+            encodeElem = { case (key, a) => encoder.encodeEval(a).map(fv => key -> fv) },
+            finish = entries => YamlValue.Mapping(entries.toMap)
+          )
+        }
     }
 }

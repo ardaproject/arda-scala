@@ -92,7 +92,13 @@ object TomlEncoders {
       def encode(value: List[A]): TomlValue = encodeEval(value).run()
 
       override def encodeEval(value: List[A]): Eval[TomlValue] =
-        Encoder.drainElements[A, TomlValue, TomlValue](value, encoder.encodeEval, finish = TomlValue.Array.apply)
+        Eval.defer {
+          Encoder.drainElements[A, TomlValue, TomlValue](
+            value,
+            encoder.encodeEval,
+            finish = TomlValue.Array.apply
+          )
+        }
     }
 
   given [A] => (encoder: Encoder[A, TomlValue]) => Encoder[Seq[A], TomlValue] =
@@ -100,11 +106,13 @@ object TomlEncoders {
       def encode(value: Seq[A]): TomlValue = encodeEval(value).run()
 
       override def encodeEval(value: Seq[A]): Eval[TomlValue] =
-        Encoder.drainElements[A, TomlValue, TomlValue](
-          value.toList,
-          encoder.encodeEval,
-          finish = TomlValue.Array.apply
-        )
+        Eval.defer {
+          Encoder.drainElements[A, TomlValue, TomlValue](
+            value.toList,
+            encoder.encodeEval,
+            finish = TomlValue.Array.apply
+          )
+        }
     }
 
   given [A] => (encoder: Encoder[A, TomlValue]) => Encoder[Vector[A], TomlValue] =
@@ -112,11 +120,13 @@ object TomlEncoders {
       def encode(value: Vector[A]): TomlValue = encodeEval(value).run()
 
       override def encodeEval(value: Vector[A]): Eval[TomlValue] =
-        Encoder.drainElements[A, TomlValue, TomlValue](
-          value.toList,
-          encoder.encodeEval,
-          finish = TomlValue.Array.apply
-        )
+        Eval.defer {
+          Encoder.drainElements[A, TomlValue, TomlValue](
+            value.toList,
+            encoder.encodeEval,
+            finish = TomlValue.Array.apply
+          )
+        }
     }
 
   given [A] => (encoder: Encoder[A, TomlValue]) => Encoder[Map[String, A], TomlValue] =
@@ -124,10 +134,12 @@ object TomlEncoders {
       def encode(value: Map[String, A]): TomlValue = encodeEval(value).run()
 
       override def encodeEval(value: Map[String, A]): Eval[TomlValue] =
-        Encoder.drainElements[(String, A), (String, TomlValue), TomlValue](
-          value.toList,
-          encodeElem = { case (key, a) => encoder.encodeEval(a).map(fv => key -> fv) },
-          finish = entries => TomlValue.InlineTable(entries.toMap)
-        )
+        Eval.defer {
+          Encoder.drainElements[(String, A), (String, TomlValue), TomlValue](
+            value.toList,
+            encodeElem = { case (key, a) => encoder.encodeEval(a).map(fv => key -> fv) },
+            finish = entries => TomlValue.InlineTable(entries.toMap)
+          )
+        }
     }
 }

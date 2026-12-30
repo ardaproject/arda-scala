@@ -8,9 +8,10 @@ trait Encoder[-A, To] {
 
   def encode(value: A): To
 
-  /** The same encode as an [[Eval]] program, so nesting drains iteratively instead of on the JVM
-    * call stack. Leaf encoders keep the default; derived and composite encoders override it.
-    * Calling [[encode]] runs it.
+  /** The same encode as an [[Eval]] program, so nesting drains on the heap instead of the JVM call
+    * stack. Derived product and sum encoders and the composite `Option`, `List`, `Seq`, `Vector`,
+    * and `Map` encoders suspend recursive steps with `Eval.defer`. Leaf encoders keep the default
+    * `Eval.now(encode(value))`; [[encode]] runs the program.
     */
   def encodeEval(value: A): Eval[To] = Eval.now(encode(value))
 
@@ -30,7 +31,9 @@ object Encoder {
 
   /** Hybrid element drain for the composite encoders ([[JsonEncoders]]): strict (`Eval.Done`)
     * elements fold `@tailrec` with zero trampoline nodes; deferred elements suspend one `map` and
-    * are drained by the surrounding trampoline, keeping every depth axis heap-bounded.
+    * are drained by the surrounding trampoline, keeping every depth axis heap-bounded. Callers
+    * suspend this `drainElements` call with `Eval.defer` so building the initial `Eval` is
+    * heap-bounded as well.
     */
   private[codec] def drainElements[E, F, To](
     elements: List[E],
@@ -346,7 +349,7 @@ object Encoder {
     '{
       new Encoder[A, To] {
         def encode(value: A): To = encodeEval(value).run()
-        override def encodeEval(value: A): Eval[To] = ${ encodeEvalBody('value) }
+        override def encodeEval(value: A): Eval[To] = Eval.defer { ${ encodeEvalBody('value) } }
       }
     }
   }

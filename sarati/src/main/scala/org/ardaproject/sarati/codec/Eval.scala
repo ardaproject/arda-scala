@@ -2,13 +2,12 @@ package org.ardaproject.sarati.codec
 
 import scala.annotation.tailrec
 
-/** Stack-safe trampoline for derived and composite codecs.
+/** Stack-safe trampoline for the `Decoder` and `Encoder` value layer.
   *
-  * Derived codecs recurse once per nesting level of the value being (de)serialized; on the JVM call
-  * stack that recursion overflows on deeply nested values — the recursive binary codec could not
-  * run the 10,000-deep benchmark at all, while the `Eval`-based layer completes it (see
-  * `benchmarks/results`). Reifying the work as an [[Eval]] program and draining it with [[run]]
-  * bounds the depth by heap instead.
+  * The derived product and sum codecs and the composite `Option`, `List`, `Seq`, `Vector`, and
+  * `Map` codecs suspend recursive steps with `Eval.defer`. Reifying the work as an [[Eval]] program
+  * and draining it with [[run]] bounds recursion depth by heap instead of the JVM call stack. The
+  * recursive binary `SaratiCodec` layer does not use this trampoline.
   *
   * Combinators are pure; [[run]] is the single consuming operation, a `@tailrec` interpreter over
   * an immutable continuation stack.

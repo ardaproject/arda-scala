@@ -100,7 +100,13 @@ object JsonEncoders {
       def encode(value: List[A]): JsonValue = encodeEval(value).run()
 
       override def encodeEval(value: List[A]): Eval[JsonValue] =
-        Encoder.drainElements[A, JsonValue, JsonValue](value, encoder.encodeEval, finish = JsonValue.Array.apply)
+        Eval.defer {
+          Encoder.drainElements[A, JsonValue, JsonValue](
+            value,
+            encoder.encodeEval,
+            finish = JsonValue.Array.apply
+          )
+        }
     }
 
   given [A] => (encoder: Encoder[A, JsonValue]) => Encoder[Seq[A], JsonValue] =
@@ -108,7 +114,13 @@ object JsonEncoders {
       def encode(value: Seq[A]): JsonValue = encodeEval(value).run()
 
       override def encodeEval(value: Seq[A]): Eval[JsonValue] =
-        Encoder.drainElements[A, JsonValue, JsonValue](value.toList, encoder.encodeEval, finish = JsonValue.Array.apply)
+        Eval.defer {
+          Encoder.drainElements[A, JsonValue, JsonValue](
+            value.toList,
+            encoder.encodeEval,
+            finish = JsonValue.Array.apply
+          )
+        }
     }
 
   given [A] => (encoder: Encoder[A, JsonValue]) => Encoder[Vector[A], JsonValue] =
@@ -116,7 +128,13 @@ object JsonEncoders {
       def encode(value: Vector[A]): JsonValue = encodeEval(value).run()
 
       override def encodeEval(value: Vector[A]): Eval[JsonValue] =
-        Encoder.drainElements[A, JsonValue, JsonValue](value.toList, encoder.encodeEval, finish = JsonValue.Array.apply)
+        Eval.defer {
+          Encoder.drainElements[A, JsonValue, JsonValue](
+            value.toList,
+            encoder.encodeEval,
+            finish = JsonValue.Array.apply
+          )
+        }
     }
 
   given [A] => (encoder: Encoder[A, JsonValue]) => Encoder[Map[String, A], JsonValue] =
@@ -124,11 +142,13 @@ object JsonEncoders {
       def encode(value: Map[String, A]): JsonValue = encodeEval(value).run()
 
       override def encodeEval(value: Map[String, A]): Eval[JsonValue] =
-        Encoder.drainElements[(String, A), (String, JsonValue), JsonValue](
-          value.toList,
-          encodeElem = { case (key, a) => encoder.encodeEval(a).map(fv => key -> fv) },
-          finish = entries => JsonValue.Object(entries.toMap)
-        )
+        Eval.defer {
+          Encoder.drainElements[(String, A), (String, JsonValue), JsonValue](
+            value.toList,
+            encodeElem = { case (key, a) => encoder.encodeEval(a).map(fv => key -> fv) },
+            finish = entries => JsonValue.Object(entries.toMap)
+          )
+        }
     }
 
   given [E <: java.lang.Enum[E]] => Encoder[E, JsonValue] = new Encoder[E, JsonValue] {
