@@ -147,7 +147,8 @@ private[xpath] final case class AttrEntry(order: Int, name: QName, value: String
   * every element, attribute, text, comment, and processing-instruction node receives its
   * document-order index, parent/ancestor navigation works through [[Document.parentOf]], and the
   * build itself is iterative (an explicit worklist and interval scan, no recursion), so deeply
-  * nested documents do not overflow the stack.
+  * nested documents do not overflow the stack. Parent-to-child and attribute groupings are computed
+  * once, so construction is linear in the number of nodes.
   */
 def wrapDocument(doc: XmlDocument): Document = {
   // pass 1: pre-order flatten; entries are 1-indexed by document order (0 = the document)
@@ -197,10 +198,12 @@ def wrapDocument(doc: XmlDocument): Document = {
     scan += ((d, o))
   }
 
-  def nodeEntryByParent: Map[Int, List[Int]] = {
-    val grouped = entries.zipWithIndex.collect { case (Right(e), i) => (e.parentOrder, i + 1) }
-    grouped.groupMap(_._1)(_._2).view.mapValues(_.toList).toMap
-  }
+  val nodeEntryByParent: Map[Int, List[Int]] =
+    entries.zipWithIndex.collect { case (Right(e), i) => (e.parentOrder, i + 1) }
+      .groupMap(_._1)(_._2)
+      .view
+      .mapValues(_.toList)
+      .toMap
 
   // pass 3: bottom-up build
   val docNode = new Document
