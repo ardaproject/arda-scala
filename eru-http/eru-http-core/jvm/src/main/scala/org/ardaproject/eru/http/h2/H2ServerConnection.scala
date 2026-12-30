@@ -984,9 +984,9 @@ final class H2ServerConnection private (
     val outcome: Eru[H2Error, TrailerCompletionOutcome] =
       withBodyLock(body) {
         body.progress.get.flatMap { st =>
-          if st.requestEnded || st.terminalEnqueued || st.completed then
+          if st.closed || st.failure.isDefined then Eru.succeed(TrailerCompletionOutcome.Ignored)
+          else if st.requestEnded || st.terminalEnqueued || st.completed then
             Eru.succeed(TrailerCompletionOutcome.SecondHeaders)
-          else if st.closed || st.failure.isDefined then Eru.succeed(TrailerCompletionOutcome.Ignored)
           else
             body.declaredContentLength.filter(_ != st.acceptedBytes) match {
               case Some(expected) =>
@@ -1076,7 +1076,9 @@ final class H2ServerConnection private (
     }
 
     body.progress.get.flatMap { st =>
-      if st.requestEnded || st.terminalEnqueued || st.completed then rejectSecondHeaders()
+      if st.closed || st.failure.isDefined then
+        if headers.isEndHeaders then Eru.unit else ignoreClosedStreamHeaders(headers)
+      else if st.requestEnded || st.terminalEnqueued || st.completed then rejectSecondHeaders()
       else if !headers.isEndStream then reject(H2ErrorCode.ProtocolError, "Second HEADERS without END_STREAM")
       else {
         val completeBlock: Eru[H2Error, Array[Byte]] =

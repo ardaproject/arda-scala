@@ -745,6 +745,62 @@ class H2RequestTrailerSurfacingSpec extends FunSuite {
     }
   }
 
+  test("early response followed by trailing HEADERS emits no STREAM_CLOSED or duplicate RST") {
+    val handler: RequestHandler = req =>
+      if req.uri.path == "/fresh-early" then Eru.succeed(Response.ok(Body.Text("fresh")))
+      else Eru.succeed(Response.ok(Body.Text("early")))
+
+    withTlsH2Server(handler) { address =>
+      withRawH2(address) { (_, out, in) =>
+        var streamId = 1
+        (1 to 3).foreach { round =>
+          sendRequest(out, streamId, address, method = "POST", path = s"/early-$round", endStream = false)
+          writeFrame(out, FrameData, 0, streamId, "body".getBytes(UTF_8))
+          out.flush()
+
+          val early = readFramesUntil(in, maxFrames = 64)(f => f.streamId == streamId && f.frameType == FrameRstStream)
+          assertEquals(statusOf(early, streamId), Some("200"), s"round $round frames: ${describe(early)}")
+          assertEquals(dataText(early, streamId), "early")
+          val earlyRsts = early.filter(f => f.streamId == streamId && f.frameType == FrameRstStream)
+          assertEquals(earlyRsts.length, 1, s"round $round early RST count; frames: ${describe(early)}")
+          assertEquals(ByteBuffer.wrap(earlyRsts.head.payload).getInt, H2ErrorCode.NoError.value)
+
+          val block = encodeLiteralHeader("x-late", "value")
+          val split = block.length / 2
+          writeFrame(out, FrameHeaders, FlagEndStream, streamId, block.take(split))
+          writeFrame(out, FrameContinuation, FlagEndHeaders, streamId, block.drop(split))
+          writeFrame(out, FramePing, 0, 0, Array[Byte](round.toByte, 1, 2, 3, 4, 5, 6, 7))
+          out.flush()
+
+          val tail = readFramesUntil(in, maxFrames = 128)(f => f.frameType == FramePing && (f.flags & FlagAck) != 0)
+          assert(
+            tail.exists(f => f.frameType == FramePing && (f.flags & FlagAck) != 0),
+            s"round $round expected PING ACK; frames: ${describe(tail)}"
+          )
+          assert(
+            !tail.exists(f => f.streamId == streamId && f.frameType == FrameRstStream),
+            s"round $round late trailing HEADERS must emit no extra RST; frames: ${describe(tail)}"
+          )
+          assert(
+            !tail.exists(_.frameType == FrameGoAway),
+            s"round $round late trailing HEADERS must not tear down the connection; frames: ${describe(tail)}"
+          )
+          streamId += 2
+        }
+
+        sendRequest(out, streamId, address, path = "/fresh-early")
+        out.flush()
+        val fresh = readFramesForStreams(in, out, Set(streamId))
+        assertEquals(statusOf(fresh, streamId), Some("200"), s"fresh frames: ${describe(fresh)}")
+        assertEquals(dataText(fresh, streamId), "fresh")
+        assert(
+          !fresh.exists(f => f.frameType == FrameRstStream || f.frameType == FrameGoAway),
+          s"fresh stream after early-response trailers must succeed; frames: ${describe(fresh)}"
+        )
+      }
+    }
+  }
+
   test("HEAD request without a body reports Available(Nil) and the response has no DATA") {
     val observed = new AtomicReference[String]("")
     val handler: RequestHandler = req =>
