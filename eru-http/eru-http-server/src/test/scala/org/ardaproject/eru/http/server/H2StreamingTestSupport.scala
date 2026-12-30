@@ -302,6 +302,70 @@ object H2StreamingTestSupport {
     finally Try(tls.close()): Unit
   }
 
+  def baseH2cServerConfig: HttpServerConfig =
+    HttpServerConfig.localhost
+      .withPort(0)
+      .withHttp2(true)
+      .copy(acceptorThreads = 1)
+
+  final case class H2cServerHandle(server: HttpServer, address: ServerAddress) {
+    def shutdown(): Unit = {
+      Try(server.shutdown.assertSuccess): Unit
+    }
+  }
+
+  def withH2cServer[A](
+    handler: RequestHandler,
+    configure: HttpServerConfig => HttpServerConfig = identity
+  )(body: ServerAddress => A)(using runtime: EruRuntime): A = {
+    val cfg = configure(baseH2cServerConfig)
+    HttpServer
+      .scoped(cfg)(handler) { server =>
+        server.start.flatMap { address =>
+          Eru.effect(body(address)).mapError(e => HttpError.NetworkError(s"test: ${e.getMessage}", Some(e)))
+        }
+      }
+      .assertSuccess
+  }
+
+  def startH2cServer(
+    handler: RequestHandler,
+    configure: HttpServerConfig => HttpServerConfig = identity
+  )(using runtime: EruRuntime): H2cServerHandle = {
+    val cfg = configure(baseH2cServerConfig)
+    val server = HttpServer.create(cfg, handler).assertSuccess
+    val address = server.start.assertSuccess
+    H2cServerHandle(server, address)
+  }
+
+  def openRawH2c(
+    address: ServerAddress,
+    clientSettings: List[(Int, Int)] = Nil
+  ): (Socket, OutputStream, DataInputStream) = {
+    val socket = new Socket(address.host, address.port)
+    try {
+      socket.setSoTimeout(5000)
+      val out = socket.getOutputStream
+      out.write(ClientPreface)
+      writeFrame(out, FrameSettings, 0, 0, settingsPayload(clientSettings))
+      out.flush()
+      (socket, out, new DataInputStream(socket.getInputStream))
+    } catch {
+      case e: Throwable =>
+        Try(socket.close()): Unit
+        throw e
+    }
+  }
+
+  def withRawH2c[A](
+    address: ServerAddress,
+    clientSettings: List[(Int, Int)] = Nil
+  )(script: (Socket, OutputStream, DataInputStream) => A): A = {
+    val (socket, out, in) = openRawH2c(address, clientSettings)
+    try script(socket, out, in)
+    finally Try(socket.close()): Unit
+  }
+
   def connectH2Client(address: ServerAddress)(using runtime: EruRuntime): (SSLSocketChannel, H2ClientConnection) = {
     val socket = java.nio.channels.SocketChannel.open(new java.net.InetSocketAddress(address.host, address.port))
     val channel = SSLSocketChannel.client(

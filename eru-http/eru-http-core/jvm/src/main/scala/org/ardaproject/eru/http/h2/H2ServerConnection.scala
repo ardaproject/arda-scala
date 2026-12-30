@@ -162,18 +162,32 @@ final class H2ServerConnection private (
         throw new IllegalStateException("Invalid HTTP/2 connection preface magic")
       }
     }.mapError(e => H2Error.InvalidPreface(s"Failed to receive connection preface: ${e.getMessage}")).flatMap { _ =>
-      readFrame().flatMap {
-        case settings: SettingsFrame if !settings.isAck =>
-          connection.applyPeerSettings(settings.settings).flatMap { _ =>
-            sendSettingsAck()
-          }
-        case other =>
-          Eru.fail(
-            H2Error.InvalidPreface(s"Expected SETTINGS frame after preface, got ${other.getClass.getSimpleName}")
-          )
-      }
+      applyClientPrefaceSettings()
     }
   }
+
+  /** Receive a connection preface whose 24 magic bytes were already validated by the caller (the
+    * plaintext h2c preface detector). Validates the magic again, then reads and applies the client
+    * SETTINGS frame exactly like [[receiveConnectionPreface]].
+    */
+  private[http] def receiveConnectionPreface(preReadPreface: Array[Byte]): Eru[H2Error, Unit] =
+    if !java.util.Arrays.equals(preReadPreface, H2Frame.ConnectionPreface) then
+      Eru.fail(H2Error.InvalidPreface("Failed to receive connection preface: Invalid HTTP/2 connection preface magic"))
+    else applyClientPrefaceSettings()
+
+  /** Apply the first client SETTINGS frame after the connection preface magic and acknowledge it.
+    */
+  private def applyClientPrefaceSettings(): Eru[H2Error, Unit] =
+    readFrame().flatMap {
+      case settings: SettingsFrame if !settings.isAck =>
+        connection.applyPeerSettings(settings.settings).flatMap { _ =>
+          sendSettingsAck()
+        }
+      case other =>
+        Eru.fail(
+          H2Error.InvalidPreface(s"Expected SETTINGS frame after preface, got ${other.getClass.getSimpleName}")
+        )
+    }
 
   /** Send the server connection preface (SETTINGS frame).
     *
@@ -2522,6 +2536,24 @@ object H2ServerConnection {
     apply(channel, localSettings, maxRequestSize, responseWriteTimeout).flatMap { conn =>
       conn.sendConnectionPreface().flatMap { _ =>
         conn.receiveConnectionPreface().map(_ => conn)
+      }
+    }
+  }
+
+  /** Create and initialize an HTTP/2 server connection whose client preface magic was already read
+    * by the plaintext h2c detector. Sends server SETTINGS, validates the pre-read magic, then reads
+    * and applies the client SETTINGS frame from `channel`.
+    */
+  private[http] def accept(
+    channel: WritableByteChannel & ReadableByteChannel,
+    localSettings: H2Settings,
+    maxRequestSize: Long,
+    responseWriteTimeout: Option[FiniteDuration],
+    preReadPreface: Array[Byte]
+  )(using runtime: EruRuntime): Eru[H2Error, H2ServerConnection] = {
+    apply(channel, localSettings, maxRequestSize, responseWriteTimeout).flatMap { conn =>
+      conn.sendConnectionPreface().flatMap { _ =>
+        conn.receiveConnectionPreface(preReadPreface).map(_ => conn)
       }
     }
   }
