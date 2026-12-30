@@ -158,7 +158,10 @@ the connection. With `automaticDecompression = false`, the cap is not enforced a
 
 | Defense | Status | Config | Defended by | RFC / CVE |
 |---|---|---|---|---|
-| Preface validated byte-for-byte | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §3.4 |
+| Preface validated byte-for-byte | Enforced | (automatic) | `H2ServerConnectionSpec`, `H2cServerSpec` | RFC 9113 §3.4 |
+| Plaintext prior-knowledge h2c preface detection: the 24-byte client preface routes to HTTP/2 only when `enableHttp2` is true; a mismatch before the reserved `PRI * HTTP/2.0\r\n` prefix stays HTTP/1.1, a mismatch after it answers 400, EOF in a matching prefix closes, and a read timeout answers 408 within `readHeaderTimeout`; `enableHttp2 = false` rejects a full preface with HTTP/1.1 400 and no HTTP/2 frames | Enforced | `HttpServerConfig.enableHttp2`, `HttpServerConfig.readHeaderTimeout` | `H2cServerSpec`, `H2cHostileSpec` | RFC 9113 §3.4 |
+| h2c reuses the existing HTTP/2 stack and limits (settings, frame/header-list bounds, stream cap, SETTINGS/PING/reset budgets, request-size cap, response-write timeout, streaming, trailers, shutdown) and runs after PROXY v2 parsing and per-IP governance; `Optional` mode replays the 12-byte peek as the preface seed | Enforced | existing `HttpServerConfig` fields; no h2c-specific field | `H2cServerSpec`, `H2cHostileSpec`, `ProxyOverTlsH2Spec` | RFC 9113 §§3.4, 6.5, 6.7, 8.1 |
+| HTTP/1.1 `Upgrade: h2c` (RFC 9113 Section 3.1) | Documented gap (tracked finding, owner `architect`): requests carrying `Upgrade: h2c` or `HTTP2-Settings` stay ordinary HTTP/1.1 requests and receive no `101 Switching Protocols`; client plaintext h2c is also excluded | (automatic) | `H2cServerSpec`, `H2cHostileSpec` | RFC 9113 §3.1 |
 | HPACK header-list size cap (default 64 KiB) | Enforced | `H2Settings.maxHeaderListSize` | `H2ContinuationFloodSpec` | RFC 9113 §6.5.2 |
 | CONTINUATION flood bounded + GOAWAY | Enforced | `maxHeaderListSize` | `H2ContinuationFloodSpec` | CVE-2024-27316 |
 | Cross-stream CONTINUATION rejected | Enforced | (automatic) | `H2ContinuationFloodSpec` | RFC 9113 §6.10 |

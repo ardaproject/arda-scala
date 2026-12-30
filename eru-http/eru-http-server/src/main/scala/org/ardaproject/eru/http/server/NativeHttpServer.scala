@@ -2,6 +2,7 @@ package org.ardaproject.eru.http.server
 
 import jdk.net.ExtendedSocketOptions
 
+import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.nio.channels.{ReadableByteChannel, ServerSocketChannel, SocketChannel, WritableByteChannel}
 import java.util.concurrent.atomic.AtomicBoolean
@@ -10,7 +11,7 @@ import scala.concurrent.duration.*
 
 import org.ardaproject.eru.*
 import org.ardaproject.eru.http.*
-import org.ardaproject.eru.http.h2.{H2Error, H2ServerConnection, H2Settings}
+import org.ardaproject.eru.http.h2.{H2Error, H2Frame, H2ServerConnection, H2Settings}
 import org.ardaproject.eru.prelude.*
 
 /** Native HTTP server implementation using blocking NIO + Virtual Threads.
@@ -440,6 +441,106 @@ private[server] final class NativeHttpServer(
     catch { case _: Exception => None }
   }
 
+  /** Routing result for a plaintext connection after HTTP/2 preface detection. */
+  private enum PlaintextRoute {
+    case Http1(seed: Array[Byte])
+    case H2c(preface: Array[Byte])
+    case Reject(error: HttpError)
+    case Close
+  }
+
+  /** Length of the reserved HTTP/2 connection-preface request-line prefix `PRI * HTTP/2.0\r\n`. A
+    * mismatch at or after this offset is a malformed preface; an earlier mismatch is an ordinary
+    * HTTP/1.1 request (including an extension method such as `PRI`).
+    */
+  private val prefaceRequestLineLength: Int = 16
+
+  /** Classify a plaintext connection as h2c or HTTP/1.1 without read-ahead.
+    *
+    * Compares the gate's replay seed against the 24-byte client connection preface, then reads any
+    * remaining prefix bytes one at a time from the socket with `SO_TIMEOUT` set from
+    * `readHeaderTimeout` (when positive). Reading one byte at a time guarantees the accumulated
+    * array is either the complete preface with no extra bytes or the exact prefix through the first
+    * mismatch byte for HTTP/1.1 replay. Returns the complete preface for h2c, the accumulated bytes
+    * for HTTP/1.1, a rejection error for malformed/disabled/timeout cases, or `Close` for EOF in
+    * the matching-prefix state.
+    */
+  private def classifyPlaintextConnection(
+    socket: SocketChannel,
+    seed: Array[Byte],
+    enableHttp2: Boolean
+  ): Eru[HttpError, PlaintextRoute] =
+    Eru.effect {
+      val preface = H2Frame.ConnectionPreface
+      val out = new ByteArrayOutputStream()
+      out.write(seed)
+
+      def routeForMismatch(mismatchAt: Int, bytes: Array[Byte]): PlaintextRoute =
+        if mismatchAt < prefaceRequestLineLength then PlaintextRoute.Http1(bytes)
+        else
+          PlaintextRoute.Reject(
+            HttpError.InvalidRequest(
+              InvalidRequest("Malformed HTTP/2 connection preface", "RFC 9113 Section 3.4")
+            )
+          )
+
+      def routeForFullPreface(bytes: Array[Byte]): PlaintextRoute =
+        if enableHttp2 then PlaintextRoute.H2c(bytes)
+        else
+          PlaintextRoute.Reject(
+            HttpError.InvalidRequest(
+              InvalidRequest(
+                "HTTP/2 connection preface received with HTTP/2 disabled",
+                "RFC 9113 Section 3.4"
+              )
+            )
+          )
+
+      val seedLimit = math.min(seed.length, preface.length)
+      var matched = 0
+      var mismatchAt = -1
+      while matched < seedLimit && seed(matched) == preface(matched) do matched += 1
+      if matched < seedLimit then mismatchAt = matched
+      else if seed.length > preface.length then mismatchAt = preface.length
+
+      if mismatchAt >= 0 then routeForMismatch(mismatchAt, out.toByteArray)
+      else if matched == preface.length then routeForFullPreface(out.toByteArray)
+      else {
+        val rawSocket = socket.socket()
+        if config.readHeaderTimeout.isFinite && config.readHeaderTimeout > Duration.Zero then
+          rawSocket.setSoTimeout(config.readHeaderTimeout.toMillis.toInt)
+        val input = rawSocket.getInputStream
+        var route: Option[PlaintextRoute] = None
+        while route.isEmpty do {
+          try {
+            val next = input.read()
+            if next < 0 then route = Some(PlaintextRoute.Close)
+            else {
+              out.write(next)
+              if next.toByte != preface(matched) then route = Some(routeForMismatch(matched, out.toByteArray))
+              else {
+                matched += 1
+                if matched == preface.length then route = Some(routeForFullPreface(out.toByteArray))
+              }
+            }
+          } catch {
+            case _: java.net.SocketTimeoutException =>
+              route = Some(
+                PlaintextRoute.Reject(
+                  HttpError.TimeoutError(s"HTTP/2 connection preface timeout after ${config.readHeaderTimeout}")
+                )
+              )
+          }
+        }
+        route.get
+      }
+    }.mapError { error =>
+      HttpError.NetworkError(
+        s"Plaintext protocol detection failed: ${Option(error.getMessage).getOrElse(error.getClass.getSimpleName)}",
+        Some(error)
+      )
+    }
+
   /** Handle a single client connection.
     *
     * This runs on its own Virtual Thread, so blocking I/O is efficient. The entire request-response
@@ -450,8 +551,10 @@ private[server] final class NativeHttpServer(
     * finalizer list, so socket cleanup is guaranteed even if the fiber is interrupted during a
     * blocking read.
     *
-    * HTTP/2 is only reachable via TLS + ALPN negotiation; with no SSL context the channel is always
-    * handled as HTTP/1.1.
+    * HTTP/2 is reachable two ways: TLS + ALPN negotiation keeps its existing path, and a plaintext
+    * connection whose preface matches the 24-byte client connection preface is routed as
+    * prior-knowledge h2c when `config.enableHttp2` is true. Plaintext connections that do not match
+    * stay on the HTTP/1.1 path with any detected prefix replayed into the request reader.
     */
   private def handleClient(socket: SocketChannel): Eru[HttpError, Unit] = {
     val cleanup: Eru[Nothing, Unit] = Eru.effect {
@@ -461,32 +564,35 @@ private[server] final class NativeHttpServer(
       socket.close()
     }.attempt.map(_ => ())
 
-    val clientEffect = for {
-      channelAndProtocol <- sslContext match {
-        case Some(ctx) =>
-          // TLS + Optional PROXY mode: the gate peeked 12 bytes that were not a preamble (they are
-          // the start of the ClientHello) and stashed them; seed them into the TLS stream.
-          val preRead = Option(replayBytes.remove(socket)).getOrElse(Array.emptyByteArray)
-          wrapWithTLS(socket, ctx, preRead).map { sslChannel =>
-            (sslChannel: ReadableByteChannel & WritableByteChannel, sslChannel.isHttp2, Some(sslChannel))
-          }
-        case None =>
-          Eru.succeed((socket: ReadableByteChannel & WritableByteChannel, false, Option.empty[SSLSocketChannel]))
-      }
-
-      (channel, isHttp2, maybeSslChannel) = channelAndProtocol
-
-      _ <-
-        if isHttp2 then {
-          maybeSslChannel match {
-            case Some(ssl) => handleHttp2Connection(ssl, socket)
-            case None => handleRequestLoop(channel, socket)
-          }
-        } else {
-          handleRequestLoop(channel, socket)
+    val clientEffect = sslContext match {
+      case Some(ctx) =>
+        // TLS + Optional PROXY mode: the gate peeked 12 bytes that were not a preamble (they are
+        // the start of the ClientHello) and stashed them; seed them into the TLS stream.
+        val preRead = Option(replayBytes.remove(socket)).getOrElse(Array.emptyByteArray)
+        for {
+          sslChannel <- wrapWithTLS(socket, ctx, preRead)
+          _ <-
+            if sslChannel.isHttp2 then handleHttp2Connection(sslChannel, socket, Some(sslChannel), None)
+            else handleRequestLoop(sslChannel, socket, Array.emptyByteArray)
+        } yield ()
+      case None =>
+        val seed = Option(replayBytes.remove(socket)).getOrElse(Array.emptyByteArray)
+        classifyPlaintextConnection(socket, seed, config.enableHttp2).flatMap {
+          case PlaintextRoute.Http1(requestSeed) =>
+            handleRequestLoop(socket, socket, requestSeed)
+          case PlaintextRoute.H2c(preface) =>
+            Eru.effect {
+              try socket.socket().setSoTimeout(0)
+              catch { case _: Exception => () }
+            }.attempt.flatMap(_ => handleHttp2Connection(socket, socket, None, Some(preface)))
+          case PlaintextRoute.Reject(error) =>
+            writeBufferPool.withResource { buf =>
+              sendParseErrorResponse(socket, buf, error, isHeadRequest = false)
+            }.eru
+          case PlaintextRoute.Close =>
+            Eru.unit
         }
-
-    } yield ()
+    }
 
     clientEffect.ensure(cleanup)
   }
@@ -519,14 +625,46 @@ private[server] final class NativeHttpServer(
     * `unsafeArray` — zero-copy, since `sendResponse` only reads the array when serializing DATA
     * frames.
     */
-  private def handleHttp2Connection(channel: SSLSocketChannel, rawSocket: SocketChannel): Eru[HttpError, Unit] = {
+  private def handleHttp2Connection(
+    channel: ReadableByteChannel & WritableByteChannel,
+    rawSocket: SocketChannel,
+    tlsChannel: Option[SSLSocketChannel],
+    preReadPreface: Option[Array[Byte]]
+  ): Eru[HttpError, Unit] = {
     val responseWriteTimeout = Some(
       FiniteDuration(config.responseWriteTimeout.toNanos, scala.concurrent.duration.NANOSECONDS)
     )
-    val connection = H2ServerConnection
-      .accept(channel, H2Settings.default, config.maxRequestSize.toLong, responseWriteTimeout)
-      .mapError(h2ErrorToHttpError)
-    connection.flatMap { h2conn =>
+    val accepted: Eru[HttpError, H2ServerConnection] = preReadPreface match {
+      case Some(preface) =>
+        val accept = H2ServerConnection
+          .accept(channel, H2Settings.default, config.maxRequestSize.toLong, responseWriteTimeout, preface)
+          .mapError(h2ErrorToHttpError)
+        if config.readHeaderTimeout.isFinite && config.readHeaderTimeout > Duration.Zero then
+          accept
+            .timeout(java.time.Duration.ofMillis(config.readHeaderTimeout.toMillis))
+            .attempt
+            .flatMap {
+              case Result.Success(h2conn) => Eru.succeed(h2conn)
+              case Result.Failure(_: java.util.concurrent.TimeoutException) =>
+                Eru.effect {
+                  try rawSocket.close()
+                  catch { case _: Exception => () }
+                }.attempt.flatMap(_ =>
+                  Eru.fail(HttpError.TimeoutError(s"HTTP/2 h2c handshake timeout after ${config.readHeaderTimeout}"))
+                )
+              case Result.Failure(httpError: HttpError) => Eru.fail(httpError)
+              case Result.Failure(error: Throwable) =>
+                val detail = Option(error.getMessage).getOrElse(error.getClass.getSimpleName)
+                Eru.fail(HttpError.NetworkError(s"HTTP/2 h2c handshake failed: $detail", Some(error)))
+            }
+        else accept
+      case None =>
+        H2ServerConnection
+          .accept(channel, H2Settings.default, config.maxRequestSize.toLong, responseWriteTimeout)
+          .mapError(h2ErrorToHttpError)
+    }
+    accepted.flatMap { h2conn =>
+      val transportChannel = tlsChannel.getOrElse(channel)
       h2conn
         .serveRequestsWithTrailers((streamId, h2Headers, body, trailers) =>
           handleH2Request(h2conn, rawSocket, streamId, h2Headers, body, trailers)
@@ -536,24 +674,66 @@ private[server] final class NativeHttpServer(
           case Result.Success(_) =>
             Eru.unit
           case Result.Failure(H2ServerConnection.PeerGoaway) =>
-            peerGoingAway(h2conn, channel)
+            peerGoingAway(h2conn, transportChannel, rawSocket)
           case Result.Failure(error: H2Error) =>
             Eru.fail(h2ErrorToHttpError(error))
         }
     }
   }
 
-  /** Answer a peer GOAWAY with GOAWAY(NoError) and close the TLS connection gracefully.
+  /** Answer a peer GOAWAY with GOAWAY(NoError) and close the connection gracefully.
     *
     * The peer's error code is recorded in the connection state. The answer always uses NoError, so
-    * an unknown peer code is never echoed. The close sends TLS close_notify, drains queued input
-    * for `h2GoawayDrainMillis`, then closes the socket; draining prevents a queued PING from
-    * turning the close into RST.
+    * an unknown peer code is never echoed. A TLS channel sends close_notify through
+    * `SSLSocketChannel.gracefulClose`; a plaintext h2c socket uses the same bounded shutdownOutput
+    * plus input drain without TLS calls. Draining prevents a queued PING from turning the close
+    * into RST.
     */
-  private def peerGoingAway(h2conn: H2ServerConnection, channel: SSLSocketChannel): Eru[HttpError, Unit] = {
+  private def peerGoingAway(
+    h2conn: H2ServerConnection,
+    channel: ReadableByteChannel & WritableByteChannel,
+    rawSocket: SocketChannel
+  ): Eru[HttpError, Unit] = {
     h2conn.shutdown().attempt.flatMap { _ =>
-      Eru.effect { channel.gracefulClose(h2GoawayDrain) }
-        .mapError(e => HttpError.NetworkError(s"HTTP/2 graceful close failed: ${e.getMessage}", Some(e)))
+      Eru.effect {
+        channel match {
+          case ssl: SSLSocketChannel => ssl.gracefulClose(h2GoawayDrain)
+          case _ => gracefulClosePlaintext(rawSocket, h2GoawayDrain)
+        }
+      }.mapError(e => HttpError.NetworkError(s"HTTP/2 graceful close failed: ${e.getMessage}", Some(e)))
+    }
+  }
+
+  /** Bounded plaintext drain and close after a peer GOAWAY: mirrors
+    * `SSLSocketChannel.gracefulClose` without any TLS close_notify write.
+    */
+  private def gracefulClosePlaintext(socket: SocketChannel, drainTimeout: FiniteDuration): Unit = {
+    if socket.isOpen then {
+      val rawSocket = socket.socket()
+      try rawSocket.shutdownOutput()
+      catch { case _: Exception => () }
+      try {
+        val deadline = System.nanoTime() + drainTimeout.toNanos
+        val input = rawSocket.getInputStream
+        val drainBuffer = new Array[Byte](8192)
+        var done = false
+        while !done && System.nanoTime() < deadline do {
+          val remainingMillis = math.max(1L, (deadline - System.nanoTime()) / 1_000_000L).toInt
+          rawSocket.setSoTimeout(remainingMillis)
+          try {
+            val read = input.read(drainBuffer)
+            if read < 0 then done = true
+          } catch {
+            case _: java.net.SocketTimeoutException => done = true
+            case _: java.io.IOException => done = true
+          }
+        }
+      } catch {
+        case _: Exception => ()
+      } finally {
+        try socket.close()
+        catch { case _: Exception => () }
+      }
     }
   }
 
@@ -900,17 +1080,18 @@ private[server] final class NativeHttpServer(
     */
   private def handleRequestLoop(
     channel: ReadableByteChannel & WritableByteChannel,
-    socket: SocketChannel
+    socket: SocketChannel,
+    seed: Array[Byte]
   ): Eru[HttpError, Unit] = {
-    writeBufferPool.withResource(buf => runRequestLoop(channel, socket, buf)).eru
+    writeBufferPool.withResource(buf => runRequestLoop(channel, socket, buf, seed)).eru
   }
 
   private def runRequestLoop(
     channel: ReadableByteChannel & WritableByteChannel,
     socket: SocketChannel,
-    writeBuffer: java.nio.ByteBuffer
+    writeBuffer: java.nio.ByteBuffer,
+    seed: Array[Byte]
   ): Eru[HttpError, Unit] = {
-    val seed = Option(replayBytes.remove(socket)).getOrElse(Array.emptyByteArray)
     val reader = new org.ardaproject.eru.http.BufferedSocketReader(channel, seedBytes = seed)
 
     def loop(isFirstRequest: Boolean = true): Eru[HttpError, Boolean] = {

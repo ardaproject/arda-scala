@@ -20,8 +20,8 @@ import org.ardaproject.eru.prelude.*
 /** Non-hostile integration tests for HTTP/2 server streaming responses (`Body.Stream`,
   * `Response.sse`, `Response.withSSE`). Covers incremental delivery, raw frame order and END_STREAM
   * semantics, HEAD and bodyless statuses, pre- and post-header failures, peer RST and GOAWAY,
-  * concurrent streams, graceful shutdown bounds, TLS ALPN `h2`, and the absence of a cleartext h2c
-  * path.
+  * concurrent streams, graceful shutdown bounds, and TLS ALPN `h2`. Plaintext h2c coverage lives in
+  * `H2cServerSpec` and `H2cHostileSpec`.
   */
 class H2StreamingSpec extends FunSuite {
 
@@ -1009,52 +1009,5 @@ class H2StreamingSpec extends FunSuite {
         }
       } finally Try(client.close()): Unit
     } finally Try(java.nio.file.Files.deleteIfExists(handle.keystorePath)): Unit
-  }
-
-  test("no cleartext h2c path exists: a plaintext h2 preface is answered as HTTP/1.1, not h2 frames") {
-    val cfg = HttpServerConfig.localhost.withPort(0).copy(acceptorThreads = 1)
-    val handler: RequestHandler = _ => Eru.succeed(Response.ok(Body.text("ok")))
-    HttpServer
-      .scoped(cfg)(handler) { server =>
-        server.start.flatMap { address =>
-          Eru.effect {
-            val socket = new Socket(address.host, address.port)
-            try {
-              socket.setSoTimeout(3000)
-              val out = socket.getOutputStream
-              out.write(ClientPreface)
-              out.write(writeFrameBytes(FrameSettings, 0, 0, Array.emptyByteArray))
-              out.flush()
-              val in = socket.getInputStream
-              val buffer = new Array[Byte](512)
-              val read = in.read(buffer)
-              val responseText = new String(buffer, 0, math.max(0, read), "ISO-8859-1")
-              assert(
-                responseText.startsWith("HTTP/1.1 "),
-                s"plaintext h2 preface must receive an HTTP/1.1 response, not h2; got: $responseText"
-              )
-              assert(
-                !responseText.startsWith("HTTP/2") && !responseText.startsWith("PRI *"),
-                s"no h2 frame response expected; got: $responseText"
-              )
-            } finally Try(socket.close()): Unit
-          }.mapError(e => HttpError.NetworkError(s"test: ${e.getMessage}", Some(e)))
-        }
-      }
-      .assertSuccess
-  }
-
-  private def writeFrameBytes(frameType: Int, flags: Int, streamId: Int, payload: Array[Byte]): Array[Byte] = {
-    val header = new Array[Byte](9)
-    header(0) = ((payload.length >>> 16) & 0xff).toByte
-    header(1) = ((payload.length >>> 8) & 0xff).toByte
-    header(2) = (payload.length & 0xff).toByte
-    header(3) = frameType.toByte
-    header(4) = flags.toByte
-    header(5) = ((streamId >>> 24) & 0x7f).toByte
-    header(6) = ((streamId >>> 16) & 0xff).toByte
-    header(7) = ((streamId >>> 8) & 0xff).toByte
-    header(8) = (streamId & 0xff).toByte
-    header ++ payload
   }
 }
