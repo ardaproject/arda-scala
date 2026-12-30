@@ -429,6 +429,7 @@ lazy val rumilParsers = (project in file("rumil/parsers"))
   .settings(rumilCommonSettings)
   .settings(
     name := "rumil-parsers",
+    Test / javaOptions ++= Seq("-Xss1m"),
     libraryDependencies ++= Seq(
       "org.scalacheck" %% "scalacheck" % "1.20.0" % Test,
       Dependencies.munit % Test

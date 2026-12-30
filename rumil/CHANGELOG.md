@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   library's compatibility surface should be exactly its own. Rumil's own API — the parsers
   and combinators — is unchanged.
 
+### Fixed
+
+- **XPath printer** — `printXPath` now traverses the expression AST iteratively with an explicit
+  heap worklist, so deep expressions no longer overflow the JVM stack. Output is unchanged.
+
 ## [1.0.0-alpha] - 2026-09
 
 Initial public release.

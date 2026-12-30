@@ -6,51 +6,132 @@ import org.ardaproject.sarati.xpath.*
   * `..` for `parent::node()`, `@` for the attribute axis, `//` for `descendant-or-self::node()`, an
   * omitted `child::`, and full `axis::test` otherwise.
   *
+  * Traversal uses an explicit heap worklist, so expression depth is limited by the heap and does
+  * not consume the calling stack. The output is unchanged from the recursive printer.
+  * [[printXPath]] materializes the complete printed string in memory.
+  *
   * The output reparses to the same AST for every parser-reachable expression. Two exceptions are
   * inherent to XPath 1.0, both unreachable from [[parseXPath]]: a negative `XPathExpr.Number` (the
   * grammar has no signed literals — it prints via [[XPathEval.formatNumber]] and reparses as unary
   * negation), and a literal containing both quote kinds (XPath 1.0 literals cannot represent one;
   * it prints single-quote-delimited).
   */
-def printXPath(expr: XPathExpr): String = expr match {
-  case XPathExpr.Or(left, right) => s"${printXPath(left)} or ${printXPath(right)}"
-  case XPathExpr.And(left, right) => s"${printXPath(left)} and ${printXPath(right)}"
-  case XPathExpr.Comparison(left, right, op) =>
-    s"${printXPath(left)} ${comparisonOperator(op)} ${printXPath(right)}"
-  case XPathExpr.Arithmetic(left, right, op) =>
-    s"${printXPath(left)} ${arithmeticOperator(op)} ${printXPath(right)}"
-  case XPathExpr.Negation(inner) => s"-${printXPath(inner)}"
-  case XPathExpr.Union(left, right) => s"${printXPath(left)} | ${printXPath(right)}"
-  case XPathExpr.Path(isAbsolute, steps) =>
-    if isAbsolute then s"/${printSteps(steps)}" else printSteps(steps)
-  case XPathExpr.Filter(primary, predicates, steps) =>
-    val printed = s"(${printXPath(primary)})"
-    val preds = predicates.map(p => s"[${printXPath(p)}]").mkString
-    val stepsPart = if steps.isEmpty then "" else s"/${printSteps(steps)}"
-    printed + preds + stepsPart
-  case XPathExpr.Literal(value) => quoteLiteral(value)
-  case XPathExpr.Number(value) => XPathEval.formatNumber(value)
-  case XPathExpr.VariableRef(name) => s"$$$name"
-  case XPathExpr.FunctionCall(name, args) => s"$name(${args.map(printXPath).mkString(", ")})"
+def printXPath(expr: XPathExpr): String = {
+  val builder = new StringBuilder
+  val worklist = new scala.collection.mutable.ArrayDeque[PrintTask]
+  worklist.append(PrintTask.Expr(expr))
+  while worklist.nonEmpty do {
+    worklist.removeLast() match {
+      case PrintTask.Expr(current) => enqueueExpr(current, worklist)
+      case PrintTask.Steps(steps) => enqueueSteps(steps, worklist)
+      case PrintTask.StepTask(step) => enqueueStep(step, worklist)
+      case PrintTask.Text(text) => builder.append(text)
+    }
+  }
+  builder.toString
 }
 
-private def printSteps(steps: List[Step]): String = steps.map(printStep).mkString("/")
+private enum PrintTask {
+  case Expr(expr: XPathExpr)
+  case Steps(steps: List[Step])
+  case StepTask(step: Step)
+  case Text(text: String)
+}
+
+private def enqueueExpr(
+  expr: XPathExpr,
+  worklist: scala.collection.mutable.ArrayDeque[PrintTask]
+): Unit = expr match {
+  case XPathExpr.Or(left, right) =>
+    worklist.append(PrintTask.Expr(right))
+    worklist.append(PrintTask.Text(" or "))
+    worklist.append(PrintTask.Expr(left))
+  case XPathExpr.And(left, right) =>
+    worklist.append(PrintTask.Expr(right))
+    worklist.append(PrintTask.Text(" and "))
+    worklist.append(PrintTask.Expr(left))
+  case XPathExpr.Comparison(left, right, op) =>
+    worklist.append(PrintTask.Expr(right))
+    worklist.append(PrintTask.Text(s" ${comparisonOperator(op)} "))
+    worklist.append(PrintTask.Expr(left))
+  case XPathExpr.Arithmetic(left, right, op) =>
+    worklist.append(PrintTask.Expr(right))
+    worklist.append(PrintTask.Text(s" ${arithmeticOperator(op)} "))
+    worklist.append(PrintTask.Expr(left))
+  case XPathExpr.Negation(inner) =>
+    worklist.append(PrintTask.Expr(inner))
+    worklist.append(PrintTask.Text("-"))
+  case XPathExpr.Union(left, right) =>
+    worklist.append(PrintTask.Expr(right))
+    worklist.append(PrintTask.Text(" | "))
+    worklist.append(PrintTask.Expr(left))
+  case XPathExpr.Path(isAbsolute, steps) =>
+    if steps.nonEmpty then worklist.append(PrintTask.Steps(steps))
+    if isAbsolute then worklist.append(PrintTask.Text("/"))
+  case XPathExpr.Filter(primary, predicates, steps) =>
+    if steps.nonEmpty then worklist.append(PrintTask.Steps(steps))
+    if steps.nonEmpty then worklist.append(PrintTask.Text("/"))
+    predicates.reverseIterator.foreach { predicate =>
+      worklist.append(PrintTask.Text("]"))
+      worklist.append(PrintTask.Expr(predicate))
+      worklist.append(PrintTask.Text("["))
+    }
+    worklist.append(PrintTask.Text(")"))
+    worklist.append(PrintTask.Expr(primary))
+    worklist.append(PrintTask.Text("("))
+  case XPathExpr.Literal(value) => worklist.append(PrintTask.Text(quoteLiteral(value)))
+  case XPathExpr.Number(value) => worklist.append(PrintTask.Text(XPathEval.formatNumber(value)))
+  case XPathExpr.VariableRef(name) => worklist.append(PrintTask.Text(s"$$$name"))
+  case XPathExpr.FunctionCall(name, args) =>
+    worklist.append(PrintTask.Text(")"))
+    var isFirst = true
+    args.reverseIterator.foreach { arg =>
+      if !isFirst then worklist.append(PrintTask.Text(", "))
+      worklist.append(PrintTask.Expr(arg))
+      isFirst = false
+    }
+    worklist.append(PrintTask.Text(s"$name("))
+}
+
+private def enqueueSteps(
+  steps: List[Step],
+  worklist: scala.collection.mutable.ArrayDeque[PrintTask]
+): Unit = {
+  var isFirst = true
+  steps.reverseIterator.foreach { step =>
+    if !isFirst then worklist.append(PrintTask.Text("/"))
+    worklist.append(PrintTask.StepTask(step))
+    isFirst = false
+  }
+}
 
 /** One step; bare `self::node()`/`parent::node()`/`descendant-or-self::node()` print as `.`, `..`
   * and the empty `//` glue respectively — only without predicates, which the abbreviated forms
   * cannot carry per the Step grammar.
   */
-private def printStep(step: Step): String = {
+private def enqueueStep(
+  step: Step,
+  worklist: scala.collection.mutable.ArrayDeque[PrintTask]
+): Unit = {
   val test = printTest(step.test)
-  val preds = step.predicates.map(p => s"[${printXPath(p)}]").mkString
   val bare = step.test == NodeTest.Node && step.predicates.isEmpty
   step.axis match {
-    case Axis.Child => test + preds
-    case Axis.Attribute => s"@$test$preds"
-    case Axis.Self if bare => "."
-    case Axis.Parent if bare => ".."
-    case Axis.DescendantOrSelf if bare => ""
-    case axis => s"${axisName(axis)}::$test$preds"
+    case Axis.Self if bare => worklist.append(PrintTask.Text("."))
+    case Axis.Parent if bare => worklist.append(PrintTask.Text(".."))
+    case Axis.DescendantOrSelf if bare => ()
+    case axis =>
+      step.predicates.reverseIterator.foreach { predicate =>
+        worklist.append(PrintTask.Text("]"))
+        worklist.append(PrintTask.Expr(predicate))
+        worklist.append(PrintTask.Text("["))
+      }
+      worklist.append(PrintTask.Text(test))
+      val prefix = axis match {
+        case Axis.Child => ""
+        case Axis.Attribute => "@"
+        case other => s"${axisName(other)}::"
+      }
+      if prefix.nonEmpty then worklist.append(PrintTask.Text(prefix))
   }
 }
 
