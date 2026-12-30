@@ -5,7 +5,16 @@ import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
 import scala.concurrent.duration.*
 
 import org.ardaproject.eru.*
-import org.ardaproject.eru.http.{Body, Bytes, ChunkStream, HttpError, SSLSocketChannel, TrailerLimits, Trailers}
+import org.ardaproject.eru.http.{
+  Body,
+  Bytes,
+  ChunkStream,
+  HttpError,
+  InboundTrailers,
+  SSLSocketChannel,
+  TrailerLimits,
+  Trailers
+}
 
 import H2ServerConnection.*
 
@@ -472,7 +481,8 @@ final class H2ServerConnection private (
       events <- Queue.bounded[InboundEvent](capacity)(using runtime)
       lock <- Semaphore.make(1)(using runtime)
       progress <- Ref.make(InboundProgress())
-    } yield new InboundBody(streamId, declaredContentLength, events, lock, progress)
+      trailers <- InboundTrailers.pending
+    } yield new InboundBody(streamId, declaredContentLength, events, lock, progress, trailers)
   }
 
   /** Serialize per-stream request-body mutations on the stream body semaphore. A child fiber
@@ -577,10 +587,14 @@ final class H2ServerConnection private (
                   .update(s => if s.failure.isEmpty then s.copy(failure = Some(error)) else s)
                   .flatMap(_ => Eru.fail(error))
               case InboundEnd =>
-                body.progress
-                  .update(_.copy(completed = true, requestEnded = true))
-                  .flatMap(_ => inboundBodiesRef.update(_ - body.streamId))
-                  .map(_ => None)
+                body.progress.modify { st =>
+                  val next = st.copy(completed = true, requestEnded = true)
+                  (next, st.validatedTrailers.getOrElse(Nil))
+                }.flatMap { fields =>
+                  body.trailers.complete(InboundTrailers.State.Available(fields)).flatMap { _ =>
+                    inboundBodiesRef.update(_ - body.streamId).map(_ => None)
+                  }
+                }
               case InboundChunk(bytes) =>
                 body.progress.get.flatMap { latest =>
                   if latest.closed || latest.failure.isDefined then {
@@ -597,11 +611,13 @@ final class H2ServerConnection private (
     }
 
   private def nextChunk(body: InboundBody): Eru[Nothing, ChunkStream] =
-    pullInboundChunk(body).attempt.map {
-      case Result.Success(None) => ChunkStream.Empty
+    pullInboundChunk(body).attempt.flatMap {
+      case Result.Success(None) => Eru.succeed(ChunkStream.Empty)
       case Result.Success(Some(bytes)) =>
-        ChunkStream.fromBytes(Bytes.fromArray(bytes)) ++ ChunkStream.eval(nextChunk(body))
-      case Result.Failure(error) => ChunkStream.Fail(inboundBodyError(error))
+        Eru.succeed(ChunkStream.fromBytes(Bytes.fromArray(bytes)) ++ ChunkStream.eval(nextChunk(body)))
+      case Result.Failure(error) =>
+        val httpError = inboundBodyError(error)
+        body.trailers.complete(InboundTrailers.State.Failed(httpError)).map(_ => ChunkStream.Fail(httpError))
     }
 
   /** Mark the inbound body closed/failed while holding `body.lock`. Drains queued chunks and emits
@@ -991,6 +1007,7 @@ final class H2ServerConnection private (
     streamId: Int,
     headers: List[(String, String)],
     body: Body,
+    trailers: InboundTrailers,
     inbound: Option[InboundBody]
   )
 
@@ -1023,8 +1040,10 @@ final class H2ServerConnection private (
             Trailers.validate(trailerFields, TrailerLimits.default) match {
               case Left(violation) =>
                 reject(H2ErrorCode.ProtocolError, violation.message)
-              case Right(_) =>
-                completeInboundBodyWithTrailers(body)
+              case Right(fields) =>
+                body.progress.update(_.copy(validatedTrailers = Some(fields))).flatMap { _ =>
+                  completeInboundBodyWithTrailers(body)
+                }
             }
         }
       }
@@ -1084,7 +1103,9 @@ final class H2ServerConnection private (
                         releaseConnectionCredit = false
                       ).map(_ => None)
                     case _ if headers.isEndStream =>
-                      Eru.succeed(Some(IncomingRequest(streamId, headerList, Body.Empty, None)))
+                      Eru.succeed(
+                        Some(IncomingRequest(streamId, headerList, Body.Empty, InboundTrailers.empty, None))
+                      )
                     case _ =>
                       createInboundBody(streamId, contentLength).flatMap { body =>
                         inboundBodiesRef.update(_ + (streamId -> body)).map { _ =>
@@ -1094,6 +1115,7 @@ final class H2ServerConnection private (
                               streamId,
                               headerList,
                               Body.Stream(Eru.succeed(chunks), contentLength, None),
+                              body.trailers,
                               Some(body)
                             )
                           )
@@ -1287,11 +1309,16 @@ final class H2ServerConnection private (
     */
   private[http] def serveRequests(
     onRequest: (Int, List[(String, String)], Body) => Eru[Nothing, Unit]
+  ): Eru[H2Error | PeerGoaway.type, Unit] =
+    serveRequestsWithTrailers((streamId, headers, body, _) => onRequest(streamId, headers, body))
+
+  private[http] def serveRequestsWithTrailers(
+    onRequest: (Int, List[(String, String)], Body, InboundTrailers) => Eru[Nothing, Unit]
   ): Eru[H2Error | PeerGoaway.type, Unit] = {
     def loop(): Eru[H2Error | PeerGoaway.type, Unit] =
       readFrame().flatMap(routeFrame).flatMap {
         case Some(request) =>
-          onRequest(request.streamId, request.headers, request.body).flatMap(_ => loop())
+          onRequest(request.streamId, request.headers, request.body, request.trailers).flatMap(_ => loop())
         case None => loop()
       }
 
@@ -2241,7 +2268,8 @@ object H2ServerConnection {
     terminalEnqueued: Boolean = false,
     closed: Boolean = false,
     completed: Boolean = false,
-    failure: Option[H2Error] = None
+    failure: Option[H2Error] = None,
+    validatedTrailers: Option[List[(String, String)]] = None
   )
 
   /** Per-stream inbound request body state: bounded chunk event queue, mutation semaphore, and
@@ -2252,7 +2280,8 @@ object H2ServerConnection {
     val declaredContentLength: Option[Long],
     val events: Queue[InboundEvent],
     val lock: Semaphore,
-    val progress: Ref[InboundProgress]
+    val progress: Ref[InboundProgress],
+    val trailers: InboundTrailers
   )
 
   /** The peer sent GOAWAY. This is a clean shutdown signal, not an [[H2Error]].

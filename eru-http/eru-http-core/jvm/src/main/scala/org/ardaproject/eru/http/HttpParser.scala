@@ -104,11 +104,22 @@ object HttpParser {
       effectiveHeaders <-
         if isAbsoluteForm && headers.contains(HeaderNames.Host) then overrideHostFromTarget(headers, uri)
         else Eru.succeed(headers)
-      body <- readBodyBuffered(reader, effectiveHeaders, maxBodySize, streamFixedBodies = false)
+      trailers <- InboundTrailers.pending
+      body <- readBodyBuffered(
+        reader,
+        effectiveHeaders,
+        maxBodySize,
+        streamFixedBodies = false,
+        trailers = Some(trailers)
+      )
+      _ <- body match {
+        case _: Body.Stream => Eru.unit
+        case _ => trailers.complete(InboundTrailers.State.Available(Nil))
+      }
       // Body acquisition done: the request is fully framed. Lazy chunked pulls happen after this
       // effect returns, driven by the handler — the caller sets the body-phase deadline for them.
       _ <- Eru.effect(reader.readTimeoutMillis = 0).mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
-    } yield Request(method, uri, effectiveHeaders, body, version)
+    } yield Request(method, uri, effectiveHeaders, body, version).withInboundTrailers(trailers)
   }
 
   /** Replace the Host header with the request-target's authority (RFC 9112 Section 3.2.2).
@@ -294,7 +305,7 @@ object HttpParser {
           } else if isBodyless(requestMethod, status) then {
             Eru.succeed(Response(status, headers, Body.Empty, version))
           } else {
-            readBodyBuffered(reader, headers, maxBodySize, streamFixedBodies)
+            readBodyBuffered(reader, headers, maxBodySize, streamFixedBodies, trailers = None)
               .map(body => Response(status, headers, body, version))
           }
       } yield response
@@ -502,7 +513,8 @@ object HttpParser {
     reader: BufferedSocketReader,
     headers: Headers,
     maxBodySize: Int,
-    streamFixedBodies: Boolean
+    streamFixedBodies: Boolean,
+    trailers: Option[InboundTrailers]
   ): Eru[HttpError, Body] = {
     val contentLengths = headers.get(HeaderNames.ContentLength).getOrElse(Nil)
     val transferEncodings = headers.get(HeaderNames.TransferEncoding).getOrElse(Nil)
@@ -536,7 +548,7 @@ object HttpParser {
             "RFC 9112 Section 6.1"
           )
         )
-      else readChunkedBodyBuffered(reader, maxBodySize)
+      else readChunkedBodyBuffered(reader, maxBodySize, trailers)
     } else
       contentLengths.headOption match {
         case Some(cl) =>
@@ -655,9 +667,13 @@ object HttpParser {
     * payload across many chunks. A cumulative byte counter is shared across chunk pulls, which may
     * span fibers.
     */
-  private def readChunkedBodyBuffered(reader: BufferedSocketReader, maxBodySize: Int): Eru[HttpError, Body] = {
+  private def readChunkedBodyBuffered(
+    reader: BufferedSocketReader,
+    maxBodySize: Int,
+    trailers: Option[InboundTrailers]
+  ): Eru[HttpError, Body] = {
     val bytesRead = new java.util.concurrent.atomic.AtomicLong(0)
-    val chunkStream = createChunkStreamFromReader(reader, maxBodySize, bytesRead)
+    val chunkStream = createChunkStreamFromReader(reader, maxBodySize, bytesRead, trailers)
     Eru.succeed(Body.Stream(chunks = Eru.succeed(chunkStream), contentLength = None))
   }
 
@@ -691,7 +707,8 @@ object HttpParser {
   private def createChunkStreamFromReader(
     reader: BufferedSocketReader,
     maxBodySize: Int,
-    bytesRead: java.util.concurrent.atomic.AtomicLong
+    bytesRead: java.util.concurrent.atomic.AtomicLong,
+    trailers: Option[InboundTrailers]
   ): ChunkStream = {
     val terminalFailure = new java.util.concurrent.atomic.AtomicReference[Option[HttpError]](None)
     ChunkStream.eval {
@@ -699,12 +716,14 @@ object HttpParser {
         terminalFailure.get() match {
           case Some(error) => Eru.succeed(ChunkStream.fail(error))
           case None =>
-            readNextChunkFromReader(reader, maxBodySize, bytesRead).attempt.map {
+            readNextChunkFromReader(reader, maxBodySize, bytesRead, trailers).attempt.flatMap {
               case Result.Success(Some(chunk)) =>
-                ChunkStream.single(chunk) ++ createChunkStreamFromReader(reader, maxBodySize, bytesRead)
+                Eru.succeed(
+                  ChunkStream.single(chunk) ++ createChunkStreamFromReader(reader, maxBodySize, bytesRead, trailers)
+                )
 
               case Result.Success(None) =>
-                ChunkStream.Empty
+                Eru.succeed(ChunkStream.Empty)
 
               // Framing failures (malformed chunk size, forbidden trailer, cumulative-size cap) end
               // the stream in ChunkStream.Fail so consumers observe them. The failure is cached per
@@ -714,7 +733,13 @@ object HttpParser {
               // unconsumed request streams.
               case Result.Failure(e) =>
                 terminalFailure.compareAndSet(None, Some(e)): Unit
-                ChunkStream.fail(terminalFailure.get().getOrElse(e))
+                val failure = terminalFailure.get().getOrElse(e)
+                trailers match {
+                  case Some(handle) =>
+                    handle.complete(InboundTrailers.State.Failed(failure)).map(_ => ChunkStream.fail(failure))
+                  case None =>
+                    Eru.succeed(ChunkStream.fail(failure))
+                }
             }
         }
       }
@@ -734,13 +759,21 @@ object HttpParser {
   private def readNextChunkFromReader(
     reader: BufferedSocketReader,
     maxBodySize: Int,
-    bytesRead: java.util.concurrent.atomic.AtomicLong
+    bytesRead: java.util.concurrent.atomic.AtomicLong,
+    trailers: Option[InboundTrailers]
   ): Eru[HttpError, Option[Chunk]] = {
     for {
       chunkSizeLine <- readLineBuffered(reader)
       chunkSize <- parseChunkSize(chunkSizeLine)
       result <-
-        if chunkSize == 0 then consumeChunkedTrailers(reader).map(_ => None)
+        if chunkSize == 0 then
+          consumeChunkedTrailers(reader).flatMap { fields =>
+            trailers match {
+              case Some(handle) =>
+                handle.complete(InboundTrailers.State.Available(fields)).map(_ => None)
+              case None => Eru.succeed(None)
+            }
+          }
         else if bytesRead.get() + chunkSize.toLong > maxBodySize.toLong then
           Eru.fail(HttpError.PayloadTooLarge(bytesRead.get() + chunkSize.toLong, maxBodySize))
         else
@@ -759,7 +792,7 @@ object HttpParser {
     } yield result
   }
 
-  /** Consume the chunked trailer section per RFC 9112 §7.1.2.
+  /** Consume the chunked trailer section per RFC 9112 §7.1.2 and return the validated fields.
     *
     * After the `0`-sized last-chunk line, the grammar is:
     * {{{
@@ -767,25 +800,26 @@ object HttpParser {
     *   CRLF   ; terminating blank line
     * }}}
     *
-    * We read lines until an empty line is seen. Trailer field values are currently discarded
-    * (eru-http does not surface HTTP/1.1 request or response trailers), and each parsed field is
-    * validated with the shared [[Trailers.validate]] and [[TrailerLimits.default]] rules: 64 fields
-    * and 8 KiB total sized bytes by default, invalid field names/values rejected, and fields
-    * forbidden by RFC 9110 §6.5.1 or RFC 9112 §7.1.3 rejected outright. The BufferedSocketReader's
-    * `maxLineLength` still bounds each individual line.
+    * We read lines until an empty line is seen. Each parsed field is validated with the shared
+    * [[Trailers.validate]] and [[TrailerLimits.default]] rules: 64 fields and 8 KiB total sized
+    * bytes by default, invalid field names/values rejected, and fields forbidden by RFC 9110 §6.5.1
+    * or RFC 9112 §7.1.3 rejected outright. The validated fields are returned in input order with
+    * trimmed values; request parsing publishes them to the `Request.trailers` handle on clean
+    * completion, while response parsing discards them (client response trailers stay unexposed).
+    * The BufferedSocketReader's `maxLineLength` still bounds each individual line.
     */
-  private def consumeChunkedTrailers(reader: BufferedSocketReader): Eru[HttpError, Unit] = {
+  private def consumeChunkedTrailers(reader: BufferedSocketReader): Eru[HttpError, List[(String, String)]] = {
     val limits = TrailerLimits.default
 
-    def rejectViolation(violation: Trailers.Violation): Eru[HttpError, Unit] =
+    def rejectViolation(violation: Trailers.Violation): Eru[HttpError, List[(String, String)]] =
       Eru.fail(HttpError.InvalidRequest(InvalidRequest(violation.reason, violation.rfc)))
 
-    def loop(collected: List[(String, String)]): Eru[HttpError, Unit] =
+    def loop(collected: List[(String, String)]): Eru[HttpError, List[(String, String)]] =
       readLineBuffered(reader).flatMap {
         case "" =>
           Trailers.validate(collected, limits) match {
             case Left(violation) => rejectViolation(violation)
-            case Right(_) => Eru.unit
+            case Right(validated) => Eru.succeed(validated)
           }
         case fieldLine =>
           parseTrailerField(fieldLine).flatMap { field =>

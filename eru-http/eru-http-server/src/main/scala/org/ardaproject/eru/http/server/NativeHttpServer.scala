@@ -528,7 +528,9 @@ private[server] final class NativeHttpServer(
       .mapError(h2ErrorToHttpError)
     connection.flatMap { h2conn =>
       h2conn
-        .serveRequests((streamId, h2Headers, body) => handleH2Request(h2conn, rawSocket, streamId, h2Headers, body))
+        .serveRequestsWithTrailers((streamId, h2Headers, body, trailers) =>
+          handleH2Request(h2conn, rawSocket, streamId, h2Headers, body, trailers)
+        )
         .attempt
         .flatMap {
           case Result.Success(_) =>
@@ -573,10 +575,11 @@ private[server] final class NativeHttpServer(
     rawSocket: SocketChannel,
     streamId: Int,
     h2Headers: List[(String, String)],
-    body: Body
+    body: Body,
+    trailers: InboundTrailers
   ): Eru[Nothing, Unit] = {
     val requestEffect: Eru[HttpError, Response[Body]] =
-      convertH2RequestToRequest(h2Headers, body)
+      convertH2RequestToRequest(h2Headers, body, trailers)
         .mapError(e => HttpError.InvalidRequest(InvalidRequest(e.message, "RFC 9113")))
         .flatMap { request =>
           // Expose the resolved client address on the request (see resolveClientAddress):
@@ -766,7 +769,8 @@ private[server] final class NativeHttpServer(
     */
   private def convertH2RequestToRequest(
     h2Headers: List[(String, String)],
-    body: Body
+    body: Body,
+    trailers: InboundTrailers
   ): Eru[HttpError, Request[Body]] = {
     val headerMap = h2Headers.toMap
 
@@ -831,7 +835,7 @@ private[server] final class NativeHttpServer(
           acc.flatMap(_.add(name, value).mapError(e => HttpError.ProtocolError(s"Invalid header: $e", "RFC 9113")))
       }
 
-    } yield Request(method, uri, headers, body, HttpVersion.HTTP_2_0)
+    } yield Request(method, uri, headers, body, HttpVersion.HTTP_2_0).withInboundTrailers(trailers)
   }
 
   /** Convert H2Error to HttpError. */
