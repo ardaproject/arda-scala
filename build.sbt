@@ -62,6 +62,19 @@ lazy val valarCommonSettings = Seq(
   coverageHighlighting := true
 )
 
+/* mdoc compiles documentation snippets with the project's Compile scalacOptions.
+ * sbt 2 makes Compile / scalacOptions a task, so mdocExtraArguments (a setting)
+ * cannot read it. Repeat the arda base options plus the project's extra options
+ * without semanticdb, so mdoc does not write a literal ${OUT}/ target directory
+ * while the library main compile keeps semanticdb for scalafix. */
+lazy val valarMdocSettings = Seq(
+  mdocExtraArguments := Seq(
+    "--scalac-options",
+    "\"" + (Seq("-deprecation", "-feature", "-Werror", "-Wunused:all", "-no-indent") ++
+      ardaScalacOptionsExtra.value).mkString(" ") + "\""
+  )
+)
+
 lazy val rumilCommonSettings = Seq(
   ardaScalacOptionsExtra := Seq(
     "-unchecked",
@@ -338,6 +351,7 @@ lazy val saratiBenchmarks = (project in file("sarati/benchmarks"))
 
 lazy val valarCore = (project in file("valar/valar-core"))
   .settings(valarCommonSettings)
+  .settings(valarMdocSettings)
   .enablePlugins(MdocPlugin)
   .settings(
     name := "valar-core",
@@ -354,6 +368,7 @@ lazy val valarCore = (project in file("valar/valar-core"))
 lazy val valarMunit = (project in file("valar/valar-munit"))
   .dependsOn(valarCore)
   .settings(valarCommonSettings)
+  .settings(valarMdocSettings)
   .enablePlugins(MdocPlugin)
   .settings(
     name := "valar-munit",
@@ -366,6 +381,7 @@ lazy val valarMunit = (project in file("valar/valar-munit"))
 lazy val valarTranslator = (project in file("valar/valar-translator"))
   .dependsOn(valarCore, valarMunit % Test)
   .settings(valarCommonSettings)
+  .settings(valarMdocSettings)
   .enablePlugins(MdocPlugin)
   .settings(
     name := "valar-translator",
@@ -575,6 +591,7 @@ lazy val eruHttpDocs = project
   .settings(
     name := "eru-http-docs",
     publish / skip := true,
+    Compile / semanticdbEnabled := false,
     /* Run mdoc server-side so a chained copy does not read stale files. */
     Compile / runMain / clientSide := false,
     /* mdoc depends on Undertow for its unused --watch browser preview. */
