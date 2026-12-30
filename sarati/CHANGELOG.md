@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `org.ardaproject.sarati.xpath.wrapDocument` computes its parent-to-child entry map once
   instead of rebuilding it for each element, so wrapping a document takes linear rather than
   quadratic time in its node count.
+- Derived product encoders and the `List`, `Seq`, `Vector`, and `Map` encoders suspend recursive
+  construction with `Eval.defer`, so deeply nested recursive values encode without
+  `StackOverflowError` under `-Xss1m` across JSON, YAML, TOML, and XML.
 
 ## [1.0.0-alpha] - 2026-09
 

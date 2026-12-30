@@ -114,11 +114,13 @@ object XmlEncoders {
       def encode(value: List[A]): XmlNode = encodeEval(value).run()
 
       override def encodeEval(value: List[A]): Eval[XmlNode] =
-        Encoder.drainElements[A, XmlNode, XmlNode](
-          value,
-          encoder.encodeEval,
-          finish = children => XmlNode.Element(qname("array"), List.empty, children)
-        )
+        Eval.defer {
+          Encoder.drainElements[A, XmlNode, XmlNode](
+            value,
+            encoder.encodeEval,
+            finish = children => XmlNode.Element(qname("array"), List.empty, children)
+          )
+        }
     }
 
   given [A] => (encoder: Encoder[A, XmlNode]) => Encoder[Seq[A], XmlNode] =
@@ -126,11 +128,13 @@ object XmlEncoders {
       def encode(value: Seq[A]): XmlNode = encodeEval(value).run()
 
       override def encodeEval(value: Seq[A]): Eval[XmlNode] =
-        Encoder.drainElements[A, XmlNode, XmlNode](
-          value.toList,
-          encoder.encodeEval,
-          finish = children => XmlNode.Element(qname("array"), List.empty, children)
-        )
+        Eval.defer {
+          Encoder.drainElements[A, XmlNode, XmlNode](
+            value.toList,
+            encoder.encodeEval,
+            finish = children => XmlNode.Element(qname("array"), List.empty, children)
+          )
+        }
     }
 
   given [A] => (encoder: Encoder[A, XmlNode]) => Encoder[Vector[A], XmlNode] =
@@ -138,11 +142,13 @@ object XmlEncoders {
       def encode(value: Vector[A]): XmlNode = encodeEval(value).run()
 
       override def encodeEval(value: Vector[A]): Eval[XmlNode] =
-        Encoder.drainElements[A, XmlNode, XmlNode](
-          value.toList,
-          encoder.encodeEval,
-          finish = children => XmlNode.Element(qname("array"), List.empty, children)
-        )
+        Eval.defer {
+          Encoder.drainElements[A, XmlNode, XmlNode](
+            value.toList,
+            encoder.encodeEval,
+            finish = children => XmlNode.Element(qname("array"), List.empty, children)
+          )
+        }
     }
 
   given [A] => (encoder: Encoder[A, XmlNode]) => Encoder[Map[String, A], XmlNode] =
@@ -150,12 +156,14 @@ object XmlEncoders {
       def encode(value: Map[String, A]): XmlNode = encodeEval(value).run()
 
       override def encodeEval(value: Map[String, A]): Eval[XmlNode] =
-        Encoder.drainElements[(String, A), XmlNode, XmlNode](
-          value.toList,
-          encodeElem = { case (key, a) =>
-            encoder.encodeEval(a).map(fv => XmlNode.Element(qname(key), List.empty, List(fv)))
-          },
-          finish = children => XmlNode.Element(qname("object"), List.empty, children)
-        )
+        Eval.defer {
+          Encoder.drainElements[(String, A), XmlNode, XmlNode](
+            value.toList,
+            encodeElem = { case (key, a) =>
+              encoder.encodeEval(a).map(fv => XmlNode.Element(qname(key), List.empty, List(fv)))
+            },
+            finish = children => XmlNode.Element(qname("object"), List.empty, children)
+          )
+        }
     }
 }
