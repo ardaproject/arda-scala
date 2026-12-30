@@ -811,11 +811,25 @@ final class H2ServerConnection private (
       }
     }
 
-  /** Push a terminal event into the inbound queue exactly once. Assumes caller holds body.lock. */
-  private def enqueueInboundEndLocked(body: InboundBody): Eru[H2Error, Unit] =
+  /** Push a terminal event into the inbound queue exactly once. Assumes caller holds body.lock.
+    * Validated trailing fields are recorded in the same locked transition that marks the request
+    * side ended, so a second trailing HEADERS block can never replace them.
+    */
+  private def enqueueInboundEndLocked(
+    body: InboundBody,
+    validatedTrailers: Option[List[(String, String)]] = None
+  ): Eru[H2Error, Unit] =
     body.progress.modify { st =>
       if st.closed || st.requestEnded || st.terminalEnqueued then (st, false)
-      else (st.copy(requestEnded = true, terminalEnqueued = true), true)
+      else
+        (
+          st.copy(
+            requestEnded = true,
+            terminalEnqueued = true,
+            validatedTrailers = validatedTrailers
+          ),
+          true
+        )
     }.flatMap {
       case false => Eru.unit
       case true =>
@@ -834,6 +848,7 @@ final class H2ServerConnection private (
     withBodyLock(body) {
       body.progress.get.flatMap { st =>
         if st.closed || st.failure.isDefined then Eru.succeed(DataOutcome.Ignore)
+        else if st.requestEnded || st.terminalEnqueued then Eru.succeed(DataOutcome.DataAfterEnd)
         else if length > 0 && st.acceptedBytes + length > maxRequestSize then
           Eru.succeed(DataOutcome.TooLarge(st.acceptedBytes + length))
         else if length == 0 then {
@@ -946,37 +961,58 @@ final class H2ServerConnection private (
             sendRst = true,
             releaseConnectionCredit = true
           ).attempt.map(_ => ())
+        case DataOutcome.DataAfterEnd =>
+          sendRstAndCloseStream(
+            streamId,
+            H2ErrorCode.StreamClosed,
+            H2Error.StreamError(streamId, H2ErrorCode.StreamClosed, Some("DATA on closed stream")),
+            sendRst = true,
+            releaseConnectionCredit = true
+          ).attempt.map(_ => ())
       }
     }
   }
 
   /** Complete a request body on valid trailing HEADERS with END_STREAM, transitioning the stream
-    * and enqueueing the clean end marker under the per-stream lock.
+    * and enqueueing the clean end marker and validated fields under the per-stream lock.
     */
-  private def completeInboundBodyWithTrailers(body: InboundBody): Eru[H2Error, Unit] = {
+  private def completeInboundBodyWithTrailers(
+    body: InboundBody,
+    fields: List[(String, String)]
+  ): Eru[H2Error, Unit] = {
     val streamId = body.streamId
-    val outcome: Eru[H2Error, DataOutcome] =
+    val outcome: Eru[H2Error, TrailerCompletionOutcome] =
       withBodyLock(body) {
         body.progress.get.flatMap { st =>
-          if st.closed || st.failure.isDefined then Eru.succeed(DataOutcome.Ignore)
+          if st.requestEnded || st.terminalEnqueued || st.completed then
+            Eru.succeed(TrailerCompletionOutcome.SecondHeaders)
+          else if st.closed || st.failure.isDefined then Eru.succeed(TrailerCompletionOutcome.Ignored)
           else
             body.declaredContentLength.filter(_ != st.acceptedBytes) match {
               case Some(expected) =>
-                Eru.succeed(DataOutcome.ContentLengthMismatch(expected, st.acceptedBytes))
+                Eru.succeed(TrailerCompletionOutcome.ContentLengthMismatch(expected, st.acceptedBytes))
               case None =>
                 connection.getStream(streamId).flatMap {
                   case Some(stream) =>
                     stream.receiveData(true).attempt.flatMap { _ =>
-                      enqueueInboundEndLocked(body).map(_ => DataOutcome.EndQueued)
+                      enqueueInboundEndLocked(body, Some(fields)).map(_ => TrailerCompletionOutcome.Ended)
                     }
-                  case None => enqueueInboundEndLocked(body).map(_ => DataOutcome.EndQueued)
+                  case None => enqueueInboundEndLocked(body, Some(fields)).map(_ => TrailerCompletionOutcome.Ended)
                 }
             }
         }
       }
     outcome.flatMap {
-      case DataOutcome.Ignore | DataOutcome.EndQueued => Eru.unit
-      case DataOutcome.ContentLengthMismatch(expected, received) =>
+      case TrailerCompletionOutcome.Ignored | TrailerCompletionOutcome.Ended => Eru.unit
+      case TrailerCompletionOutcome.SecondHeaders =>
+        sendRstAndCloseStream(
+          streamId,
+          H2ErrorCode.StreamClosed,
+          H2Error.StreamError(streamId, H2ErrorCode.StreamClosed, Some("Second HEADERS")),
+          sendRst = true,
+          releaseConnectionCredit = true
+        ).map(_ => ())
+      case TrailerCompletionOutcome.ContentLengthMismatch(expected, received) =>
         sendRstAndCloseStream(
           streamId,
           H2ErrorCode.ProtocolError,
@@ -988,8 +1024,15 @@ final class H2ServerConnection private (
           sendRst = true,
           releaseConnectionCredit = true
         ).map(_ => ())
-      case _ => Eru.unit
     }
+  }
+
+  private sealed trait TrailerCompletionOutcome
+  private object TrailerCompletionOutcome {
+    case object Ended extends TrailerCompletionOutcome
+    case object Ignored extends TrailerCompletionOutcome
+    case object SecondHeaders extends TrailerCompletionOutcome
+    final case class ContentLengthMismatch(expected: Long, received: Long) extends TrailerCompletionOutcome
   }
 
   private sealed trait DataOutcome
@@ -998,6 +1041,7 @@ final class H2ServerConnection private (
     case object Accepted extends DataOutcome
     case object EndQueued extends DataOutcome
     case object StreamClosed extends DataOutcome
+    case object DataAfterEnd extends DataOutcome
     final case class StreamFlowControlViolation(message: String) extends DataOutcome
     final case class TooLarge(total: Long) extends DataOutcome
     final case class ContentLengthMismatch(expected: Long, received: Long) extends DataOutcome
@@ -1012,8 +1056,9 @@ final class H2ServerConnection private (
   )
 
   /** Validate trailing request HEADERS (including split CONTINUATION), reject pseudo-headers,
-    * missing END_STREAM, forbidden/oversized fields and Content-Length mismatch with
-    * RST_STREAM(PROTOCOL_ERROR), or enqueue a clean end marker.
+    * missing END_STREAM, forbidden/oversized fields, duplicate trailing HEADERS after the request
+    * side already ended, and Content-Length mismatch with the existing stream errors, or enqueue a
+    * clean end marker with the validated fields recorded in the same locked transition.
     */
   private def handleTrailerHeaders(headers: HeadersFrame, body: InboundBody): Eru[H2Error, Unit] = {
     val streamId = headers.streamId
@@ -1025,26 +1070,32 @@ final class H2ServerConnection private (
         sendRst = true,
         releaseConnectionCredit = true
       )
-    if !headers.isEndStream then reject(H2ErrorCode.ProtocolError, "Second HEADERS without END_STREAM")
-    else {
-      val completeBlock: Eru[H2Error, Array[Byte]] =
-        if headers.isEndHeaders then Eru.succeed(headers.headerBlock)
-        else readContinuationFrames(streamId, headers.headerBlock)
-      completeBlock.flatMap { trailerBlock =>
-        val buffer = ByteBuffer.wrap(trailerBlock)
-        connection.decodeHeaders(buffer).mapError(_.toH2Error).flatMap { decoded =>
-          val trailerFields = decoded.map { case (name, value, _) => (name, value) }
-          if trailerFields.exists { case (name, _) => name.startsWith(":") } then
-            reject(H2ErrorCode.ProtocolError, "Pseudo-header in trailers")
-          else
-            Trailers.validate(trailerFields, TrailerLimits.default) match {
-              case Left(violation) =>
-                reject(H2ErrorCode.ProtocolError, violation.message)
-              case Right(fields) =>
-                body.progress.update(_.copy(validatedTrailers = Some(fields))).flatMap { _ =>
-                  completeInboundBodyWithTrailers(body)
-                }
-            }
+    def rejectSecondHeaders(): Eru[H2Error, Unit] = {
+      val discard = if headers.isEndHeaders then Eru.unit else ignoreClosedStreamHeaders(headers)
+      discard.flatMap(_ => reject(H2ErrorCode.StreamClosed, "Second HEADERS"))
+    }
+
+    body.progress.get.flatMap { st =>
+      if st.requestEnded || st.terminalEnqueued || st.completed then rejectSecondHeaders()
+      else if !headers.isEndStream then reject(H2ErrorCode.ProtocolError, "Second HEADERS without END_STREAM")
+      else {
+        val completeBlock: Eru[H2Error, Array[Byte]] =
+          if headers.isEndHeaders then Eru.succeed(headers.headerBlock)
+          else readContinuationFrames(streamId, headers.headerBlock)
+        completeBlock.flatMap { trailerBlock =>
+          val buffer = ByteBuffer.wrap(trailerBlock)
+          connection.decodeHeaders(buffer).mapError(_.toH2Error).flatMap { decoded =>
+            val trailerFields = decoded.map { case (name, value, _) => (name, value) }
+            if trailerFields.exists { case (name, _) => name.startsWith(":") } then
+              reject(H2ErrorCode.ProtocolError, "Pseudo-header in trailers")
+            else
+              Trailers.validate(trailerFields, TrailerLimits.default) match {
+                case Left(violation) =>
+                  reject(H2ErrorCode.ProtocolError, violation.message)
+                case Right(fields) =>
+                  completeInboundBodyWithTrailers(body, fields)
+              }
+          }
         }
       }
     }

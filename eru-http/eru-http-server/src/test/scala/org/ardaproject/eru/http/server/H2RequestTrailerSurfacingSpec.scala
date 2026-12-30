@@ -89,6 +89,54 @@ class H2RequestTrailerSurfacingSpec extends FunSuite {
       case Some((_, rest)) => drain(rest)
     }
 
+  private def drainToString(stream: ChunkStream, acc: StringBuilder): Eru[HttpError, String] =
+    stream.pull.flatMap {
+      case None => Eru.succeed(acc.toString)
+      case Some((chunk, rest)) => drainToString(rest, acc.append(chunk.asString(Charset.UTF8)))
+    }
+
+  private def gatedPullHandler(
+    firstPulled: Promise[Nothing, Unit],
+    gate: Promise[Nothing, Unit],
+    done: Promise[Nothing, Unit],
+    observed: AtomicReference[String],
+    received: AtomicReference[String]
+  ): RequestHandler = req =>
+    req.trailers.read.flatMap { before =>
+      req.body match {
+        case stream: Body.Stream =>
+          stream.chunks.flatMap { initial =>
+            initial.pull.flatMap {
+              case Some((chunk, rest)) =>
+                val acc = new StringBuilder(chunk.asString(Charset.UTF8))
+                Eru.effectTotal { observed.set(render(before)): Unit }
+                  .flatMap(_ => firstPulled.succeed(()).eru)
+                  .flatMap(_ => gate.await.eru)
+                  .flatMap { _ =>
+                    drainToString(rest, acc).attempt.flatMap { result =>
+                      req.trailers.read.flatMap { after =>
+                        val outcome = result match {
+                          case Result.Success(_) => "clean"
+                          case Result.Failure(error) => s"failed:${error.message}"
+                        }
+                        Eru.effectTotal {
+                          received.set(acc.toString): Unit
+                          observed.set(s"${render(before)}|${render(after)}|$outcome"): Unit
+                        }.flatMap(_ => done.succeed(()).eru)
+                          .map(_ => Response.ok(Body.Empty))
+                      }
+                    }
+                  }
+              case None =>
+                Eru.effectTotal { observed.set(s"${render(before)}|empty"): Unit }
+                  .flatMap(_ => done.succeed(()).eru)
+                  .map(_ => Response.ok(Body.Empty))
+            }
+          }
+        case _ => Eru.succeed(Response.ok(Body.Empty))
+      }
+    }
+
   private def echoStateHandler: RequestHandler = req =>
     req.body match {
       case stream: Body.Stream =>
@@ -583,6 +631,115 @@ class H2RequestTrailerSurfacingSpec extends FunSuite {
         assert(
           !frames.exists(_.frameType == FrameGoAway),
           s"early response must not tear down the connection; frames: ${describe(frames)}"
+        )
+      }
+    }
+  }
+
+  test(
+    "duplicate trailing HEADERS after the first END_STREAM block reject with STREAM_CLOSED and never replace fields"
+  ) {
+    val firstPulled = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val gate = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val done = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val observed = new AtomicReference[String]("")
+    val received = new AtomicReference[String]("")
+
+    withTlsH2Server(gatedPullHandler(firstPulled, gate, done, observed, received)) { address =>
+      withRawH2(address) { (_, out, in) =>
+        sendRequest(out, 1, address, method = "POST", path = "/duplicate-trailers", endStream = false)
+        writeFrame(out, FrameData, 0, 1, "body".getBytes(UTF_8))
+        out.flush()
+        await(firstPulled)
+
+        writeFrame(out, FrameHeaders, FlagEndStream | FlagEndHeaders, 1, encodeLiteralHeader("x-first", "one"))
+        val secondBlock = encodeLiteralHeader("x-second", "two")
+        val split = secondBlock.length / 2
+        writeFrame(out, FrameHeaders, FlagEndStream, 1, secondBlock.take(split))
+        writeFrame(out, FrameContinuation, FlagEndHeaders, 1, secondBlock.drop(split))
+        out.flush()
+
+        val frames = readFramesUntil(in, maxFrames = 128)(f => f.streamId == 1 && f.frameType == FrameRstStream)
+        val rst = frames.find(f => f.streamId == 1 && f.frameType == FrameRstStream)
+        assert(rst.isDefined, s"expected RST_STREAM(STREAM_CLOSED); frames: ${describe(frames)}")
+        assertEquals(ByteBuffer.wrap(rst.get.payload).getInt, H2ErrorCode.StreamClosed.value)
+        assert(
+          !frames.exists(f => f.streamId == 1 && f.frameType == FrameHeaders),
+          s"duplicate trailing block must not deliver a response; frames: ${describe(frames)}"
+        )
+        assert(
+          !frames.exists(_.frameType == FrameGoAway),
+          s"duplicate trailing HEADERS must not tear down the connection; frames: ${describe(frames)}"
+        )
+
+        gate.succeed(()).eru.assertSuccess
+        await(done)
+        val recorded = observed.get()
+        assert(recorded.startsWith("Unavailable|Failed("), s"duplicate block recorded state: $recorded")
+        assert(recorded.contains("Second HEADERS"), s"duplicate block error: $recorded")
+        assert(!recorded.contains("Available"), s"duplicate block exposed fields: $recorded")
+        assert(!recorded.contains("x-second"), s"duplicate block fields leaked: $recorded")
+        assertEquals(received.get(), "body")
+
+        sendRequest(out, 3, address, path = "/fresh-after-duplicate")
+        out.flush()
+        val fresh = readFramesForStreams(in, out, Set(3))
+        assertEquals(statusOf(fresh, 3), Some("200"), s"fresh frames: ${describe(fresh)}")
+        assert(
+          !fresh.exists(f => f.frameType == FrameRstStream || f.frameType == FrameGoAway),
+          s"fresh stream after duplicate trailers must succeed; frames: ${describe(fresh)}"
+        )
+      }
+    }
+  }
+
+  test("DATA after the first trailing END_STREAM block rejects with STREAM_CLOSED and never delivers late bytes") {
+    val firstPulled = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val gate = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val done = Promise.make[Nothing, Unit](using runtime).assertSuccess
+    val observed = new AtomicReference[String]("")
+    val received = new AtomicReference[String]("")
+
+    withTlsH2Server(gatedPullHandler(firstPulled, gate, done, observed, received)) { address =>
+      withRawH2(address) { (_, out, in) =>
+        sendRequest(out, 1, address, method = "POST", path = "/data-after-end", endStream = false)
+        writeFrame(out, FrameData, 0, 1, "body".getBytes(UTF_8))
+        out.flush()
+        await(firstPulled)
+
+        writeFrame(out, FrameHeaders, FlagEndStream | FlagEndHeaders, 1, encodeLiteralHeader("x-first", "one"))
+        writeFrame(out, FrameData, 0, 1, "late".getBytes(UTF_8))
+        out.flush()
+
+        val frames = readFramesUntil(in, maxFrames = 128)(f => f.streamId == 1 && f.frameType == FrameRstStream)
+        val rst = frames.find(f => f.streamId == 1 && f.frameType == FrameRstStream)
+        assert(rst.isDefined, s"expected RST_STREAM(STREAM_CLOSED); frames: ${describe(frames)}")
+        assertEquals(ByteBuffer.wrap(rst.get.payload).getInt, H2ErrorCode.StreamClosed.value)
+        assert(
+          !frames.exists(f => f.streamId == 1 && f.frameType == FrameHeaders),
+          s"late DATA must not deliver a response; frames: ${describe(frames)}"
+        )
+        assert(
+          !frames.exists(_.frameType == FrameGoAway),
+          s"late DATA must not tear down the connection; frames: ${describe(frames)}"
+        )
+
+        gate.succeed(()).eru.assertSuccess
+        await(done)
+        val recorded = observed.get()
+        assert(recorded.startsWith("Unavailable|Failed("), s"late DATA recorded state: $recorded")
+        assert(recorded.contains("DATA on closed stream"), s"late DATA error: $recorded")
+        assert(!recorded.contains("Available"), s"late DATA exposed fields: $recorded")
+        assertEquals(received.get(), "body")
+        assert(!received.get().contains("late"), s"late DATA bytes must not be delivered: ${received.get()}")
+
+        sendRequest(out, 3, address, path = "/fresh-after-late-data")
+        out.flush()
+        val fresh = readFramesForStreams(in, out, Set(3))
+        assertEquals(statusOf(fresh, 3), Some("200"), s"fresh frames: ${describe(fresh)}")
+        assert(
+          !fresh.exists(f => f.frameType == FrameRstStream || f.frameType == FrameGoAway),
+          s"fresh stream after late DATA must succeed; frames: ${describe(fresh)}"
         )
       }
     }
