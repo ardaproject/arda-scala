@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Trampoline wrappers and memoization** — `rule`, `memoize`, `trace`, `debug`, `internToken`, and
+  `internTree` now run through `TrampolineOpt` continuation frames, so deep nesting parses without
+  `StackOverflowError` under `-Xss1m`.
 - **XPath printer** — `printXPath` now traverses the expression AST iteratively with an explicit
   heap worklist, so deep expressions no longer overflow the JVM stack. Output is unchanged.
 

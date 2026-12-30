@@ -416,6 +416,7 @@ lazy val rumilCore = (project in file("rumil/core"))
       "org.typelevel" %% "cats-parse" % "1.1.0" % Test,
       "dev.zio" %% "zio-parser" % "0.1.13" % Test
     ),
+    Test / javaOptions ++= Seq("-Xss1m"),
     Test / testOptions ++= Seq(Tests.Filter { name =>
       if (sys.env.contains("CI"))
         !name.contains("Benchmark") && !name.contains("Comparison")

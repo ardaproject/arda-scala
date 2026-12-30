@@ -130,7 +130,7 @@ def interpret[E, A](parser: Parser[E, A], state: ParserState): Result[E, A] =
   * @return
   *   A human-readable string representation
   */
-private def formatError(error: Matchable): String = error match {
+private[runtime] def formatError(error: Matchable): String = error match {
   case ParseError.Unexpected(found, expected, loc) =>
     s"Unexpected('$found', expected: ${expected.mkString(", ")}, at $loc)"
   case ParseError.EndOfInput(expected, loc) =>
@@ -882,7 +882,7 @@ private def interpretMemoI[E, Elem, A](
   resultToIResult(interpretMemoResult(inner, key, state))
 
 /** Convert Result to IResult (wrap errors in thunk that returns them) */
-private def resultToIResult[E, A](result: Result[E, A]): IResult[E, A] = result match {
+private[runtime] def resultToIResult[E, A](result: Result[E, A]): IResult[E, A] = result match {
   case Result.Success(v, c) => Result.Success(v, c)
   case Result.Partial(v, e, c) => LazyPartial(v, () => e, c)
   case Result.Failure(errs, loc) => LazyFailure(() => errs, loc)
@@ -1010,7 +1010,7 @@ private def evaluateMemoResult[E, Elem, A](
   * SAFETY: The LR marker is keyed by the same MemoKey[E, A] that will be used to retrieve it, so
   * the type is recoverable through castSeed.
   */
-private def eraseSeed[E, A](result: Result[E, A]): Result[Any, Any] =
+private[runtime] def eraseSeed[E, A](result: Result[E, A]): Result[Any, Any] =
   result.asInstanceOf[Result[Any, Any]] // scalafix:ok DisableSyntax.asInstanceOf
 
 /** Cast erased seed back to typed result.
@@ -1020,7 +1020,7 @@ private def eraseSeed[E, A](result: Result[E, A]): Result[Any, Any] =
   *   2. The same MemoKey[E, A] is used to retrieve it
   *   3. Therefore the erased type matches [E, A]
   */
-private def castSeed[E, A](result: Result[Any, Any]): Result[E, A] =
+private[runtime] def castSeed[E, A](result: Result[Any, Any]): Result[E, A] =
   result.asInstanceOf[Result[E, A]] // scalafix:ok DisableSyntax.asInstanceOf
 
 /** Sets up the left recursion head when a cycle is detected.
@@ -1032,7 +1032,7 @@ private def castSeed[E, A](result: Result[Any, Any]): Result[E, A] =
   * The HEAD should be the OUTERMOST left-recursive rule (first on stack). When there are nested LR
   * rules (like expr -> term where both are LR), the outermost rule (expr) should be the head.
   */
-private def setupLR(key: AnyRef, lr: LR, state: ParserState): Unit = {
+private[runtime] def setupLR(key: AnyRef, lr: LR, state: ParserState): Unit = {
   if DEBUG_LR then {
     System.err.println(s"[LR] setupLR: key=$key, lrStack size=${state.lrStack.size}")
     state.lrStack.foreach(slr => System.err.println(s"[LR]   stack item: ${slr.rule}, head=${slr.head.map(_.rule)}"))
@@ -1170,7 +1170,7 @@ private def interpretSimpleMemoI[E, Elem, A](
   *   2. The same MemoKey[E, A] is used to retrieve it
   *   3. Therefore the erased type matches [E, A]
   */
-private def castSimpleCacheResult[E, A](result: Result[Any, Any]): Result[E, A] =
+private[runtime] def castSimpleCacheResult[E, A](result: Result[Any, Any]): Result[E, A] =
   result.asInstanceOf[Result[E, A]] // scalafix:ok DisableSyntax.asInstanceOf
 
 /** Returns true for parsers that never modify state on failure (no save/restore needed). */
