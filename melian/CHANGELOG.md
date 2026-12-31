@@ -21,6 +21,18 @@ All notable changes to this project are documented here. The format follows [Kee
   permitting applications to link and use the framework without license obligations on
   application code.
 
+### Fixed
+
+- Router path parameters are bound from each matched route's own template parameter names, so
+  routes that share a structural parameter position keep their parameter names regardless of
+  insertion order.
+- Duplicate parameter names within one path template are rejected at compile time and at router
+  build time.
+- Route lookup backtracks from a literal branch to the parameter branch when the literal branch
+  has no handler for the requested method, while a matching literal route keeps priority.
+- A 405 response lists the combined allowed methods across every branch that matches the request
+  path.
+
 ## [1.0.0-alpha] - 2026-09
 
 First public release. Five modules: `melian-core`, `melian-router`, `melian-openapi`, `melian-server`, `melian-test`.
