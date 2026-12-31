@@ -11,6 +11,21 @@ import org.ardaproject.rumil.core.*
   * - ParserCont: immutable GADT continuation linked list (no asInstanceOf)
   * - EvalState: two-phase state machine (Eval parser, Apply result)
   * - @tailrec loop: no stack growth, no mutable vars
+  *
+  * Entry point [[run]] is stack-safe for the parser shapes dispatched through continuation frames in
+  * `stepEval`: sequential `~`/`flatMap`, `map`, `zip`, `SkipLeft`/`SkipRight` (fused skip sequencing,
+  * `*>`/`<*`), `Or`/`Choice`, `Defer`, `Capture`, `LookAhead`, `NotFollowedBy`, `Named`, `Expect`,
+  * `Optional`, `RecoverWith`, `Attempt`, `Many`/`Many1`/`SkipMany` (general inner parser),
+  * `FirstCharChoice`, `Trace`, `Debug`, `InternedGreen`, `Memo`, and `Pratt` (`nud` nesting and the
+  * compiled `opTable` path). The probe ladder passed 50k-1M depth at `-Xss1m` under `-Xmx2g` with
+  * no stack ceiling on the tested fixed entry points.
+  *
+  * Two host-recursion paths remain reachable from [[run]]: leaf terminal parsers (`Succeed`, `Fail`,
+  * `FailWith`, `GetOffset`, `Satisfy`, `StringMatch`, `StringChoice`, `Eof`) are evaluated by
+  * `interpretI` and return without evaluating a child parser; and `Pratt` with a null `opTable`
+  * calls `interpretI(getOp, state)` synchronously in `applyPrattLoop`, so a deeply recursive
+  * `getOp` can overflow the host stack (measured SOE at depth 100 under `-Xss256k` and depth 1,000
+  * under `-Xss1m`). `runRecursive` and `interpret` bypass the trampoline entirely.
   */
 object TrampolineOpt {
 
@@ -516,7 +531,10 @@ object TrampolineOpt {
     ) extends EvalState[E0, Elem0, Out0]
   }
 
-  /** Stack-safe interpreter entry point. Signature unchanged from old TrampolineOpt.
+  /** Stack-safe interpreter entry point. Dispatches the parser shapes listed on the object through
+    * continuation frames so host stack use is O(1) in the depth axis; leaf terminal parsers and the
+    * null-`opTable` `Pratt` `getOp` slow path still call `interpretI` (see the object doc for the
+    * leaf set and the Pratt depth caveat).
     */
   def run[E, A](parser: Parser[E, A], state: ParserState): IResult[E, A] = {
     loop(EvalState.Eval(parser, ParserCont.End(), 0), state)

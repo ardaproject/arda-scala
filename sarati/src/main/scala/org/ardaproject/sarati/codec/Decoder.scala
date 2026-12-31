@@ -11,8 +11,13 @@ trait Decoder[From, +To] {
   def decode(value: From): Result[DecodeError, To]
 
   /** The same decode as an [[Eval]] program, so nesting drains iteratively instead of on the JVM
-    * call stack. Leaf decoders keep the default (a plain `decode` result); derived and composite
-    * decoders override it with deferred programs. Calling [[decode]] runs it.
+    * call stack. Derived product and sum decoders and the composite `Option`, `List`, `Seq`,
+    * `Vector`, and `Map` decoders suspend recursive steps with `Eval.defer`; the stack-safety tests
+    * cover 50,000-depth JSON Option-recursive decode and 100,000-element width cases under
+    * `-Xss1m`. Leaf decoders keep the default `Eval.now(decode(value))`. A custom composite decoder
+    * that overrides only [[decode]] also keeps that default and is host-recursive; it must override
+    * `decodeEval` and suspend recursive child calls with `Eval.defer` to be stack-safe. Calling
+    * [[decode]] runs the program.
     */
   def decodeEval(value: From): Eval[Result[DecodeError, To]] = Eval.now(decode(value))
 

@@ -4,29 +4,18 @@ import org.ardaproject.rumil.syntax.*
 
 class StackSafetyTests extends munit.FunSuite {
 
-  /** Critical test for 1.0 readiness: Verify the interpreter is stack-safe for deeply
-    * left-associated sequences.
+  /** Smoke test: `run` parses a deeply left-associated `~` chain without overflow.
     *
-    * The combinator ~ creates left-associative trees: (((a ~ b) ~ c) ~ d) This translates to:
-    * FlatMap(FlatMap(FlatMap(a, ...), ...), ...)
-    *
-    * PRACTICAL STACK SAFETY: While the interpreter is not tail-recursive in the strict sense
-    * (FlatMap case calls interpretI in non-tail position), it achieves PRACTICAL stack safety
-    * through:
-    *   1. Finite parser chain depths in real-world grammars (typically < 100)
-    *   2. JVM optimizations of match expressions
-    *   3. Empirically verified: 7,000,000+ sequential parsers work on 1MB stack
-    *
-    * CI Note: These tests use conservative numbers (1000-5000) that work with default CI JVM
-    * settings. See StackSafetyLimitTests and StackSafetyExtremeTest for higher-limit verification
-    * (run locally with adequate stack).
-    *
-    * Real-world grammars rarely exceed 100 combinator depth, so even 1000 provides a 10x safety
-    * margin.
+    * The combinator `~` creates left-associative trees: `(((a ~ b) ~ c) ~ d)` becomes nested
+    * `FlatMap` nodes. `run` routes those nodes through `TrampolineOpt` continuation frames, so host
+    * stack use stays constant in chain depth. This suite keeps a conservative 1,000-parser smoke
+    * case; higher-depth coverage lives in `TrampolineStackSafetyTest` (a 5,000,000-parser `~`
+    * chain), `StructuralNestingStackSafety` (200,000-deep structural nesting), and
+    * `TrampolineWrapperMemoStackSafety` (50,000-deep wrapper/memo/trace/intern nesting).
     */
   test("stack safety: 1,000 sequential parsers using ~") {
     // Create a deeply left-associated sequence: char('a') ~ char('a') ~ ... (1000 times)
-    // Conservative for CI - see StackSafetyLimitTests for higher limits
+    // Conservative smoke case; TrampolineStackSafetyTest covers the 5,000,000-parser chain
     val n = 1000
     var parser: Parser[ParseError, Any] = char('a')
 
@@ -74,7 +63,7 @@ class StackSafetyTests extends munit.FunSuite {
     }
 
     // Deep left-recursive parse: 1+1+1+1+... (500 times)
-    // Conservative for CI - see StackSafetyLimitTests for higher limits
+    // Conservative smoke case; TrampolineWrapperMemoStackSafety covers 50,000-deep rule nesting
     val input = "1" + ("+1" * 500)
     val result = expr.run(input)
 

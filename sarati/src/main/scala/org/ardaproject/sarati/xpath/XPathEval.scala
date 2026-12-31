@@ -51,10 +51,16 @@ object XPathEval {
     * itself, with proximity position 1 and context size 1.
     *
     * Expression evaluation runs on an [[Eval]] trampoline: recursion over expression depth is
-    * heap-bounded through suspended frames, with no fixed expression-depth limit imposed by the
-    * evaluator. Document traversal ([[descendantText]] and [[stringValue]]) is iterative and linear
-    * in the visited nodes, and memory is proportional to the document model and the accumulated
-    * result. Operations over node-sets retain their existing sorting and merging costs.
+    * heap-bounded through suspended frames. The stack-invariance probe ladder passed 50k, 100k,
+    * 500k, and 1M depth at `-Xss1m` under `-Xmx2g` with no stack ceiling (single machine; probe
+    * measurement, not a CI benchmark). Document traversal ([[descendantText]] and [[stringValue]])
+    * is iterative and linear in the visited nodes, and memory is proportional to the document model
+    * and the accumulated result. Operations over node-sets retain their sorting and merging costs.
+    * Axis evaluation through [[walkAxis]] uses parent walks (`isDescendantOf`) for
+    * [[Axis.Descendant]], [[Axis.Following]], [[Axis.Preceding]], and [[Axis.DescendantOrSelf]], so
+    * time is O(n·depth) on deep documents; `Document.parentOf` binary-searches interval starts and
+    * scans backward over ended intervals (O(depth) per call on nested shapes, more when many
+    * preceding siblings have ended). Both are stack-safe loops.
     */
   def eval(expr: XPathExpr, doc: XmlDocument): Either[XPathError, XPathValue] = {
     val document = wrapDocument(doc)
@@ -292,7 +298,10 @@ object XPathEval {
     }
 
   /** Axis walk. Forward axes return nodes in document order; reverse axes in reverse document order
-    * (predicate proximity positions follow).
+    * (predicate proximity positions follow). [[Axis.Descendant]], [[Axis.Following]],
+    * [[Axis.Preceding]], and [[Axis.DescendantOrSelf]] test containment with the parent walk in
+    * `isDescendantOf`, giving O(n·depth) time in node count and document depth on deep documents;
+    * the walk itself is an iterative loop.
     */
   private[xpath] def walkAxis(axis: Axis, node: XNode): List[XNode] = {
     val doc = node.doc

@@ -38,9 +38,11 @@ enum SaratiError(val message: String) extends Exception(message) {
   * class and enum instances derive at compile time via `SaratiCodec.derived` (no runtime
   * reflection). Derived product and sum codecs and the built-in `Option` and `List` codecs suspend
   * recursive encode and decode steps on the [[Eval]] trampoline, so recursion depth on those codecs
-  * is bounded by heap rather than the JVM call stack. Leaf codecs and user-defined `SaratiCodec`
-  * implementations are invoked as leaves; a custom composite implementation that recurses through
-  * child codecs on the host stack is responsible for its own stack safety.
+  * is bounded by heap rather than the JVM call stack. Leaf codecs are invoked as leaves. A custom
+  * composite `SaratiCodec` that overrides only `encodeToArray` and `decode` keeps the default
+  * `encodeEval` and `decodeEval` (`Eval.now` wrappers around those methods), which is
+  * host-recursive; to suspend recursive child calls it must override `encodeEval` and `decodeEval`
+  * and defer them with `Eval.defer`. The trampoline does not change the binary wire format.
   */
 trait SaratiCodec[A] {
   def encodeToArray(a: A): Array[Byte]
@@ -48,14 +50,20 @@ trait SaratiCodec[A] {
   def decode(bytes: IArray[Byte], offset: Int = 0): Either[SaratiError, (A, Int)]
 
   /** Encodes `a` as an [[Eval]] program. Leaf codecs keep the default `Eval.now(encodeToArray(a))`;
-    * derived and composite codecs override it with deferred programs, and [[encodeToArray]] runs
-    * the program.
+    * derived product/sum codecs and the built-in `Option` and `List` codecs override it with
+    * `Eval.defer`-suspended programs, and [[encodeToArray]] runs the program. A custom composite
+    * codec that overrides only `encodeToArray` and `decode` keeps this default and is
+    * host-recursive; it must override this method and suspend recursive child calls with
+    * `Eval.defer`. The wire format is unchanged.
     */
   def encodeEval(a: A): Eval[Array[Byte]] = Eval.now(encodeToArray(a))
 
   /** Decodes one value as an [[Eval]] program. Leaf codecs keep the default
-    * `Eval.now(decode(bytes, offset))`; derived and composite codecs override it with deferred
-    * programs, and [[decode]] runs the program.
+    * `Eval.now(decode(bytes, offset))`; derived product/sum codecs and the built-in `Option` and
+    * `List` codecs override it with `Eval.defer`-suspended programs, and [[decode]] runs the
+    * program. A custom composite codec that overrides only `encodeToArray` and `decode` keeps this
+    * default and is host-recursive; it must override this method and suspend recursive child calls
+    * with `Eval.defer`. The wire format is unchanged.
     */
   def decodeEval(bytes: IArray[Byte], offset: Int): Eval[Either[SaratiError, (A, Int)]] =
     Eval.now(decode(bytes, offset))

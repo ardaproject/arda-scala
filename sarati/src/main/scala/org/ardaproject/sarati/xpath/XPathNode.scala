@@ -39,7 +39,10 @@ final class Document private[xpath] () extends XNode {
   def allNodes: Vector[XNode] = nodesSlot
 
   /** The parent of the node with the given document order: the innermost element interval
-    * containing it, or the document for the root element.
+    * containing it, or the document for the root element. Binary-searches the element interval
+    * starts and then scans backward over intervals that end before `order`; the scan is a
+    * stack-safe loop and can take O(depth) per call on nested shapes (more when many preceding
+    * siblings or subtrees have ended).
     */
   def parentOf(order: Int): Option[XNode] =
     if order <= 0 then None

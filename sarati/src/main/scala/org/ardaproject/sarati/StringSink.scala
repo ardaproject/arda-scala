@@ -6,7 +6,8 @@ package org.ardaproject.sarati
   * `StringBuilder`, count bytes, or forward chunks to a file or socket. The caller controls
   * retention. Streaming bounds retained memory by the sink; it does not bound the emitted byte
   * count. Indented formatter output is Θ(depth²) bytes in the nesting depth because each level
-  * repeats its indentation on its own line.
+  * repeats its indentation on its own line. The stack-safety tests stream 50,000-depth compact and
+  * indent-0 outputs through sinks and a 50,000-depth TOML subtable chain through a counting sink.
   */
 trait StringSink {
 

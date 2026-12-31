@@ -67,7 +67,8 @@ def parseKeyPath(key: scala.Predef.String): KeyPath =
   * spellings, datetimes in their `java.time` `toString` form. Keys inside inline tables quote when
   * they are not bare keys (bare: `A-Za-z0-9_-`); the same rule applies to table keys and headers in
   * [[formatToml]]. The traversal uses an explicit heap worklist, so host stack use is constant in
-  * nesting depth; use [[formatTomlValueTo]] to stream the output without retaining the result.
+  * nesting depth; use [[formatTomlValueTo]] to stream the output without retaining the result. The
+  * stack-safety tests cover 50,000-depth inline tables under `-Xss1m`.
   */
 def formatTomlValue(value: TomlValue): scala.Predef.String = {
   val builder = new StringBuilder
@@ -185,7 +186,9 @@ def toInlineValue(table: TomlTable): TomlValue.InlineTable = {
   * Keys and header names quote when they are not bare keys. A pair and a subtable sharing a name
   * render both — producing invalid TOML; parsers cannot produce such tables (a header name
   * displaces a same-named key). Nested headers carry the full dotted path, so output is Θ(depth²)
-  * bytes in the nesting depth; use [[formatTomlTo]] to stream it without retaining the result.
+  * bytes in the nesting depth; use [[formatTomlTo]] to stream it without retaining the result. The
+  * stack-safety tests stream a 50,000-depth subtable chain with a counting sink and render a
+  * 1,000-deep subtable chain to a string.
   */
 def formatToml(doc: TomlDocument): scala.Predef.String = {
   val builder = new StringBuilder

@@ -266,8 +266,11 @@ def eof: Parser[ParseError, Unit] =
 
 /** Defers parser construction until needed.
   *
-  * Essential for defining recursive parsers without stack overflow. The thunk is evaluated lazily
-  * each time the parser is used.
+  * Essential for defining recursive grammars lazily. The thunk is evaluated lazily each time the
+  * parser is used. Through `run`, the `Defer` step flows through the `TrampolineOpt` trampoline, so
+  * structural recursion built with `defer` is heap-bounded on the tested shapes (the suite covers
+  * 200,000-deep structural nesting under `-Xss1m`). `runRecursive` and `interpret` bypass the
+  * trampoline and remain host-recursive.
   *
   * Example:
   * {{{

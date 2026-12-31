@@ -6,12 +6,21 @@ import scala.annotation.tailrec
   * layer, and the XPath evaluator.
   *
   * Derived product and sum binary codecs and the built-in binary `Option` and `List` codecs suspend
-  * recursive steps with `Eval.defer`; leaf binary codecs and user-defined `SaratiCodec`
-  * implementations are invoked as leaves. The derived product and sum value-layer codecs and the
-  * composite `Option`, `List`, `Seq`, `Vector`, and `Map` value-layer codecs suspend recursive
-  * steps with `Eval.defer`. The XPath evaluator suspends recursive expression branches and internal
-  * re-entry points with `Eval.defer`. Reifying the work as an [[Eval]] program and draining it with
-  * [[run]] bounds recursion depth by heap instead of the JVM call stack.
+  * recursive steps with `Eval.defer`; leaf binary codecs are invoked as leaves. A custom composite
+  * `SaratiCodec` that overrides only `encodeToArray` and `decode` keeps the default `encodeEval`
+  * and `decodeEval` (`Eval.now` wrappers around those methods), which is host-recursive; to suspend
+  * recursive child calls it must override `encodeEval` and `decodeEval` and defer them with
+  * `Eval.defer`.
+  *
+  * The derived product and sum value-layer codecs and the composite `Option`, `List`, `Seq`,
+  * `Vector`, and `Map` value-layer codecs suspend recursive steps with `Eval.defer`. Leaf value
+  * codecs keep the default `Eval.now(encode(value))`/`Eval.now(decode(value))`. A custom composite
+  * `Encoder` or `Decoder` that overrides only `encode`/`decode` keeps that host-recursive default
+  * and must override `encodeEval`/`decodeEval` to suspend recursive calls.
+  *
+  * The XPath evaluator suspends recursive expression branches and internal re-entry points with
+  * `Eval.defer`. Reifying the work as an [[Eval]] program and draining it with [[run]] bounds
+  * recursion depth by heap instead of the JVM call stack.
   *
   * Combinators are pure; [[run]] is the single consuming operation, a `@tailrec` interpreter over
   * an immutable continuation stack.
