@@ -69,6 +69,10 @@ final class H2Connection private (
   /** Check if GOAWAY has been sent or received. */
   def isGoingAway: Eru[Nothing, Boolean] = goawayStateRef.get.map(_.isGoingAway)
 
+  /** Check if the connection is closing after a connection-error GOAWAY. */
+  private[h2] def isConnectionErrorClose: Eru[Nothing, Boolean] =
+    goawayStateRef.get.map(_.errorClose)
+
   /** Last stream ID carried by a received GOAWAY, if one arrived. */
   private[http] def receivedGoawayLastStreamId: Eru[Nothing, Option[Int]] =
     goawayStateRef.get.map(state => if state.received then Some(state.lastStreamId) else None)
@@ -509,6 +513,19 @@ final class H2Connection private (
     } yield lastPeerId
   }
 
+  /** Mark connection as going away with a connection error (sending an error GOAWAY).
+    *
+    * @return
+    *   Eru effect with the last stream ID to include in GOAWAY
+    */
+  private[h2] def initiateErrorGoaway(): Eru[Nothing, Int] = {
+    for {
+      lastPeerId <- lastPeerStreamIdRef.get
+      _ <- goawayStateRef.update(_.copy(sent = true, errorClose = true))
+      _ <- wakeAllGoawayWaiters
+    } yield lastPeerId
+  }
+
   /** Get the error code from the received GOAWAY. */
   def goawayErrorCode: Eru[Nothing, H2ErrorCode] = goawayStateRef.get.map(_.errorCode)
 
@@ -592,7 +609,8 @@ private[h2] case class GoawayState(
   sent: Boolean = false,
   received: Boolean = false,
   lastStreamId: Int = Int.MaxValue,
-  errorCode: H2ErrorCode = H2ErrorCode.NoError
+  errorCode: H2ErrorCode = H2ErrorCode.NoError,
+  errorClose: Boolean = false
 ) {
   def isGoingAway: Boolean = sent || received
 }

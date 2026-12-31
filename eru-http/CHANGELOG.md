@@ -286,6 +286,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HTTP/2 connection-error GOAWAY write ordering** — `H2Connection` now records a connection-error close state distinct from graceful and peer GOAWAY, set before the error GOAWAY frame is written by `H2ServerConnection.sendGoawayAndFail`, the parse-error `sendGoaway`, and non-`NoError` `shutdown(errorCode)`. `H2ServerConnection` checks that state under the write lock in `writeFrameWithContext` and `writeFrames`, so a writer that passed an earlier check cannot emit a frame after the error GOAWAY; only the error GOAWAY frame itself bypasses the gate. Rejected writes return `H2Error.ConnectionError`, so `withStreamCompletion` removes stream and inbound-body state and `InboundTrailers` stays `Failed` or `Unavailable` with no `Available` fields. Valid-stream writes, graceful `shutdown()` (`NoError`), `bestEffortGoawayAndClose`, and peer `receiveGoaway` behavior are unchanged. Added deterministic regression tests in `H2ServerConnectionErrorCloseSpec` driving split trailer HEADERS + PING and parse-error GOAWAY paths with a handler response attempt after body failure; both fail on the prior code (post-GOAWAY stream-1 `WINDOW_UPDATE`/`HEADERS`) and pass after the fix.
 - **Unbounded SSE parser buffers** — `ServerSentEvent.SseParser` previously appended every
   non-terminator character to `currentLine` and every `data` field value to `currentData` without
   a cap, so a hostile stream of endless `data:` lines without a blank line or an endless line
