@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Router path parameters are percent-decoded as UTF-8 per RFC 3986 before
+  `FromPathSegment[T]` extraction, and `+` stays a literal plus. Malformed escapes, invalid UTF-8,
+  and encoded path separators (`%2F`, `%5C`) answer 400 path extraction errors. Automatic `Created`
+  Location derivation re-encodes substituted path parameters as RFC 3986 path segments.
 - **Monorepo import** — Melian is imported into `arda-scala` under `melian/` with packages under
   `org.ardaproject.melian`, coordinates under `org.ardaproject`, and version `1.1.0-alpha.2`. The
   monorepo `eruHttpCore`, `eruHttpServer`, `eruHttpAcme`, `eruHttpClient` (Test), `sarati`,

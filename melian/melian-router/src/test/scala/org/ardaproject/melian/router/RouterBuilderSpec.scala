@@ -1323,4 +1323,168 @@ class RouterBuilderSpec extends FunSuite {
     val result = Router.builder.addEntry(invalid).build
     assert(result.isLeft, "RouteTrie.build must reject duplicate template parameters")
   }
+
+  // --- M8: path parameter percent-decoding ---
+
+  private def header(response: Response[Body], name: String): Option[String] =
+    response.headers.getFirst(name).map(_.value)
+
+  private def assertPathExtractionError(
+    response: Response[Body],
+    field: String,
+    detailFragment: String
+  ): Unit = {
+    assertEquals(response.status, StatusCode.BadRequest)
+    assertEquals(
+      response.body.mediaType.map(_.value),
+      Some("application/problem+json"),
+      s"Expected application/problem+json body, got: ${response.body.mediaType}"
+    )
+    val body = bodyText(response)
+    assert(body.contains("\"in\":\"path\""), s"Missing path source: $body")
+    assert(body.contains(s"\"field\":\"$field\""), s"Missing field $field: $body")
+    assert(body.contains(detailFragment), s"Missing detail '$detailFragment': $body")
+  }
+
+  test("M8: path parameter percent-decodes a space before extraction") {
+    val handler: Path[String] => Eru[Nothing, Ok[String]] =
+      (name: Path[String]) => Eru.succeed(Ok(s"hello $name"))
+
+    val router = Router.builder.get("/p/:name", handler).build.getOrElse(fail("build failed"))
+    val response = run(router.toHandler, requestWith(Method.GET, "/p/John%20Doe"))
+
+    assertEquals(response.status, StatusCode.Ok)
+    assert(bodyText(response).contains("hello John Doe"), s"Body: ${bodyText(response)}")
+  }
+
+  test("M8: path parameter percent-decodes multibyte UTF-8") {
+    val handler: Path[String] => Eru[Nothing, Ok[String]] =
+      (name: Path[String]) => Eru.succeed(Ok(name))
+
+    val router = Router.builder.get("/p/:name", handler).build.getOrElse(fail("build failed"))
+    val cafe = run(router.toHandler, requestWith(Method.GET, "/p/caf%C3%A9"))
+    val euro = run(router.toHandler, requestWith(Method.GET, "/p/%E2%82%AC"))
+
+    assertEquals(cafe.status, StatusCode.Ok)
+    assert(bodyText(cafe).contains("café"), s"Body: ${bodyText(cafe)}")
+    assertEquals(euro.status, StatusCode.Ok)
+    assert(bodyText(euro).contains("€"), s"Body: ${bodyText(euro)}")
+  }
+
+  test("M8: path parameter keeps + literal before extraction") {
+    val handler: Path[String] => Eru[Nothing, Ok[String]] =
+      (name: Path[String]) => Eru.succeed(Ok(name))
+
+    val router = Router.builder.get("/p/:name", handler).build.getOrElse(fail("build failed"))
+    val rawPlus = run(router.toHandler, requestWith(Method.GET, "/p/a+b"))
+    val escapedPlus = run(router.toHandler, requestWith(Method.GET, "/p/a%2Bb"))
+
+    assertEquals(rawPlus.status, StatusCode.Ok)
+    assert(bodyText(rawPlus).contains("a+b"), s"Body: ${bodyText(rawPlus)}")
+    assertEquals(escapedPlus.status, StatusCode.Ok)
+    assert(bodyText(escapedPlus).contains("a+b"), s"Body: ${bodyText(escapedPlus)}")
+  }
+
+  test("M8: malformed path escapes answer 400 without invoking the handler") {
+    val calls = new java.util.concurrent.atomic.AtomicInteger(0)
+    val handler: Path[String] => Eru[Nothing, Ok[String]] =
+      (name: Path[String]) => {
+        val _ = calls.incrementAndGet()
+        Eru.succeed(Ok(name))
+      }
+
+    val router = Router.builder.get("/p/:name", handler).build.getOrElse(fail("build failed"))
+    List("/p/%ZZ", "/p/%", "/p/%2").foreach { path =>
+      val response = run(router.toHandler, requestWith(Method.GET, path))
+      assertPathExtractionError(
+        response,
+        "name",
+        "Malformed percent-encoding in path parameter 'name'"
+      )
+    }
+    assertEquals(calls.get(), 0, "Handler must not run when path decoding fails")
+  }
+
+  test("M8: invalid UTF-8 percent-encoding answers 400 extraction error") {
+    val calls = new java.util.concurrent.atomic.AtomicInteger(0)
+    val handler: Path[String] => Eru[Nothing, Ok[String]] =
+      (name: Path[String]) => {
+        val _ = calls.incrementAndGet()
+        Eru.succeed(Ok(name))
+      }
+
+    val router = Router.builder.get("/p/:name", handler).build.getOrElse(fail("build failed"))
+    List("/p/%C3%28", "/p/%FF").foreach { path =>
+      val response = run(router.toHandler, requestWith(Method.GET, path))
+      assertPathExtractionError(
+        response,
+        "name",
+        "Invalid UTF-8 percent-encoding in path parameter 'name'"
+      )
+    }
+    assertEquals(calls.get(), 0, "Handler must not run for invalid UTF-8 path parameters")
+  }
+
+  test("M8: encoded path separators answer 400 extraction error in any hex case") {
+    val calls = new java.util.concurrent.atomic.AtomicInteger(0)
+    val handler: Path[String] => Eru[Nothing, Ok[String]] =
+      (name: Path[String]) => {
+        val _ = calls.incrementAndGet()
+        Eru.succeed(Ok(name))
+      }
+
+    val router = Router.builder.get("/p/:name", handler).build.getOrElse(fail("build failed"))
+    List("/p/a%2Fb", "/p/a%5Cb", "/p/a%2fb", "/p/a%5cb").foreach { path =>
+      val response = run(router.toHandler, requestWith(Method.GET, path))
+      assertPathExtractionError(response, "name", "Encoded path separator in path parameter 'name'")
+    }
+    assertEquals(calls.get(), 0, "Handler must not run for encoded path separators")
+  }
+
+  test("M8: multiple malformed path parameters accumulate in parameter-name order") {
+    val calls = new java.util.concurrent.atomic.AtomicInteger(0)
+    val handler: (Path[String], Path[String]) => Eru[Nothing, Ok[String]] =
+      (a: Path[String], b: Path[String]) => {
+        val _ = calls.incrementAndGet()
+        Eru.succeed(Ok(s"$a/$b"))
+      }
+
+    val router = Router.builder.get("/p/:a/:b", handler).build.getOrElse(fail("build failed"))
+    val response = run(router.toHandler, requestWith(Method.GET, "/p/%ZZ/%FG"))
+
+    assertEquals(response.status, StatusCode.BadRequest)
+    assertEquals(
+      response.body.mediaType.map(_.value),
+      Some("application/problem+json"),
+      s"Expected application/problem+json body, got: ${response.body.mediaType}"
+    )
+    val body = bodyText(response)
+    assert(body.contains("\"detail\":\"2 extraction error(s)\""), s"Expected two errors: $body")
+    assert(body.contains("\"field\":\"a\""), s"Missing field a: $body")
+    assert(body.contains("\"field\":\"b\""), s"Missing field b: $body")
+    assert(
+      body.indexOf("\"field\":\"a\"") < body.indexOf("\"field\":\"b\""),
+      s"Expected parameter-name order: $body"
+    )
+    assertEquals(calls.get(), 0, "Handler must not run when any path parameter fails decoding")
+  }
+
+  test("M8: automatic Created Location re-encodes decoded path parameters") {
+    val handler: Path[String] => Eru[Nothing, Created[String]] =
+      (name: Path[String]) => Eru.succeed(Created(name))
+
+    val router = Router.builder.get("/items/:name", handler).build.getOrElse(fail("build failed"))
+
+    def check(path: String, expectedLocation: String, expectedBodyFragment: String): Unit = {
+      val response = run(router.toHandler, requestWith(Method.GET, path))
+      assertEquals(response.status, StatusCode.Created)
+      assertEquals(header(response, "Location"), Some(expectedLocation))
+      assert(bodyText(response).contains(expectedBodyFragment), s"Body: ${bodyText(response)}")
+    }
+
+    check("/items/John%20Doe", "/items/John%20Doe", "John Doe")
+    check("/items/caf%c3%a9", "/items/caf%C3%A9", "café")
+    check("/items/a+b", "/items/a+b", "a+b")
+    check("/items/%3F", "/items/%3F", "?")
+  }
 }
