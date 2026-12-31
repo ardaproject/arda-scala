@@ -18,7 +18,7 @@ libraryDependencies += "org.ardaproject" %% "sarati" % "1.1.0-alpha.2"
 ## Design
 
 1. **Offset-based decoding.** `SaratiCodec.decode` takes an `IArray[Byte]`, an offset, and returns `Either[SaratiError, (A, Int)]` — the decoded value and the number of bytes consumed. Decoding a field out of a larger buffer leaves the caller at the next field.
-2. **Compile-time derivation.** Product and sum codecs are derived from Mirrors by inline metaprogramming (`SaratiCodec.derived`): the expansion emits one encode/decode call per field or per enum case and reports missing codecs at compile time, with the field names and the missing instance types. There is no runtime reflection.
+2. **Compile-time derivation.** Product and sum codecs are derived from Mirrors by inline metaprogramming (`SaratiCodec.derived`): the expansion emits one Eval-mediated encode/decode call per field or per enum case and reports missing codecs at compile time, with the field names and the missing instance types. There is no runtime reflection.
 3. **No runtime dependencies.** The main scope has no `libraryDependencies`; everything outside tests uses the Scala 3 standard library only.
 4. **Explicit memory operations.** Wire assembly uses `System.arraycopy` and `Array` arithmetic (see `ByteOps`), with `IArray[Byte]` as the public byte type.
 
@@ -75,6 +75,12 @@ object LogicalPlan:
 val plan = LogicalPlan.Union(LogicalPlan.Limit(100), LogicalPlan.Filter("age > 18"))
 val payload: IArray[Byte] = summon[SaratiCodec[LogicalPlan]].encode(plan)
 ```
+
+### Stack safety
+
+Derived product and sum codecs and the built-in `Option` and `List` codecs suspend recursive encode and decode steps on the `org.ardaproject.sarati.codec.Eval` trampoline. Recursion depth through those codecs is bounded by heap; the JVM call stack depth stays constant. The test suite covers encode and decode at 50,000 depth for Option-recursive, List-recursive, and recursive-sum derived types under a forked `-Xss1m` JVM.
+
+Leaf codecs and user-defined `SaratiCodec` implementations are invoked as leaves. A custom composite implementation that recursively calls child codecs on the JVM call stack is responsible for its own stack safety. The trampoline does not change the binary wire format.
 
 ## The AST layer
 

@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SaratiCodec.encodeEval` and `SaratiCodec.decodeEval` expose each binary codec as an `Eval`
+  program so derived and composite codecs can suspend recursive steps on the heap trampoline.
+  Existing `encodeToArray` and `decode` signatures and defaults are unchanged; the trait methods
+  default to `Eval.now` wrappers around `encodeToArray` and `decode`.
 - `StringSink` and streaming formatter entry points `formatJsonTo`, `formatXmlTo`,
   `formatYamlTo`, `formatTomlValueTo`, and `formatTomlTo`. The sink receives formatter text
   in emission order and the caller controls retention; streaming bounds retained memory, not
@@ -22,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Derived product and sum binary codecs and the built-in binary `Option` and `List` codecs
+  suspend recursive encode and decode through the `Eval` trampoline, so deeply nested recursive
+  values encode and decode without `StackOverflowError` under `-Xss1m`. The binary wire format
+  is unchanged; leaf and user-defined codec implementations remain caller-managed.
 - XPath `descendantText` and `stringValue` traverse with an explicit heap worklist instead of
   host-stack recursion, and the XPath evaluator suspends recursive expression branches (`Or`, `And`,
   `Comparison`, `Arithmetic`, `Negation`, `Union`, `Filter`, and `FunctionCall`) and its internal
