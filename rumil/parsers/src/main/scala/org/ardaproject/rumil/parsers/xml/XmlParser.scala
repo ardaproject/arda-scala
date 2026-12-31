@@ -19,6 +19,11 @@ import org.ardaproject.sarati.ast.xml.{*, given}
   *   - DOCTYPE declarations with internal-subset entity expansion
   *   - Namespace prefixes
   *
+  * DTD entity cycle detection and replacement expansion use explicit heap frames, so host stack use
+  * is constant in entity-chain depth. Input size and expanded output size bound memory: internal
+  * entity references can amplify output and working memory (branching definitions can grow the
+  * expanded text multiplicatively across levels), and no expansion-size cap is applied.
+  *
   * @param input
   *   XML text
   * @param config
@@ -223,25 +228,36 @@ private def entityExpansion(ctx: XmlCtx, name: String, inAttribute: Boolean): Pa
     }
 
 /** Expands entity and character references inside replacement text. Nested internal entities are
-  * expanded recursively (cycles are rejected up front by [[findEntityCycle]]).
+  * expanded with an explicit heap stack (cycles are rejected up front by [[findEntityCycle]]), so
+  * host stack use is constant in entity-chain depth. The output is built in memory without a size
+  * cap; branching entity definitions can grow it multiplicatively across levels.
   */
 private def expandReplacement(
   text: String,
   ctx: XmlCtx,
   inAttribute: Boolean
 ): Either[String, String] = {
-  def loop(i: Int, sb: StringBuilder): Either[String, String] =
-    if i >= text.length then Right(sb.result())
+  final class Frame(val source: String, var index: Int)
+  val frames = new scala.collection.mutable.ArrayDeque[Frame]
+  frames.append(new Frame(text, 0))
+  val sb = new StringBuilder
+  var error: Option[String] = None
+
+  while frames.nonEmpty && error.isEmpty do {
+    val frame = frames.last
+    val source = frame.source
+    if frame.index >= source.length then { val _ = frames.removeLast() }
     else {
-      val c = text(i)
+      val i = frame.index
+      val c = source(i)
       if c != '&' then {
         sb.append(c)
-        loop(i + 1, sb)
+        frame.index = i + 1
       } else {
-        val semi = text.indexOf(';', i + 1)
-        if semi < 0 then Left("malformed entity reference in replacement text")
+        val semi = source.indexOf(';', i + 1)
+        if semi < 0 then error = Some("malformed entity reference in replacement text")
         else {
-          val body = text.substring(i + 1, semi)
+          val body = source.substring(i + 1, semi)
           if body.startsWith("#") then {
             val (radix, digits) =
               if body.startsWith("#x") || body.startsWith("#X") then (16, body.substring(2))
@@ -250,45 +266,42 @@ private def expandReplacement(
               try Some(Integer.parseInt(digits, radix))
               catch case _: NumberFormatException => None
             cp match {
-              case None => Left(s"invalid character reference: &$body;")
+              case None => error = Some(s"invalid character reference: &$body;")
               case Some(value) =>
                 sb.append(value.toChar.toString)
-                loop(semi + 1, sb)
+                frame.index = semi + 1
             }
           } else {
             xmlEntities.get(body) match {
               case Some(replacement) =>
                 sb.append(replacement)
-                loop(semi + 1, sb)
+                frame.index = semi + 1
               case None =>
                 ctx.entities.get(body) match {
                   case None =>
-                    if ctx.strictEntityCheck then Left(s"undeclared entity: &$body;")
+                    if ctx.strictEntityCheck then error = Some(s"undeclared entity: &$body;")
                     else {
                       sb.append(s"&$body;")
-                      loop(semi + 1, sb)
+                      frame.index = semi + 1
                     }
                   case Some(info) =>
                     info.kind match {
                       case EntityKind.Unparsed =>
-                        Left(s"reference to unparsed entity: &$body;")
+                        error = Some(s"reference to unparsed entity: &$body;")
                       case EntityKind.External =>
-                        if inAttribute then Left(s"external entity in attribute: &$body;")
+                        if inAttribute then error = Some(s"external entity in attribute: &$body;")
                         else {
                           sb.append(s"&$body;")
-                          loop(semi + 1, sb)
+                          frame.index = semi + 1
                         }
                       case EntityKind.Internal =>
                         val value = info.value.getOrElse("")
                         if inAttribute && value.contains('<') then
-                          Left("< in entity replacement text used in attribute")
-                        else
-                          expandReplacement(value, ctx, inAttribute) match {
-                            case Left(err) => Left(err)
-                            case Right(expanded) =>
-                              sb.append(expanded)
-                              loop(semi + 1, sb)
-                          }
+                          error = Some("< in entity replacement text used in attribute")
+                        else {
+                          frame.index = semi + 1
+                          frames.append(new Frame(value, 0))
+                        }
                     }
                 }
             }
@@ -296,12 +309,17 @@ private def expandReplacement(
         }
       }
     }
+  }
 
-  loop(0, new StringBuilder)
+  error match {
+    case Some(message) => Left(message)
+    case None => Right(sb.result())
+  }
 }
 
 /** Detects a reference cycle among the declared internal entities, returning the first entity name
-  * on such a cycle.
+  * on such a cycle. Uses an explicit DFS frame stack with shared visited and active sets,
+  * preserving the recursive order of roots and references.
   */
 private def findEntityCycle(entities: Map[String, EntityInfo]): Option[String] = {
   def refsIn(value: String): List[String] = {
@@ -320,24 +338,50 @@ private def findEntityCycle(entities: Map[String, EntityInfo]): Option[String] =
     out.result()
   }
 
-  val visited = scala.collection.mutable.Set.empty[String]
-  val stack = scala.collection.mutable.Set.empty[String]
-
-  def hasCycle(name: String): Boolean =
-    if stack.contains(name) then true
-    else if visited.contains(name) then false
-    else {
-      visited += name
-      stack += name
-      val cyclic = entities.get(name).flatMap(_.value) match {
-        case Some(value) => refsIn(value).exists(hasCycle)
-        case None => false
-      }
-      stack -= name
-      cyclic
+  def refsOf(name: String): List[String] =
+    entities.get(name).flatMap(_.value) match {
+      case Some(value) => refsIn(value)
+      case None => Nil
     }
 
-  entities.keys.find(hasCycle)
+  final class Frame(val name: String, var refs: List[String])
+
+  val visited = scala.collection.mutable.Set.empty[String]
+  val active = scala.collection.mutable.Set.empty[String]
+  val keys = entities.keysIterator
+  var cycleRoot: Option[String] = None
+
+  while cycleRoot.isEmpty && keys.hasNext do {
+    val start = keys.next()
+    if !visited.contains(start) then {
+      val frames = new scala.collection.mutable.ArrayDeque[Frame]
+      visited += start
+      active += start
+      frames.append(new Frame(start, refsOf(start)))
+      var cyclic = false
+      while frames.nonEmpty && !cyclic do {
+        val frame = frames.last
+        frame.refs match {
+          case Nil =>
+            val _ = frames.removeLast()
+            active -= frame.name
+          case ref :: rest =>
+            frame.refs = rest
+            if active.contains(ref) then cyclic = true
+            else if !visited.contains(ref) then {
+              visited += ref
+              active += ref
+              frames.append(new Frame(ref, refsOf(ref)))
+            }
+        }
+      }
+      if cyclic then {
+        active.clear()
+        cycleRoot = Some(start)
+      }
+    }
+  }
+  cycleRoot
 }
 
 /** A quoted system literal: "..." or '...' with no embedded quote.
