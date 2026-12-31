@@ -332,7 +332,7 @@ The compile-time-generated extractor pulls path segments, query parameters, and 
 
 ### Stage 4: Rumil (Syntax)
 
-For `Json[A]` / `Coded[A]` parameters, the request body string is parsed via Rumil:
+For `Json[A]` / `Coded[A]` parameters, the request `Content-Type` is validated first (see Section 10.2), then the request body string is parsed via Rumil:
 
 ```
 String -> Result[ParseError, JsonValue]   (or XmlNode, TomlDocument, YamlDocument)
@@ -659,6 +659,8 @@ def createWorkspace(...): Endpoint[DomainError, Created[Workspace]] = {
 **Decision: JSON by default, opt-in multi-format via a declared `Header[Accept]`.**
 
 Implemented. A `Coded[A]` request body dispatches on `Content-Type` across JSON, XML, and YAML; response-side negotiation engages when a handler declares an `Accept` header parameter.
+
+Request bodies validate `Content-Type` before decoding. `Json[A]` accepts only `application/json`; `Coded[A]` accepts `application/json`, `application/xml`, and `application/yaml` and dispatches on the parsed media type; `Form[A]` accepts only `application/x-www-form-urlencoded`. The header is parsed with `MediaType.parse`, which trims the value and lowercases the type, subtype, and parameter names with `Locale.ROOT`; matching compares the parsed type and subtype against the declared media types and ignores parameters, so `Application/JSON` and `application/json; charset=utf-8` match `application/json`, while `text/plain; x=json`, `application/notjson`, and `application/xmlfoo` do not. A missing header or a parsed media type outside the declared list answers 415 `RequestError.UnsupportedMediaType`; malformed syntax answers 400 `RequestError.DecodeFailed` with a message naming `Content-Type`. An empty body answers 400 `RequestError.BodyMissing` before `Content-Type` validation. A missing `Coded[A]` `Content-Type` does not default to JSON.
 
 - **Default**: All endpoints encode responses as `application/json` via `Encoder[A, JsonValue]`
 - **Opt-in**: Endpoints that need multiple formats declare it via an `Accept` header parameter:
@@ -1150,9 +1152,10 @@ And both ecosystems have formatters for the reverse direction (`formatJson`, `fo
 ```
 Content-Type: application/json -> parseJson -> Decoder[JsonValue, A]
 Content-Type: application/xml  -> parseXml  -> Decoder[XmlNode, A]
-Content-Type: application/toml -> parseToml -> Decoder[TomlValue, A]
 Content-Type: application/yaml -> parseYaml -> Decoder[YamlValue, A]
 ```
+
+The header is parsed and matched case-insensitively on type and subtype with parameters ignored. A missing header or an unsupported media type answers 415; malformed syntax answers 400. A missing `Content-Type` does not default to JSON.
 
 At compile time, the macro verifies that `Decoder[JsonValue, A]` exists (JSON is always required as the baseline). If the user also provides `Decoder[XmlNode, A]`, `Decoder[YamlValue, A]`, etc., those formats are automatically supported. Since `Decoder.derived` uses the same macro for all formats, the user can derive multiple decoders with minimal boilerplate:
 
@@ -1165,7 +1168,7 @@ given Decoder[XmlNode, CreateWorkspaceCommand] = Decoder.derived   // opt-in XML
 given Decoder[YamlValue, CreateWorkspaceCommand] = Decoder.derived  // opt-in YAML support
 ```
 
-The `Json[A]` marker is retained as an alias for `Coded[A]` that restricts to JSON only (skips Content-Type dispatch). This preserves the zero-overhead path for JSON-only APIs.
+The `Json[A]` marker is a separate JSON-only marker that requires `application/json`; it is not an alias for `Coded[A]`. `Form[A]` requires `application/x-www-form-urlencoded`, answering 415 when the header is missing or names another media type and 400 when the syntax is malformed.
 
 For response encoding, the same principle applies: `Encoder[A, JsonValue]` is the baseline. If `Encoder[A, XmlNode]` exists and the client sends `Accept: application/xml`, the framework dispatches accordingly. Rumil's `formatJson`/`formatXml` handle serialization to strings.
 

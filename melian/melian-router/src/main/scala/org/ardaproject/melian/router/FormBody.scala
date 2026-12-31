@@ -4,7 +4,7 @@ import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 
 import org.ardaproject.eru.Eru
-import org.ardaproject.eru.http.Body
+import org.ardaproject.eru.http.{Body, Headers, MediaType}
 import org.ardaproject.melian.extraction.FormDecoder
 import org.ardaproject.melian.{FieldError, RequestError}
 import org.ardaproject.valar.{ValidationResult, Validator}
@@ -18,38 +18,45 @@ import org.ardaproject.valar.{ValidationResult, Validator}
   */
 object FormBody {
 
-  def decode[A](body: Body)(using
+  private val formMediaTypes: List[MediaType] =
+    List(MediaType("application", "x-www-form-urlencoded"))
+
+  def decode[A](headers: Headers, body: Body)(using
     formDecoder: FormDecoder[A],
     validator: Validator[A]
   ): Eru[RequestError, SaratiBridge.DecodeResult[A]] =
     if body.isEmpty then Eru.fail(RequestError.BodyMissing)
     else
-      CodedBody
-        .readText(body)
-        .mapError(e => RequestError.DecodeFailed(List(e.message)))
-        .flatMap { text =>
-          parseForm(text) match {
-            case Left(err) => Eru.fail(RequestError.DecodeFailed(List(err)))
-            case Right(form) =>
-              // Only decoders that declare the fields they consume participate in the unknown-key
-              // check; the empty default (hand-written decoders) must not flag every field.
-              val warnings =
-                if formDecoder.knownFields.isEmpty then Nil
-                else form.keySet.diff(formDecoder.knownFields).toList.sorted.map(k => s"unknown form field: $k")
-              formDecoder.decode(form) match {
-                case Left(fieldErrors) => Eru.fail(RequestError.ValidationFailed(fieldErrors))
-                case Right(value) =>
-                  validator.validate(value) match {
-                    case ValidationResult.Valid(v) => Eru.succeed(SaratiBridge.DecodeResult(v, warnings))
-                    case ValidationResult.Invalid(errs) =>
-                      Eru.fail(
-                        RequestError.ValidationFailed(
-                          errs.map(e => FieldError(e.fieldPath.mkString("."), e.message, e.code))
-                        )
-                      )
+      ContentTypeValidation
+        .require(headers, formMediaTypes)
+        .flatMap { _ =>
+          CodedBody
+            .readText(body)
+            .mapError(e => RequestError.DecodeFailed(List(e.message)))
+            .flatMap { text =>
+              parseForm(text) match {
+                case Left(err) => Eru.fail(RequestError.DecodeFailed(List(err)))
+                case Right(form) =>
+                  // Only decoders that declare the fields they consume participate in the unknown-key
+                  // check; the empty default (hand-written decoders) must not flag every field.
+                  val warnings =
+                    if formDecoder.knownFields.isEmpty then Nil
+                    else form.keySet.diff(formDecoder.knownFields).toList.sorted.map(k => s"unknown form field: $k")
+                  formDecoder.decode(form) match {
+                    case Left(fieldErrors) => Eru.fail(RequestError.ValidationFailed(fieldErrors))
+                    case Right(value) =>
+                      validator.validate(value) match {
+                        case ValidationResult.Valid(v) => Eru.succeed(SaratiBridge.DecodeResult(v, warnings))
+                        case ValidationResult.Invalid(errs) =>
+                          Eru.fail(
+                            RequestError.ValidationFailed(
+                              errs.map(e => FieldError(e.fieldPath.mkString("."), e.message, e.code))
+                            )
+                          )
+                      }
                   }
               }
-          }
+            }
         }
 
   private def parseForm(text: String): Either[String, Map[String, String]] = {

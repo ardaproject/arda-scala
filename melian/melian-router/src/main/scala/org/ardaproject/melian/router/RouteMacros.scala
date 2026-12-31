@@ -960,11 +960,8 @@ object RouteMacros {
       if $request.body.isEmpty then
         org.ardaproject.eru.Eru.fail(org.ardaproject.melian.RequestError.BodyMissing: ErrType)
       else
-        SaratiBridge
-          .validateContentType($request.headers)
-          .mapError { err =>
-            org.ardaproject.melian.RequestError.DecodeFailed(List(err.message)): ErrType
-          }
+        org.ardaproject.melian.router.ContentTypeValidation
+          .require($request.headers, List(org.ardaproject.eru.http.MediaType.applicationJson))
           .flatMap { _ =>
             SaratiBridge
               .decodeJsonBody[A]($request.body, ${ Expr(strict) })(using $jsonDec)
@@ -1053,7 +1050,7 @@ object RouteMacros {
     val validator =
       summonOrAbort[org.ardaproject.valar.Validator[A]](method, pathStr, "body", s"Validator[${Type.show[A]}]")
     '{
-      org.ardaproject.melian.router.FormBody.decode[A]($request.body)(using $formDecoder, $validator)
+      org.ardaproject.melian.router.FormBody.decode[A]($request.headers, $request.body)(using $formDecoder, $validator)
     }
   }
 

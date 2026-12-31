@@ -2,6 +2,7 @@ package org.ardaproject.melian.router
 
 import org.ardaproject.eru.Eru
 import org.ardaproject.eru.http.{Body, BodyDecoder, BodyEncoder, DecodeError, EncodeError, Headers, MediaType}
+import org.ardaproject.melian.RequestError
 import org.ardaproject.rumil.core.Result as RumilResult
 import org.ardaproject.rumil.parsers.json.parseJson
 import org.ardaproject.sarati.Result as SaratiResult
@@ -42,21 +43,24 @@ object SaratiBridge {
 
   // --- Content-Type validation ---
 
+  /** Validates that the request declares `application/json`, mapping the shared validator's 415/400
+    * outcomes to a [[DecodeError]]. Kept for source compatibility; body extraction uses
+    * [[ContentTypeValidation.require]] so 415 stays a [[RequestError.UnsupportedMediaType]].
+    */
   def validateContentType(headers: Headers): Eru[DecodeError, Unit] =
-    headers.contentTypeRaw match {
-      case None => Eru.succeed(())
-      case Some(ct) =>
-        MediaType.parse(ct) match {
-          case _ if ct.contains("json") => Eru.succeed(())
-          case _ =>
-            Eru.fail(
-              DecodeError(
-                s"Unsupported Content-Type: $ct. Expected application/json.",
-                None
-              )
-            )
-        }
-    }
+    ContentTypeValidation
+      .require(headers, List(MediaType.applicationJson))
+      .mapError {
+        case RequestError.UnsupportedMediaType(expected, None) =>
+          DecodeError(s"Unsupported Content-Type: missing. Expected ${expected.mkString(", ")}.", None)
+        case RequestError.UnsupportedMediaType(expected, Some(actual)) =>
+          DecodeError(s"Unsupported Content-Type: $actual. Expected ${expected.mkString(", ")}.", None)
+        case RequestError.DecodeFailed(errors) =>
+          DecodeError(errors.headOption.getOrElse("Invalid Content-Type header"), None)
+        case other =>
+          DecodeError(other.toString, None)
+      }
+      .map(_ => ())
 
   // --- Richer decode preserving warnings (Girdle pipeline) ---
 
