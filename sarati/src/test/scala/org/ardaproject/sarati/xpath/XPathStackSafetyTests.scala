@@ -71,6 +71,16 @@ class XPathStackSafetyTests extends FunSuite {
     expr
   }
 
+  private def negAround(levels: Int, inner: XPathExpr): XPathExpr = {
+    var expr: XPathExpr = inner
+    var i = 0
+    while i < levels do {
+      expr = XPathExpr.Negation(expr)
+      i += 1
+    }
+    expr
+  }
+
   private def mixedBinaryChain(levels: Int): XPathExpr = {
     var expr: XPathExpr = XPathExpr.Number(1.0)
     var i = 0
@@ -174,6 +184,53 @@ class XPathStackSafetyTests extends FunSuite {
         assertEquals(ns.head.order, 1)
       case Left(_) => fail("expected a node-set result, got an error")
       case Right(_) => fail("expected a node-set result")
+    }
+  }
+
+  test("deep step predicate evaluates at 50,000 depth") {
+    val wrapped = wrapDocument(simpleDoc())
+    val predicate = XPathExpr.Comparison(negChain(depth), XPathExpr.Number(7.0), BinaryOp.Eq)
+    val step = Step(Axis.Self, NodeTest.Node, List(predicate))
+    val expr = XPathExpr.Path(isAbsolute = false, List(step))
+    XPathEval.eval(expr, Context(wrapped.root, 1, 1)) match {
+      case Right(XPathValue.NodeSet(ns)) =>
+        assertEquals(ns.map(_.order), List(1))
+      case Left(_) => fail("expected a node-set result, got an error")
+      case Right(_) => fail("expected a node-set result")
+    }
+  }
+
+  test("deep invalid union operands propagate an error at 50,000 depth") {
+    val inner = XPathExpr.Union(XPathExpr.Number(1.0), XPathExpr.Number(2.0))
+    val expr = negAround(depth - 1, inner)
+    XPathEval.eval(expr, simpleDoc()) match {
+      case Left(XPathError.Invalid(_)) => ()
+      case Left(_) => fail("expected Invalid, got another error")
+      case Right(_) => fail("expected Invalid, got a value")
+    }
+  }
+
+  test("deep invalid filter primary propagates an error at 50,000 depth") {
+    val inner = XPathExpr.Filter(XPathExpr.Number(1.0), List(XPathExpr.Number(1.0)), List.empty)
+    val expr = negAround(depth - 1, inner)
+    XPathEval.eval(expr, simpleDoc()) match {
+      case Left(XPathError.Invalid(_)) => ()
+      case Left(_) => fail("expected Invalid, got another error")
+      case Right(_) => fail("expected Invalid, got a value")
+    }
+  }
+
+  test("deep invalid function arity propagates an error at 50,000 depth") {
+    var expr: XPathExpr = XPathExpr.FunctionCall("count", List.empty)
+    var i = 1
+    while i < depth do {
+      expr = XPathExpr.FunctionCall("number", List(expr))
+      i += 1
+    }
+    XPathEval.eval(expr, simpleDoc()) match {
+      case Left(XPathError.Invalid(_)) => ()
+      case Left(_) => fail("expected Invalid, got another error")
+      case Right(_) => fail("expected Invalid, got a value")
     }
   }
 }

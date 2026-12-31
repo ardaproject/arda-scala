@@ -42,6 +42,14 @@ class ChainlVsPrattStackSafety extends FunSuite {
       List(Operator.InfixRight(char('+'), 10, (a: Int, b: Int) => a + b))
     )
 
+  private lazy val prattParens: Parser[ParseError, Int] = {
+    lazy val atom: Parser[ParseError, Int] =
+      digit.map(_.toString.toInt) | (char('(') *> defer(expr) <* char(')'))
+    lazy val expr: Parser[ParseError, Int] =
+      pratt(defer(atom), List(Operator.InfixLeft(char('+'), 10, (a: Int, b: Int) => a + b)))
+    expr
+  }
+
   test("pratt handles 100_000 left-associative operators without overflow") {
     val result = tryParse(prattExpr, 100_000)
     assert(result.isRight, s"expected success, got $result")
@@ -55,5 +63,28 @@ class ChainlVsPrattStackSafety extends FunSuite {
   test("pratt handles 100_000 right-associative operators without overflow") {
     val result = tryParse(prattRightAssoc, 100_000)
     assert(result.isRight, s"expected success, got $result")
+  }
+
+  test("pratt handles a 50,000-deep parenthesized atom chain without overflow") {
+    val depth = 50_000
+    val sb = new StringBuilder(depth * 2 + 1)
+    var i = 0
+    while i < depth do {
+      sb.append('(')
+      i += 1
+    }
+    sb.append('1')
+    i = 0
+    while i < depth do {
+      sb.append(')')
+      i += 1
+    }
+    val input = sb.toString
+    run(prattParens, input) match {
+      case Result.Success(value, consumed) =>
+        assertEquals(value, 1)
+        assertEquals(consumed, input.length)
+      case other => fail(s"expected success, got ${other.getClass.getSimpleName}")
+    }
   }
 }

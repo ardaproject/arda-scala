@@ -881,8 +881,29 @@ object TrampolineOpt {
           key.asInstanceOf[MemoKey[E, Mid]] // scalafix:ok DisableSyntax.asInstanceOf
         evalMemo(innerMemo, keyMemo, enableLR, cont, consumed, state)
 
-      case other =>
-        EvalState.Apply(interpretI(other, state), cont, consumed)
+      case Parser.Succeed(_) =>
+        EvalState.Apply(interpretI(parser, state), cont, consumed)
+
+      case Parser.Fail(_) =>
+        EvalState.Apply(interpretI(parser, state), cont, consumed)
+
+      case Parser.FailWith(_) =>
+        EvalState.Apply(interpretI(parser, state), cont, consumed)
+
+      case Parser.GetOffset() =>
+        EvalState.Apply(interpretI(parser, state), cont, consumed)
+
+      case Parser.Satisfy(_, _) =>
+        EvalState.Apply(interpretI(parser, state), cont, consumed)
+
+      case Parser.StringMatch(_) =>
+        EvalState.Apply(interpretI(parser, state), cont, consumed)
+
+      case Parser.StringChoice(_, _) =>
+        EvalState.Apply(interpretI(parser, state), cont, consumed)
+
+      case Parser.Eof() =>
+        EvalState.Apply(interpretI(parser, state), cont, consumed)
     }
 
   /** ApplySuccess phase: value + valueConsumed fast-path, no `Result.Success` wrapping. Returns the
