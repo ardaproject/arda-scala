@@ -35,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StackOverflowError` under `-Xss1m`.
 - **XPath printer** — `printXPath` now traverses the expression AST iteratively with an explicit
   heap worklist, so deep expressions no longer overflow the JVM stack. Output is unchanged.
+- **TOML table freeze** — `parseToml` now freezes nested tables with an explicit heap stack, so deep
+  table headers parse without `StackOverflowError`. Table shape and array flags are unchanged.
+- **XML DTD entity helpers** — `parseXml` now detects entity cycles and expands replacement text with
+  explicit heap worklists, so deep internal entity chains parse without `StackOverflowError`. Cycle,
+  strictness, external/unparsed entity, and attribute rules are unchanged; expanded output remains
+  uncapped.
 
 ## [1.0.0-alpha] - 2026-09
 

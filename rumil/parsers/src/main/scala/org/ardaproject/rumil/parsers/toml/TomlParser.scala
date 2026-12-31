@@ -18,6 +18,12 @@ import org.ardaproject.sarati.ast.toml.*
   *   - Comments
   *   - Full datetime support (RFC 3339)
   *
+  * The table freeze is iterative and heap-bounded in table nesting depth: host stack use is
+  * constant in the depth of the subtable tree. Memory for the immutable [[TomlDocument]] remains
+  * proportional to the input and the resulting table structure. A single dotted header at depth d
+  * has O(d) input length, while d cumulative headers `[a]`, `[a.a]`, ... have inherently O(d^2)
+  * input length.
+  *
   * @param input
   *   TOML text
   * @return
@@ -411,11 +417,44 @@ private final class TableBuilder(val isArrayTable: Boolean) {
   val subtables: scala.collection.mutable.LinkedHashMap[scala.Predef.String, List[TableBuilder]] =
     scala.collection.mutable.LinkedHashMap.empty[scala.Predef.String, List[TableBuilder]]
 
-  def toTable: TomlTable = (
-    isArrayTable = isArrayTable,
-    pairs = pairs.toMap,
-    subtables = subtables.view.mapValues(_.map(_.toTable)).toMap
-  )
+  /** Freezes this builder tree into immutable [[TomlTable]] values. Collects builders
+    * parent-before-child with an explicit heap stack, then converts them bottom-up, so host stack
+    * use is constant in table nesting depth.
+    */
+  def toTable: TomlTable = {
+    val order = scala.collection.mutable.ArrayBuffer.empty[TableBuilder]
+    val stack = new scala.collection.mutable.ArrayDeque[TableBuilder]
+    stack.append(this)
+    while stack.nonEmpty do {
+      val current = stack.removeLast()
+      order += current
+      val lists = current.subtables.valuesIterator
+      while lists.hasNext do {
+        val builders = lists.next()
+        val it = builders.iterator
+        while it.hasNext do stack.append(it.next())
+      }
+    }
+
+    val frozen = new java.util.IdentityHashMap[TableBuilder, TomlTable]()
+    var i = order.length - 1
+    while i >= 0 do {
+      val current = order(i)
+      val convertedSubtables = current.subtables.view.mapValues { builders =>
+        builders.map(builder => frozen.get(builder).nn)
+      }.toMap
+      frozen.put(
+        current,
+        (
+          isArrayTable = current.isArrayTable,
+          pairs = current.pairs.toMap,
+          subtables = convertedSubtables
+        )
+      )
+      i -= 1
+    }
+    frozen.get(this).nn
+  }
 }
 
 /** Validates header paths (TOML 1.0: a table may be defined exactly once; array-of-tables and table

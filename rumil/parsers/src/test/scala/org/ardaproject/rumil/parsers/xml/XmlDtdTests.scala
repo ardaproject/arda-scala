@@ -73,6 +73,24 @@ class XmlDtdTests extends FunSuite {
     assert(result.isFailure, s"expected failure, got $result")
   }
 
+  test("invalid character reference in replacement text rejected") {
+    val xml = "<!DOCTYPE r [<!ENTITY e \"&#999999999999999;\">]><r>&e;</r>"
+    val result = parseXml(xml)
+    assert(result.isFailure, s"expected failure, got $result")
+  }
+
+  test("undeclared entity in replacement text rejected") {
+    val xml = "<!DOCTYPE r [<!ENTITY e \"&missing;\">]><r>&e;</r>"
+    val result = parseXml(xml)
+    assert(result.isFailure, s"expected failure, got $result")
+  }
+
+  test("indirect unparsed entity ref rejected") {
+    val xml = "<!DOCTYPE r [<!ENTITY a \"&b;\"><!ENTITY b SYSTEM \"e\" NDATA n>]><r>&a;</r>"
+    val result = parseXml(xml)
+    assert(result.isFailure, s"expected failure, got $result")
+  }
+
   test("character reference in entity value is expanded") {
     val xml = "<!DOCTYPE r [<!ENTITY e \"&#65;BC\">]><r>&e;</r>"
     val result = parseXml(xml)
