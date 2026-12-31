@@ -207,11 +207,35 @@ final class H2ServerConnection private (
     writeFrameWithContext(H2FrameCodec.settingsAckFrame(), "Failed to send SETTINGS ACK")
   }
 
+  /** Reject non-GOAWAY writes after a connection-error GOAWAY. Reads the connection error-close Ref
+    * without taking the write lock or a body lock.
+    */
+  private def rejectWriteAfterErrorClose(): Eru[H2Error, Unit] =
+    connection.isConnectionErrorClose.flatMap { closed =>
+      if closed then
+        Eru.fail(H2Error.ConnectionError(H2ErrorCode.ProtocolError, Some("connection closed after error GOAWAY")))
+      else Eru.unit
+    }
+
+  /** Acquire the connection write lock and check the error-close gate before running the write. The
+    * check runs under the lock, so a writer that passed an earlier higher-level check cannot write
+    * after acquiring the lock post-GOAWAY. `errorGoaway` exempts only the error GOAWAY frame being
+    * sent by the error path.
+    */
+  private def withWriteLockGated(errorGoaway: Boolean)(effect: => Eru[H2Error, Unit]): Eru[H2Error, Unit] =
+    withWriteLock((if errorGoaway then Eru.unit else rejectWriteAfterErrorClose()).flatMap(_ => effect))
+
   /** Write an encoded frame while holding the connection write lock. Never call this while waiting
     * for flow-control credit, pulling chunks, or sleeping.
     */
   private def writeFrameWithContext(frame: H2ParsedFrame, context: String): Eru[H2Error, Unit] =
-    withWriteLock(writeBufferWithDeadline(H2FrameCodec.encode(frame), context))
+    withWriteLockGated(errorGoaway = false)(writeBufferWithDeadline(H2FrameCodec.encode(frame), context))
+
+  /** Write the connection-error GOAWAY frame while holding the connection write lock. Only the
+    * error-GOAWAY paths call this; all other writes run through the error-close gate.
+    */
+  private def writeErrorGoawayFrame(frame: GoAwayFrame, context: String): Eru[H2Error, Unit] =
+    withWriteLockGated(errorGoaway = true)(writeBufferWithDeadline(H2FrameCodec.encode(frame), context))
 
   /** Write all remaining bytes from `buffer`. With a configured response write timeout, each
     * blocking write call is bounded; a write that consumes bytes resets the deadline for the next
@@ -370,9 +394,15 @@ final class H2ServerConnection private (
     * receives the frame before the connection closes.
     */
   private def sendGoaway(errorCode: H2ErrorCode): Eru[H2Error, Unit] = {
-    connection.initiateGoaway().flatMap { lastStreamId =>
+    val initiate =
+      if errorCode == H2ErrorCode.NoError then connection.initiateGoaway()
+      else connection.initiateErrorGoaway()
+    initiate.flatMap { lastStreamId =>
       val goawayFrame = H2FrameCodec.goAwayFrame(lastStreamId, errorCode, Array.emptyByteArray)
-      writeFrameWithContext(goawayFrame, "Failed to send GOAWAY").flatMap { _ =>
+      val writeGoaway =
+        if errorCode == H2ErrorCode.NoError then writeFrameWithContext(goawayFrame, "Failed to send GOAWAY")
+        else writeErrorGoawayFrame(goawayFrame, "Failed to send GOAWAY")
+      writeGoaway.flatMap { _ =>
         Eru.effect {
           channel match {
             case socketChannel: java.nio.channels.SocketChannel =>
@@ -477,7 +507,7 @@ final class H2ServerConnection private (
     * 6.10).
     */
   private def writeFrames(frames: List[H2ParsedFrame]): Eru[H2Error, Unit] =
-    withWriteLock(
+    withWriteLockGated(errorGoaway = false)(
       Eru
         .foreach(frames)(frame => writeBufferWithDeadline(H2FrameCodec.encode(frame), "Failed to write frames"))
         .map(_ => ())
@@ -1658,9 +1688,9 @@ final class H2ServerConnection private (
 
   /** Send GOAWAY and return a connection error. */
   private def sendGoawayAndFail(errorCode: H2ErrorCode, message: String): Eru[H2Error, Nothing] = {
-    connection.initiateGoaway().flatMap { lastStreamId =>
+    connection.initiateErrorGoaway().flatMap { lastStreamId =>
       val goawayFrame = H2FrameCodec.goAwayFrame(lastStreamId, errorCode, message.getBytes("UTF-8"))
-      writeFrame(goawayFrame).flatMap { _ =>
+      writeErrorGoawayFrame(goawayFrame, "Failed to send GOAWAY").flatMap { _ =>
         Eru.fail(H2Error.ConnectionError(errorCode, Some(message)))
       }
     }
@@ -2313,9 +2343,13 @@ final class H2ServerConnection private (
 
   /** Send GOAWAY and close the connection. */
   def shutdown(errorCode: H2ErrorCode = H2ErrorCode.NoError, debugData: String = ""): Eru[H2Error, Unit] = {
-    connection.initiateGoaway().flatMap { lastStreamId =>
+    val initiate =
+      if errorCode == H2ErrorCode.NoError then connection.initiateGoaway()
+      else connection.initiateErrorGoaway()
+    initiate.flatMap { lastStreamId =>
       val goawayFrame = H2FrameCodec.goAwayFrame(lastStreamId, errorCode, debugData.getBytes("UTF-8"))
-      writeFrame(goawayFrame)
+      if errorCode == H2ErrorCode.NoError then writeFrame(goawayFrame)
+      else writeErrorGoawayFrame(goawayFrame, "Failed to send GOAWAY")
     }
   }
 }
