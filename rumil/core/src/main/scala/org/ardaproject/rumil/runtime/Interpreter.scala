@@ -1544,8 +1544,9 @@ private def interpretChoiceI[E, Elem, A](
   * `getOp`.
   *
   * Encapsulated mutation (`var` accumulators) matches the `interpretManyI` precedent and is
-  * invisible outside this function. Not stack-safe for unbounded operator chains — this is the
-  * direct-recursion spike; Phase 5 lifts the loop into the trampoline.
+  * invisible outside this function. Not stack-safe for unbounded operator chains; `run` uses the
+  * `TrampolineOpt` Pratt frames (`PrattLoop`/`PrattCombine`, with the null-`opTable` `getOp`
+  * slow-path caveat), while this recursive helper is the `runRecursive`/`interpret` path.
   *
   * @param nud
   *   Null-denotation parser: atoms, prefix operators, parenthesized sub-expressions

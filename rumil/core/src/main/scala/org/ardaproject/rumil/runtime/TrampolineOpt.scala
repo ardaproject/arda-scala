@@ -13,12 +13,12 @@ import org.ardaproject.rumil.core.*
   * - @tailrec loop: no stack growth, no mutable vars
   *
   * Entry point [[run]] is stack-safe for the parser shapes dispatched through continuation frames in
-  * `stepEval`: sequential `~`/`flatMap`, `map`, `zip`, `Or`/`Choice`, `Defer`, `Capture`,
-  * `LookAhead`, `NotFollowedBy`, `Named`, `Expect`, `Optional`, `RecoverWith`, `Attempt`,
-  * `Many`/`Many1`/`SkipMany` (general inner parser), `FirstCharChoice`, `Trace`, `Debug`,
-  * `InternedGreen`, `Memo`, and `Pratt` (`nud` nesting and the compiled `opTable` path). The probe
-  * ladder passed 50k-1M depth at `-Xss1m` under `-Xmx2g` with no stack ceiling on the tested fixed
-  * entry points.
+  * `stepEval`: sequential `~`/`flatMap`, `map`, `zip`, `SkipLeft`/`SkipRight` (fused skip sequencing,
+  * `*>`/`<*`), `Or`/`Choice`, `Defer`, `Capture`, `LookAhead`, `NotFollowedBy`, `Named`, `Expect`,
+  * `Optional`, `RecoverWith`, `Attempt`, `Many`/`Many1`/`SkipMany` (general inner parser),
+  * `FirstCharChoice`, `Trace`, `Debug`, `InternedGreen`, `Memo`, and `Pratt` (`nud` nesting and the
+  * compiled `opTable` path). The probe ladder passed 50k-1M depth at `-Xss1m` under `-Xmx2g` with
+  * no stack ceiling on the tested fixed entry points.
   *
   * Two host-recursion paths remain reachable from [[run]]: leaf terminal parsers (`Succeed`, `Fail`,
   * `FailWith`, `GetOffset`, `Satisfy`, `StringMatch`, `StringChoice`, `Eof`) are evaluated by
