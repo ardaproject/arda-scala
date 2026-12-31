@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets
 import scala.annotation.tailrec
 import scala.deriving.Mirror
 
+import org.ardaproject.sarati.codec.Eval
 import org.ardaproject.sarati.internal.{ByteOps, Varint, ZigZag}
 
 object Sarati {
@@ -35,12 +36,29 @@ enum SaratiError(val message: String) extends Exception(message) {
   *
   * Instances for primitives, `Option`, `List`, and `IArray[Byte]` are in [[SaratiCodec]]; case
   * class and enum instances derive at compile time via `SaratiCodec.derived` (no runtime
-  * reflection).
+  * reflection). Derived product and sum codecs and the built-in `Option` and `List` codecs suspend
+  * recursive encode and decode steps on the [[Eval]] trampoline, so recursion depth on those codecs
+  * is bounded by heap rather than the JVM call stack. Leaf codecs and user-defined `SaratiCodec`
+  * implementations are invoked as leaves; a custom composite implementation that recurses through
+  * child codecs on the host stack is responsible for its own stack safety.
   */
 trait SaratiCodec[A] {
   def encodeToArray(a: A): Array[Byte]
   final def encode(a: A): IArray[Byte] = IArray.unsafeFromArray(encodeToArray(a))
   def decode(bytes: IArray[Byte], offset: Int = 0): Either[SaratiError, (A, Int)]
+
+  /** Encodes `a` as an [[Eval]] program. Leaf codecs keep the default `Eval.now(encodeToArray(a))`;
+    * derived and composite codecs override it with deferred programs, and [[encodeToArray]] runs
+    * the program.
+    */
+  def encodeEval(a: A): Eval[Array[Byte]] = Eval.now(encodeToArray(a))
+
+  /** Decodes one value as an [[Eval]] program. Leaf codecs keep the default
+    * `Eval.now(decode(bytes, offset))`; derived and composite codecs override it with deferred
+    * programs, and [[decode]] runs the program.
+    */
+  def decodeEval(bytes: IArray[Byte], offset: Int): Eval[Either[SaratiError, (A, Int)]] =
+    Eval.now(decode(bytes, offset))
 }
 
 /** Primitive and collection codecs, plus compile-time derivation.
@@ -175,54 +193,124 @@ object SaratiCodec {
 
   given optionCodec[A](using inner: SaratiCodec[A]): SaratiCodec[Option[A]] =
     new SaratiCodec[Option[A]] {
-      def encodeToArray(a: Option[A]): Array[Byte] = a match {
-        case None => Array(0x00.toByte)
-        case Some(v) => ByteOps.concatArrays(List(Array(0x01.toByte), inner.encodeToArray(v)))
-      }
+      def encodeToArray(a: Option[A]): Array[Byte] = encodeEval(a).run()
+      override def encodeEval(a: Option[A]): Eval[Array[Byte]] =
+        Eval.defer {
+          a match {
+            case None => Eval.now(Array(0x00.toByte))
+            case Some(v) =>
+              inner.encodeEval(v).map { bytes =>
+                ByteOps.concatArrays(List(Array(0x01.toByte), bytes))
+              }
+          }
+        }
       def decode(bytes: IArray[Byte], offset: Int): Either[SaratiError, (Option[A], Int)] =
-        (offset < bytes.length) match {
-          case false => Left(SaratiError.Eof(offset))
-          case true =>
-            bytes(offset) match {
-              case 0x00 => Right((None, 1))
-              case 0x01 =>
-                inner.decode(bytes, offset + 1) match {
-                  case Left(err) => Left(err)
-                  case Right((v, consumed)) => Right((Some(v), 1 + consumed))
-                }
-              case tag => Left(SaratiError.ParseError(s"Invalid option tag: $tag"))
-            }
+        decodeEval(bytes, offset).run()
+      override def decodeEval(
+        bytes: IArray[Byte],
+        offset: Int
+      ): Eval[Either[SaratiError, (Option[A], Int)]] =
+        Eval.defer {
+          (offset < bytes.length) match {
+            case false => Eval.now(Left(SaratiError.Eof(offset)))
+            case true =>
+              bytes(offset) match {
+                case 0x00 => Eval.now(Right((None, 1)))
+                case 0x01 =>
+                  inner.decodeEval(bytes, offset + 1).map {
+                    case Left(err) => Left(err)
+                    case Right((v, consumed)) => Right((Some(v), 1 + consumed))
+                  }
+                case tag => Eval.now(Left(SaratiError.ParseError(s"Invalid option tag: $tag")))
+              }
+          }
         }
     }
 
   given listCodec[A](using inner: SaratiCodec[A]): SaratiCodec[List[A]] =
     new SaratiCodec[List[A]] {
-      def encodeToArray(a: List[A]): Array[Byte] = {
-        val countBytes: Array[Byte] = Varint.encodeToArray(a.length.toLong)
-        val elemChunks: List[Array[Byte]] = a.map(inner.encodeToArray)
-        ByteOps.concatArrays(countBytes :: elemChunks)
-      }
+      def encodeToArray(a: List[A]): Array[Byte] = encodeEval(a).run()
+      override def encodeEval(a: List[A]): Eval[Array[Byte]] =
+        Eval.defer {
+          val countBytes: Array[Byte] = Varint.encodeToArray(a.length.toLong)
+
+          @tailrec
+          def strict(
+            remaining: List[A],
+            acc: List[Array[Byte]]
+          ): Either[(List[A], Eval[Array[Byte]], List[Array[Byte]]), List[Array[Byte]]] =
+            remaining match {
+              case Nil => Right(acc.reverse)
+              case head :: tail =>
+                inner.encodeEval(head) match {
+                  case Eval.Done(bytes) => strict(tail, bytes :: acc)
+                  case deferred => Left((tail, deferred, acc))
+                }
+            }
+
+          def loop(remaining: List[A], acc: List[Array[Byte]]): Eval[List[Array[Byte]]] =
+            strict(remaining, acc) match {
+              case Right(chunks) => Eval.now(chunks)
+              case Left((rest, deferred, acc0)) =>
+                deferred.flatMap(bytes => loop(rest, bytes :: acc0))
+            }
+
+          loop(a, Nil).map(chunks => ByteOps.concatArrays(countBytes :: chunks))
+        }
       def decode(bytes: IArray[Byte], offset: Int): Either[SaratiError, (List[A], Int)] =
-        Varint.decode(bytes, offset) match {
-          case Left(err) => Left(err)
-          case Right((count, countConsumed)) =>
-            @tailrec
-            def loop(
-              remaining: Int,
-              currentOffset: Int,
-              totalConsumed: Int,
-              acc: List[A]
-            ): Either[SaratiError, (List[A], Int)] =
-              (remaining <= 0) match {
-                case true => Right((acc.reverse, totalConsumed))
-                case false =>
-                  inner.decode(bytes, currentOffset) match {
-                    case Left(err) => Left(err)
-                    case Right((v, consumed)) =>
-                      loop(remaining - 1, currentOffset + consumed, totalConsumed + consumed, v :: acc)
-                  }
-              }
-            loop(count.toInt, offset + countConsumed, countConsumed, Nil)
+        decodeEval(bytes, offset).run()
+      override def decodeEval(
+        bytes: IArray[Byte],
+        offset: Int
+      ): Eval[Either[SaratiError, (List[A], Int)]] =
+        Eval.defer {
+          Varint.decode(bytes, offset) match {
+            case Left(err) => Eval.now(Left(err))
+            case Right((count, countConsumed)) =>
+              @tailrec
+              def strict(
+                remaining: Int,
+                currentOffset: Int,
+                totalConsumed: Int,
+                acc: List[A]
+              ): Either[
+                (Int, Int, Int, List[A], Eval[Either[SaratiError, (A, Int)]]),
+                Either[SaratiError, (List[A], Int)]
+              ] =
+                (remaining <= 0) match {
+                  case true => Right(Right((acc.reverse, totalConsumed)))
+                  case false =>
+                    inner.decodeEval(bytes, currentOffset) match {
+                      case Eval.Done(Left(err)) => Right(Left(err))
+                      case Eval.Done(Right((v, consumed))) =>
+                        strict(
+                          remaining - 1,
+                          currentOffset + consumed,
+                          totalConsumed + consumed,
+                          v :: acc
+                        )
+                      case deferred => Left((remaining, currentOffset, totalConsumed, acc, deferred))
+                    }
+                }
+
+              def loop(
+                remaining: Int,
+                currentOffset: Int,
+                totalConsumed: Int,
+                acc: List[A]
+              ): Eval[Either[SaratiError, (List[A], Int)]] =
+                strict(remaining, currentOffset, totalConsumed, acc) match {
+                  case Right(result) => Eval.now(result)
+                  case Left((rem, off, total, acc0, deferred)) =>
+                    deferred.flatMap {
+                      case Left(err) => Eval.now(Left(err))
+                      case Right((v, consumed)) =>
+                        loop(rem - 1, off + consumed, total + consumed, v :: acc0)
+                    }
+                }
+
+              loop(count.toInt, offset + countConsumed, countConsumed, Nil)
+          }
         }
     }
 

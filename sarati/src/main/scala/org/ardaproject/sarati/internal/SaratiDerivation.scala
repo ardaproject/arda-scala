@@ -3,6 +3,7 @@ package org.ardaproject.sarati.internal
 import scala.deriving.Mirror
 import scala.quoted.{Expr, Quotes, Type}
 
+import org.ardaproject.sarati.codec.Eval
 import org.ardaproject.sarati.{SaratiCodec, SaratiError}
 
 private[sarati] case class MissingCodec(
@@ -120,14 +121,14 @@ private[sarati] object SaratiDerivation {
     aExpr: Expr[T],
     labels: List[String],
     index: Int
-  )(using q: Quotes): List[Expr[Array[Byte]]] =
+  )(using q: Quotes): List[Expr[Eval[Array[Byte]]]] =
     Type.of[E] match {
       case '[EmptyTuple] => Nil
       case '[h *: t] =>
         val codec = Expr.summon[SaratiCodec[h]].get
         val label = labels.head
         val fieldAccess = generateFieldAccess[T, h](aExpr, label, index)
-        val encodeExpr: Expr[Array[Byte]] = '{ $codec.encodeToArray($fieldAccess) }
+        val encodeExpr: Expr[Eval[Array[Byte]]] = '{ $codec.encodeEval($fieldAccess) }
         encodeExpr :: generateProductEncode[T, t](aExpr, labels.tail, index + 1)
     }
 
@@ -135,28 +136,30 @@ private[sarati] object SaratiDerivation {
     bytesExpr: Expr[IArray[Byte]],
     offsetExpr: Expr[Int],
     totalConsumedExpr: Expr[Int]
-  )(using q: Quotes): Expr[Either[SaratiError, (Tuple, Int)]] =
+  )(using q: Quotes): Expr[Eval[Either[SaratiError, (Tuple, Int)]]] =
     Type.of[E] match {
       case '[EmptyTuple] =>
-        '{ Right((EmptyTuple, $totalConsumedExpr)) }
+        '{ Eval.now(Right((EmptyTuple, $totalConsumedExpr))) }
       case '[h *: t] =>
         val codec = Expr.summon[SaratiCodec[h]].get
         '{
-          $codec.decode($bytesExpr, $offsetExpr) match {
-            case Left(err) => Left(err)
-            case Right((value, consumed)) =>
-              ${
-                generateProductDecode[t](
-                  bytesExpr,
-                  '{ $offsetExpr + consumed },
-                  '{ $totalConsumedExpr + consumed }
-                )
-              } match {
-                case Left(err) => Left(err)
-                case Right((restTuple, totalConsumed)) =>
-                  Right((value *: restTuple, totalConsumed))
-              }
-          }
+          $codec
+            .decodeEval($bytesExpr, $offsetExpr)
+            .flatMap {
+              case Left(err) => Eval.now(Left(err))
+              case Right((value, consumed)) =>
+                ${
+                  generateProductDecode[t](
+                    bytesExpr,
+                    '{ $offsetExpr + consumed },
+                    '{ $totalConsumedExpr + consumed }
+                  )
+                }.map {
+                  case Left(err) => Left(err)
+                  case Right((restTuple, totalConsumed)) =>
+                    Right((value *: restTuple, totalConsumed))
+                }
+            }
         }
     }
 
@@ -168,20 +171,30 @@ private[sarati] object SaratiDerivation {
 
     '{
       new SaratiCodec[T] {
-        def encodeToArray(a: T): Array[Byte] = {
-          val chunks: List[Array[Byte]] = ${
-            Expr.ofList(generateProductEncode[T, Elems]('a, labels, 0))
+        def encodeToArray(a: T): Array[Byte] = encodeEval(a).run()
+
+        override def encodeEval(a: T): Eval[Array[Byte]] =
+          Eval.defer {
+            Eval
+              .sequence(${ Expr.ofList(generateProductEncode[T, Elems]('a, labels, 0)) })
+              .map((chunks: List[Array[Byte]]) => ByteOps.concatArrays(chunks))
           }
-          ByteOps.concatArrays(chunks)
-        }
 
         def decode(bytes: IArray[Byte], offset: Int): Either[SaratiError, (T, Int)] =
-          ${
-            generateProductDecode[Elems]('bytes, 'offset, '{ 0 })
-          } match {
-            case Left(err) => Left(err)
-            case Right((tuple, consumed)) =>
-              Right(($m.fromProduct(tuple), consumed))
+          decodeEval(bytes, offset).run()
+
+        override def decodeEval(
+          bytes: IArray[Byte],
+          offset: Int
+        ): Eval[Either[SaratiError, (T, Int)]] =
+          Eval.defer {
+            ${ generateProductDecode[Elems]('bytes, 'offset, '{ 0 }) }.map { decoded =>
+              decoded match {
+                case Left(err) => Left(err)
+                case Right((tuple, consumed)) =>
+                  Right(($m.fromProduct(tuple), consumed))
+              }
+            }
           }
       }
     }
@@ -193,17 +206,17 @@ private[sarati] object SaratiDerivation {
     valueExpr: Expr[T],
     ordinalExpr: Expr[Int],
     idx: Int
-  )(using q: Quotes): Expr[Array[Byte]] =
+  )(using q: Quotes): Expr[Eval[Array[Byte]]] =
     Type.of[E] match {
       case '[EmptyTuple] =>
-        '{ Array.empty[Byte] }
+        '{ Eval.now(Array.empty[Byte]) }
       case '[h *: t] =>
         val codec = Expr.summon[SaratiCodec[h]].get
         val idxExpr = Expr(idx)
         '{
           ($ordinalExpr == $idxExpr) match {
             case true =>
-              $codec.encodeToArray(
+              $codec.encodeEval(
                 $valueExpr.asInstanceOf[h] // scalafix:ok DisableSyntax.asInstanceOf
               )
             case false => ${ generateSumEncode[T, t](valueExpr, ordinalExpr, idx + 1) }
@@ -217,17 +230,17 @@ private[sarati] object SaratiDerivation {
     ordinalConsumedExpr: Expr[Int],
     ordinalExpr: Expr[Int],
     idx: Int
-  )(using q: Quotes): Expr[Either[SaratiError, (T, Int)]] =
+  )(using q: Quotes): Expr[Eval[Either[SaratiError, (T, Int)]]] =
     Type.of[E] match {
       case '[EmptyTuple] =>
-        '{ Left(SaratiError.ParseError(s"Invalid ordinal: ${$ordinalExpr}")) }
+        '{ Eval.now(Left(SaratiError.ParseError(s"Invalid ordinal: ${$ordinalExpr}"))) }
       case '[h *: t] =>
         val codec = Expr.summon[SaratiCodec[h]].get
         val idxExpr = Expr(idx)
         '{
           ($ordinalExpr == $idxExpr) match {
             case true =>
-              $codec.decode($bytesExpr, $offsetExpr) match {
+              $codec.decodeEval($bytesExpr, $offsetExpr).map {
                 case Left(err) => Left(err)
                 case Right((value, consumed)) =>
                   Right(
@@ -238,15 +251,7 @@ private[sarati] object SaratiDerivation {
                   )
               }
             case false =>
-              ${
-                generateSumDecode[T, t](
-                  bytesExpr,
-                  offsetExpr,
-                  ordinalConsumedExpr,
-                  ordinalExpr,
-                  idx + 1
-                )
-              }
+              ${ generateSumDecode[T, t](bytesExpr, offsetExpr, ordinalConsumedExpr, ordinalExpr, idx + 1) }
           }
         }
     }
@@ -259,27 +264,42 @@ private[sarati] object SaratiDerivation {
 
     '{
       new SaratiCodec[T] {
-        def encodeToArray(value: T): Array[Byte] = {
-          val ordinal: Int = $m.ordinal(value)
-          val ordinalBytes: Array[Byte] = summon[SaratiCodec[Int]].encodeToArray(ordinal)
-          val payloadBytes: Array[Byte] = ${
-            generateSumEncode[T, Elems]('value, 'ordinal, 0)
+        def encodeToArray(value: T): Array[Byte] = encodeEval(value).run()
+
+        override def encodeEval(value: T): Eval[Array[Byte]] =
+          Eval.defer {
+            val ordinal: Int = $m.ordinal(value)
+            summon[SaratiCodec[Int]]
+              .encodeEval(ordinal)
+              .flatMap { ordinalBytes =>
+                ${ generateSumEncode[T, Elems]('value, 'ordinal, 0) }.map { payloadBytes =>
+                  ByteOps.concatArrays(List(ordinalBytes, payloadBytes))
+                }
+              }
           }
-          ByteOps.concatArrays(List(ordinalBytes, payloadBytes))
-        }
 
         def decode(bytes: IArray[Byte], offset: Int): Either[SaratiError, (T, Int)] =
-          summon[SaratiCodec[Int]].decode(bytes, offset) match {
-            case Left(err) => Left(err)
-            case Right((ordinal, consumed)) =>
-              ${
-                generateSumDecode[T, Elems](
-                  'bytes,
-                  '{ offset + consumed },
-                  'consumed,
-                  'ordinal,
-                  0
-                )
+          decodeEval(bytes, offset).run()
+
+        override def decodeEval(
+          bytes: IArray[Byte],
+          offset: Int
+        ): Eval[Either[SaratiError, (T, Int)]] =
+          Eval.defer {
+            summon[SaratiCodec[Int]]
+              .decodeEval(bytes, offset)
+              .flatMap {
+                case Left(err) => Eval.now(Left(err))
+                case Right((ordinal, consumed)) =>
+                  ${
+                    generateSumDecode[T, Elems](
+                      'bytes,
+                      '{ offset + consumed },
+                      'consumed,
+                      'ordinal,
+                      0
+                    )
+                  }
               }
           }
       }
