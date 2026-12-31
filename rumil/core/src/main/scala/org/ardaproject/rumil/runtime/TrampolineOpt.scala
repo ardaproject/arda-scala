@@ -368,12 +368,18 @@ object TrampolineOpt {
       * `mkErrs()`/`Result.Partial`/`Result.Failure` materialise the errors precisely where
       * `interpretI` does (errorsDiscarded is false here, so no sentinel reaches this frame).
       *
+      * `entryConsumed` is the trampoline accumulator at Attempt entry; the frame computes the full
+      * inner consumption as `(consumed - entryConsumed) + lastLegConsumed`, so the reified Result
+      * carries the complete inner count while the outer result carries consumed 0 relative to
+      * entry.
+      *
       * `E0` is the inner error type; the produced value is `Result[E0, A0]`, and the frame's output
       * error type is `Nothing` (Attempt never fails). `next` therefore consumes `Result[E0, A0]`
       * with error type `Nothing`.
       */
     case AttemptFrame[E0, Elem0, A0, Out0](
       snapshot: StateSnapshot,
+      entryConsumed: Int,
       prevDiscarded: Boolean,
       next: ParserCont[Nothing, Elem0, Result[E0, A0], Out0]
     ) extends ParserCont[E0, Elem0, A0, Out0]
@@ -460,10 +466,13 @@ object TrampolineOpt {
     ) extends ParserCont[E0, Elem0, A0, Out0]
 
     /** Trampolined `Parser.Memo`: completes the simple-cache or left-recursion task after the inner
-      * evaluation. `task` carries the phase state; `next` receives the memo arm's result.
+      * evaluation. `task` carries the phase state; `entryConsumed` is the trampoline accumulator at
+      * memo entry, used to reconstruct full inner consumption from the prefix accumulator; `next`
+      * receives the memo arm's result.
       */
     case MemoFrame[E0, Elem0, A0, Out0](
       task: MemoTask[E0, Elem0, A0],
+      entryConsumed: Int,
       next: ParserCont[E0, Elem0, A0, Out0]
     ) extends ParserCont[E0, Elem0, A0, Out0]
   }
@@ -743,7 +752,11 @@ object TrampolineOpt {
           p.asInstanceOf[ParserK[E, Elem, Any]] // scalafix:ok DisableSyntax.asInstanceOf
         val contErasedAtt: ParserCont[Nothing, Elem, Result[E, Any], A] =
           cont.asInstanceOf[ParserCont[Nothing, Elem, Result[E, Any], A]] // scalafix:ok DisableSyntax.asInstanceOf
-        EvalState.Eval(pErasedAtt, ParserCont.AttemptFrame(snapshotAtt, prevDiscardedAtt, contErasedAtt), consumed)
+        EvalState.Eval(
+          pErasedAtt,
+          ParserCont.AttemptFrame(snapshotAtt, consumed, prevDiscardedAtt, contErasedAtt),
+          consumed
+        )
 
       case Parser.Many(p) =>
         // Simple inner parsers (Satisfy/StringMatch) keep their zero-alloc char-scan loops — they
@@ -1016,16 +1029,18 @@ object TrampolineOpt {
         // value (mirrors interpretI's `LazyPartial(value, mkErrors, consumed)`).
         EvalState.Apply(LazyPartial(value, primaryMkErrors, valueConsumed), next, consumed)
 
-      case ParserCont.AttemptFrame(_, prevDiscarded, next) =>
-        // Inner succeeded: restore the flag, reify into Result.Success(value, valueConsumed), and
-        // hand it to next with OUTER consumed 0 (the inner consumed is captured inside the value;
-        // the state stays advanced). Mirrors interpretI's `Result.Success(Result.Success(v,c),0)`.
+      case ParserCont.AttemptFrame(_, entryConsumed, prevDiscarded, next) =>
+        // Inner succeeded: restore the flag, reify into Result.Success(value, innerConsumed), and
+        // hand it to next with OUTER consumed 0 (the state stays advanced). The arriving `consumed`
+        // accumulator holds the prefix legs and `valueConsumed` the last leg; their sum relative to
+        // entry is the full inner consumption. Mirrors interpretI's `Result.Success(Result.Success(v,c),0)`.
         state.setErrorsDiscarded(prevDiscarded)
+        val innerConsumed = (consumed - entryConsumed) + valueConsumed
         // AttemptFrame's `next` fixes error type Nothing; widen the produced EvalState[Nothing,
         // Elem, A] to EvalState[E, Elem, A] (invariant error param, runtime-identical). Same as
         // applyAttemptFrame.
         EvalState
-          .ApplySuccess(Result.Success(value, valueConsumed), 0, next, consumed)
+          .ApplySuccess(Result.Success(value, innerConsumed), 0, next, entryConsumed)
           .asInstanceOf[EvalState[E, Elem, A]] // scalafix:ok DisableSyntax.asInstanceOf
 
       case ParserCont.ManyFrame(p, acc, errThunks, entryConsumed, iterConsumed, snapshot, prevDiscarded, next) =>
@@ -1071,8 +1086,8 @@ object TrampolineOpt {
       case ParserCont.InternedGreenFrame(next) =>
         applyInternedGreenFrame(Result.Success(value, valueConsumed), next, consumed, state)
 
-      case ParserCont.MemoFrame(task, next) =>
-        applyMemoFrame(Result.Success(value, valueConsumed), task, next, consumed, state)
+      case ParserCont.MemoFrame(task, entryConsumed, next) =>
+        applyMemoFrame(Result.Success(value, valueConsumed), task, entryConsumed, next, consumed, state)
 
       case ParserCont.ComposeK(first, second) =>
         // Delegate to the general Apply-phase ComposeK logic by materializing Success here.
@@ -1298,10 +1313,10 @@ object TrampolineOpt {
         applyRecoverCombine(result, primaryMkErrors, primaryFurthest, next, consumed, state)
 
       // --- AttemptFrame: reify inner outcome into a Result value (always outer-success) ---
-      case ParserCont.AttemptFrame(snapshot, prevDiscarded, next) =>
+      case ParserCont.AttemptFrame(snapshot, entryConsumed, prevDiscarded, next) =>
         // applyAttemptFrame returns EvalState[Nothing, Elem, A]; widen to EvalState[E, Elem, A]
         // (invariant error param, runtime-identical).
-        applyAttemptFrame(result, snapshot, prevDiscarded, next, consumed, state)
+        applyAttemptFrame(result, snapshot, entryConsumed, prevDiscarded, next, consumed, state)
           .asInstanceOf[EvalState[E, Elem, A]] // scalafix:ok DisableSyntax.asInstanceOf
 
       // --- ManyFrame: one repetition complete; re-loop or finalize the list ---
@@ -1353,8 +1368,8 @@ object TrampolineOpt {
         applyInternedGreenFrame(result, next, consumed, state)
 
       // --- MemoFrame: complete the simple-cache or left-recursion task ---
-      case ParserCont.MemoFrame(task, next) =>
-        applyMemoFrame(result, task, next, consumed, state)
+      case ParserCont.MemoFrame(task, entryConsumed, next) =>
+        applyMemoFrame(result, task, entryConsumed, next, consumed, state)
 
       // --- ComposeK: right-associate and decompose (extracted to keep stepApply C2-compilable) ---
       case ParserCont.ComposeK(first, second) =>
@@ -1568,7 +1583,7 @@ object TrampolineOpt {
         val next2 = composeK(next, second)
         applyRecoverCombine(result, primaryMkErrors, primaryFurthest, next2, consumed, state)
 
-      case ParserCont.AttemptFrame(snapshot, prevDiscarded, next) =>
+      case ParserCont.AttemptFrame(snapshot, entryConsumed, prevDiscarded, next) =>
         // AttemptFrame's `next` has error type Nothing while `second` carries the loop's E, and
         // ParserCont's E is invariant — so they don't unify structurally. composeK only LINKS
         // continuations (the error param is phantom at the continuation level), so compose
@@ -1582,7 +1597,7 @@ object TrampolineOpt {
             .asInstanceOf[ParserCont[Nothing, Elem, Result[Any, Any], A]] // scalafix:ok DisableSyntax.asInstanceOf
         val resultErasedAtt: IResult[Any, Any] =
           result.asInstanceOf[IResult[Any, Any]] // scalafix:ok DisableSyntax.asInstanceOf
-        applyAttemptFrame(resultErasedAtt, snapshot, prevDiscarded, next2, consumed, state)
+        applyAttemptFrame(resultErasedAtt, snapshot, entryConsumed, prevDiscarded, next2, consumed, state)
           .asInstanceOf[EvalState[E, Elem, A]] // scalafix:ok DisableSyntax.asInstanceOf
 
       case ParserCont.ManyFrame(p, acc, errThunks, entryConsumed, iterConsumed, snapshot, prevDiscarded, next) =>
@@ -1634,9 +1649,9 @@ object TrampolineOpt {
         val next2 = composeK(next, second)
         applyInternedGreenFrame(result, next2, consumed, state)
 
-      case ParserCont.MemoFrame(task, next) =>
+      case ParserCont.MemoFrame(task, entryConsumed, next) =>
         val next2 = composeK(next, second)
-        applyMemoFrame(result, task, next2, consumed, state)
+        applyMemoFrame(result, task, entryConsumed, next2, consumed, state)
 
       case ParserCont.ComposeK(first2, second2) =>
         // Right-associate: ComposeK(ComposeK(f1, f2), second) => ComposeK(f1, ComposeK(f2, second))
@@ -2226,6 +2241,7 @@ object TrampolineOpt {
   private def applyAttemptFrame[E, Elem, A, Out](
     result: IResult[E, A],
     snapshot: StateSnapshot,
+    entryConsumed: Int,
     prevDiscarded: Boolean,
     next: ParserCont[Nothing, Elem, Result[E, A], Out],
     consumed: Int,
@@ -2234,12 +2250,14 @@ object TrampolineOpt {
     state.setErrorsDiscarded(prevDiscarded)
     result match {
       case Result.Success(v, c) =>
-        EvalState.ApplySuccess(Result.Success(v, c), 0, next, consumed)
+        val innerConsumed = (consumed - entryConsumed) + c
+        EvalState.ApplySuccess(Result.Success(v, innerConsumed), 0, next, entryConsumed)
       case LazyPartial(v, mkErrs, c) =>
-        EvalState.ApplySuccess(Result.Partial(v, mkErrs(), c), 0, next, consumed)
+        val innerConsumed = (consumed - entryConsumed) + c
+        EvalState.ApplySuccess(Result.Partial(v, mkErrs(), innerConsumed), 0, next, entryConsumed)
       case LazyFailure(mkErrs, loc) =>
         state.restore(snapshot)
-        EvalState.ApplySuccess(Result.Failure(mkErrs(), loc), 0, next, consumed)
+        EvalState.ApplySuccess(Result.Failure(mkErrs(), loc), 0, next, entryConsumed)
     }
   }
 
@@ -2487,7 +2505,7 @@ object TrampolineOpt {
         case None =>
           EvalState.Eval(
             inner,
-            ParserCont.MemoFrame(SimpleMemoTask(key, pos, prevDiscarded), cont),
+            ParserCont.MemoFrame(SimpleMemoTask(key, pos, prevDiscarded), consumed, cont),
             consumed
           )
       }
@@ -2498,7 +2516,7 @@ object TrampolineOpt {
           head.evalSet.remove(key)
           EvalState.Eval(
             inner,
-            ParserCont.MemoFrame(EvalSetMemoTask(key, pos, prevDiscarded), cont),
+            ParserCont.MemoFrame(EvalSetMemoTask(key, pos, prevDiscarded), consumed, cont),
             consumed
           )
         case Some(head) if head.rule eq key =>
@@ -2560,58 +2578,77 @@ object TrampolineOpt {
         state.memo.putLR(key, pos, lr)
         EvalState.Eval(
           inner,
-          ParserCont.MemoFrame(InitialMemoTask(inner, key, pos, startSnapshot, prevDiscarded, lr), cont),
+          ParserCont.MemoFrame(InitialMemoTask(inner, key, pos, startSnapshot, prevDiscarded, lr), consumed, cont),
           consumed
         )
     }
 
+  /** Add the prefix-leg consumption held in the trampoline accumulator to a materialized result.
+    * Failures carry no consumed count and pass through unchanged.
+    */
+  private def addResultConsumed[E, A](result: Result[E, A], extra: Int): Result[E, A] =
+    if extra == 0 then result
+    else
+      result match {
+        case Result.Success(v, c) => Result.Success(v, c + extra)
+        case Result.Partial(v, errs, c) => Result.Partial(v, errs, c + extra)
+        case Result.Failure(errs, loc) => Result.Failure(errs, loc)
+      }
+
   /** Apply-phase logic for `MemoFrame` — completes the simple cache, LR evalSet re-evaluation,
     * initial LR evaluation, or one LR grow iteration. Every inner parse returns through this frame
     * rather than re-entering `interpretI`.
+    *
+    * Memo stores and returns the full inner consumption relative to the memo position: the arriving
+    * `consumed` accumulator holds prefix legs while the arriving value/result carries the last
+    * leg's suffix, so the frame adds `consumed - entryConsumed` to the forced result and resets the
+    * outer accumulator to `entryConsumed`. Cache hits and seed returns replay a result that already
+    * carries the full inner count with the entry accumulator unchanged.
     */
   private def applyMemoFrame[E, Elem, A, Out](
     result: IResult[E, A],
     task: MemoTask[E, Elem, A],
+    entryConsumed: Int,
     next: ParserCont[E, Elem, A, Out],
     consumed: Int,
     state: ParserState
   ): EvalState[E, Elem, Out] = task match {
     case SimpleMemoTask(key, pos, prevDiscarded) =>
       val endPos = state.offset
-      val forcedResult = toResult(result)
+      val forcedResult = addResultConsumed(toResult(result), consumed - entryConsumed)
       state.simpleCache.put(key, pos, forcedResult, endPos)
       state.setErrorsDiscarded(prevDiscarded)
-      result match {
-        case Result.Success(v, c) => EvalState.ApplySuccess(v, c, next, consumed)
-        case _ => EvalState.Apply(result, next, consumed)
+      forcedResult match {
+        case Result.Success(v, c) => EvalState.ApplySuccess(v, c, next, entryConsumed)
+        case other => EvalState.Apply(resultToIResult(other), next, entryConsumed)
       }
 
     case EvalSetMemoTask(key, pos, prevDiscarded) =>
-      val forcedResult = toResult(result)
+      val forcedResult = addResultConsumed(toResult(result), consumed - entryConsumed)
       val endPos = state.offset
       state.memo.put(key, pos, forcedResult, endPos)
       state.setErrorsDiscarded(prevDiscarded)
-      EvalState.Apply(resultToIResult(forcedResult), next, consumed)
+      EvalState.Apply(resultToIResult(forcedResult), next, entryConsumed)
 
     case InitialMemoTask(inner, key, pos, startSnapshot, prevDiscarded, lr) =>
-      val forcedResult = toResult(result)
+      val forcedResult = addResultConsumed(toResult(result), consumed - entryConsumed)
       val endPos = state.offset
       state.lrStack.remove(state.lrStack.length - 1)
       lr.head match {
         case None =>
           state.memo.put(key, pos, forcedResult, endPos)
           state.setErrorsDiscarded(prevDiscarded)
-          EvalState.Apply(resultToIResult(forcedResult), next, consumed)
+          EvalState.Apply(resultToIResult(forcedResult), next, entryConsumed)
         case Some(head) if !(head.rule eq key) =>
           state.memo.put(key, pos, forcedResult, endPos)
           state.setErrorsDiscarded(prevDiscarded)
-          EvalState.Apply(resultToIResult(forcedResult), next, consumed)
+          EvalState.Apply(resultToIResult(forcedResult), next, entryConsumed)
         case Some(_) =>
           forcedResult match {
             case _: Result.Failure[?, ?] =>
               state.memo.put(key, pos, forcedResult, endPos)
               state.setErrorsDiscarded(prevDiscarded)
-              EvalState.Apply(resultToIResult(forcedResult), next, consumed)
+              EvalState.Apply(resultToIResult(forcedResult), next, entryConsumed)
             case _ =>
               lr.seed = eraseSeed(forcedResult)
               val growPos = startSnapshot.offset
@@ -2635,12 +2672,12 @@ object TrampolineOpt {
                 lastLine,
                 lastColumn
               )
-              EvalState.Eval(inner, ParserCont.MemoFrame(growTask, next), consumed)
+              EvalState.Eval(inner, ParserCont.MemoFrame(growTask, entryConsumed, next), entryConsumed)
           }
       }
 
     case GrowMemoTask(inner, key, pos, startSnapshot, prevDiscarded, lr, lastResult, lastPos, lastLine, lastColumn) =>
-      val forcedResult = toResult(result)
+      val forcedResult = addResultConsumed(toResult(result), consumed - entryConsumed)
       val resultPos = state.offset
       val stop = forcedResult match {
         case _: Result.Failure[?, ?] => true
@@ -2651,7 +2688,7 @@ object TrampolineOpt {
         state.restore(StateSnapshot.of(lastPos, lastLine, lastColumn))
         state.memo.put(key, pos, lastResult, lastPos)
         state.setErrorsDiscarded(prevDiscarded)
-        EvalState.Apply(resultToIResult(lastResult), next, consumed)
+        EvalState.Apply(resultToIResult(lastResult), next, entryConsumed)
       } else {
         val newLastPos = resultPos
         val newLastLine = state.line
@@ -2672,7 +2709,7 @@ object TrampolineOpt {
           newLastLine,
           newLastColumn
         )
-        EvalState.Eval(inner, ParserCont.MemoFrame(growTask, next), consumed)
+        EvalState.Eval(inner, ParserCont.MemoFrame(growTask, entryConsumed, next), entryConsumed)
       }
   }
 
