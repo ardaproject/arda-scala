@@ -324,7 +324,7 @@ eru-http's `NativeHttpServer` handles TCP, TLS, HTTP/1.1 and HTTP/2 parsing, and
 
 ### Stage 2: Melian Router (Dispatch)
 
-The compiled router matches the request path against registered route templates and selects the handler. If no route matches, the router returns 404. If the path matches but the method doesn't, the router returns 405 with an `Allow` header listing valid methods (using `Response.methodNotAllowed(allowedMethods)`).
+The compiled router matches the request path and method together against registered route templates and selects the handler. At each segment the trie tries its literal child before its parameter child and backtracks when a branch has no handler for the requested method. If no branch matches the path, the router returns 404. If at least one branch matches the path but none has the requested method, the router returns 405 with an `Allow` header listing the combined methods of every matching branch (using `Response.methodNotAllowed(allowedMethods)`).
 
 ### Stage 3: Melian Extractor (Structural)
 
@@ -728,7 +728,7 @@ def createWorkspace(
 
 **Decision: Automatic, derived from the router.**
 
-When a request matches a path template but not the registered method, the router automatically returns 405 with the correct `Allow` header. This is free because the router knows all registered methods per path:
+When a request path matches one or more route templates but none has the registered method, the router automatically returns 405 with the combined `Allow` header. Lookup tries literal branches before parameter branches and backtracks, so the allowed methods are the union across every branch that matches the request path:
 
 ```scala
 // Router knows: GET, POST, DELETE are bound to /workspaces/:workspaceId
@@ -1193,26 +1193,21 @@ Router trie for:
 
 Each node stores the set of (method, handler) pairs. Path matching is a trie walk. The trie is built at `Router.build` time from entries generated at compile time, giving O(m) dispatch at runtime (m = number of path segments, independent of total route count).
 
-### 16.3 Compile-Time Route Conflict Detection
+### 16.3 Route conflict detection
 
-Implemented at router-build time: `Router.build` rejects a duplicate path+method, including routes that differ only in parameter name. The check runs when the trie is built, not at compile time, so it surfaces as a `Left` from `build`.
+Implemented at router-build time: `Router.build` rejects a duplicate path+method, including routes that differ only in parameter name. The check runs when the trie is built, not at compile time, so it surfaces as a `Left` from `build`. Duplicate parameter names within one path template are rejected when the template is parsed, which aborts the route macro at compile time and makes `Router.build` return `Left`.
 
-**Decision: Yes, as a natural consequence of the trie.**
+**Decision: Literal-priority backtracking and build-time duplicate rejection.**
 
-Building the trie at compile time naturally detects conflicts. When two routes produce the same trie path, the macro reports it:
+Literal and parameter branches that match the same concrete path are valid and are resolved at lookup time. The trie tries the literal child first, backtracks to the parameter child when the literal branch has no handler for the requested method, and combines the allowed methods of every matching branch for a 405 response:
 
 ```
-error: Route conflict detected:
-  GET /users/:id     (getUser)
-  GET /users/me      (getCurrentUser)
+GET /users/me/settings   (literal)
+GET /users/:id/profile   (parameter)
 
-  Path '/users/me' is shadowed by '/users/:id' -- the parameter ':id' matches 'me'.
-
-  Hint: Register literal routes before parameterized routes,
-        or use a guard to distinguish them.
+GET /users/me/profile  -> GET /users/:id/profile with id = me
+GET /users/me/settings -> literal GET /users/me/settings
 ```
-
-Cross-route analysis is feasible because `Router.build` sees all routes together. This is the same phase that generates the trie, so conflict detection is free.
 
 ### 16.4 Partial Body Decoding
 

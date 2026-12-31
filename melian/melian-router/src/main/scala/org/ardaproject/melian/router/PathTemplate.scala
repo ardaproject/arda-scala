@@ -32,16 +32,18 @@ object PathTemplate {
       p.stripPrefix("/")
         .split("/")
         .toList
-        .foldLeft[Either[String, List[Segment]]](Right(Nil)) { (acc, part) =>
-          acc.flatMap { segments =>
+        .foldLeft[Either[String, (List[Segment], Set[String])]](Right((Nil, Set.empty))) { case (acc, part) =>
+          acc.flatMap { case (segments, seenParams) =>
             part match {
-              case s":$name" if name.nonEmpty => Right(segments :+ Segment.Param(name))
+              case s":$name" if name.nonEmpty =>
+                if seenParams.contains(name) then Left(s"Duplicate parameter name ':$name' in path: $path")
+                else Right((segments :+ Segment.Param(name), seenParams + name))
               case s":$_" => Left(s"Empty parameter name in path: $path")
               case "" => Left(s"Empty segment in path: $path")
-              case literal => Right(segments :+ Segment.Literal(literal))
+              case literal => Right((segments :+ Segment.Literal(literal), seenParams))
             }
           }
         }
-        .map(ParsedPath(_))
+        .map { case (segments, _) => ParsedPath(segments) }
   }
 }

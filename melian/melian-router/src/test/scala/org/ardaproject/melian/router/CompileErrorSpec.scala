@@ -94,6 +94,25 @@ class CompileErrorSpec extends FunSuite {
     assert(errors.contains("Validator"), s"Should mention missing Validator: $errors")
   }
 
+  test("duplicate path parameter name does not compile") {
+    val errors = compileErrors("""
+      import org.ardaproject.eru.Eru
+      import org.ardaproject.eru.http.*
+      import org.ardaproject.melian.*
+      import org.ardaproject.sarati.ast.json.JsonValue
+      import org.ardaproject.sarati.codec.Encoder
+
+      given Encoder[String, JsonValue] = ???
+      import SaratiBridge.given
+
+      Router.builder.get("/a/:id/b/:id", (a: Path[String], b: Path[String]) => Eru.succeed(Ok(a)))
+    """)
+    assert(
+      errors.contains("Duplicate parameter") || errors.contains("Invalid path template"),
+      s"Should mention duplicate parameter or invalid path template: $errors"
+    )
+  }
+
   test("missing Decoder for Json body does not compile") {
     val errors = compileErrors("""
       import org.ardaproject.eru.Eru

@@ -1148,4 +1148,179 @@ class RouterBuilderSpec extends FunSuite {
     assert(body.contains("\"_type\":\"SpecCard\""), s"Expected _type tag, got: $body")
     assert(body.contains("\"number\":\"1234-5678\""), s"Expected number field, got: $body")
   }
+
+  // --- Route trie parameter binding (M1) ---
+
+  test("M1: GET /users/:id and DELETE /users/:name keep their own parameter names") {
+    val getUser: Path[String] => Eru[Nothing, Ok[String]] =
+      (id: Path[String]) => Eru.succeed(Ok(s"get-$id"))
+    val deleteUser: Path[String] => Eru[Nothing, Ok[String]] =
+      (name: Path[String]) => Eru.succeed(Ok(s"del-$name"))
+
+    val router = Router.builder
+      .get("/users/:id", getUser)
+      .delete("/users/:name", deleteUser)
+      .build
+      .getOrElse(fail("build failed"))
+
+    val getResponse = run(router.toHandler, requestWith(Method.GET, "/users/42"))
+    val deleteResponse = run(router.toHandler, requestWith(Method.DELETE, "/users/42"))
+
+    assertEquals(getResponse.status, StatusCode.Ok)
+    assert(bodyText(getResponse).contains("get-42"), s"GET body: ${bodyText(getResponse)}")
+    assertEquals(deleteResponse.status, StatusCode.Ok)
+    assert(bodyText(deleteResponse).contains("del-42"), s"DELETE body: ${bodyText(deleteResponse)}")
+  }
+
+  test("M1: reverse insertion order keeps per-route parameter names") {
+    val getUser: Path[String] => Eru[Nothing, Ok[String]] =
+      (id: Path[String]) => Eru.succeed(Ok(s"get-$id"))
+    val deleteUser: Path[String] => Eru[Nothing, Ok[String]] =
+      (name: Path[String]) => Eru.succeed(Ok(s"del-$name"))
+
+    val router = Router.builder
+      .delete("/users/:name", deleteUser)
+      .get("/users/:id", getUser)
+      .build
+      .getOrElse(fail("build failed"))
+
+    val getResponse = run(router.toHandler, requestWith(Method.GET, "/users/42"))
+    val deleteResponse = run(router.toHandler, requestWith(Method.DELETE, "/users/42"))
+
+    assert(bodyText(getResponse).contains("get-42"), s"GET body: ${bodyText(getResponse)}")
+    assert(bodyText(deleteResponse).contains("del-42"), s"DELETE body: ${bodyText(deleteResponse)}")
+  }
+
+  test("M1: parameterized paths with different names bind their own parameter values") {
+    val getA: Path[String] => Eru[Nothing, Ok[String]] =
+      (x: Path[String]) => Eru.succeed(Ok(s"a-$x"))
+    val getB: Path[String] => Eru[Nothing, Ok[String]] =
+      (y: Path[String]) => Eru.succeed(Ok(s"b-$y"))
+    val getOne: Path[String] => Eru[Nothing, Ok[String]] =
+      (x: Path[String]) => Eru.succeed(Ok(s"one-$x"))
+    val getTwo: Path[String] => Eru[Nothing, Ok[String]] =
+      (y: Path[String]) => Eru.succeed(Ok(s"two-$y"))
+
+    val router = Router.builder
+      .get("/a/:x", getA)
+      .get("/b/:y", getB)
+      .get("/shared/:x/one", getOne)
+      .get("/shared/:y/two", getTwo)
+      .build
+      .getOrElse(fail("build failed"))
+
+    assert(bodyText(run(router.toHandler, requestWith(Method.GET, "/a/1"))).contains("a-1"))
+    assert(bodyText(run(router.toHandler, requestWith(Method.GET, "/b/2"))).contains("b-2"))
+    assert(bodyText(run(router.toHandler, requestWith(Method.GET, "/shared/3/one"))).contains("one-3"))
+    assert(bodyText(run(router.toHandler, requestWith(Method.GET, "/shared/4/two"))).contains("two-4"))
+  }
+
+  // --- Backtracking lookup and combined method matching (M27) ---
+
+  test("M27: literal branch backtracks to parameter route and literal route still wins") {
+    val literal: () => Eru[Nothing, Ok[String]] =
+      () => Eru.succeed(Ok("literal"))
+    val profile: Path[String] => Eru[Nothing, Ok[String]] =
+      (id: Path[String]) => Eru.succeed(Ok(s"param-$id"))
+
+    val router = Router.builder
+      .get("/users/me/settings", literal)
+      .get("/users/:id/profile", profile)
+      .build
+      .getOrElse(fail("build failed"))
+
+    val meProfile = run(router.toHandler, requestWith(Method.GET, "/users/me/profile"))
+    assertEquals(meProfile.status, StatusCode.Ok)
+    assert(bodyText(meProfile).contains("param-me"), s"Body: ${bodyText(meProfile)}")
+
+    val meSettings = run(router.toHandler, requestWith(Method.GET, "/users/me/settings"))
+    assertEquals(meSettings.status, StatusCode.Ok)
+    assert(bodyText(meSettings).contains("literal"), s"Body: ${bodyText(meSettings)}")
+
+    val bobProfile = run(router.toHandler, requestWith(Method.GET, "/users/bob/profile"))
+    assertEquals(bobProfile.status, StatusCode.Ok)
+    assert(bodyText(bobProfile).contains("param-bob"), s"Body: ${bodyText(bobProfile)}")
+  }
+
+  test("M27: method mismatch falls back to parameter branch and combines Allow methods") {
+    val postLiteral: Json[CreateCommand] => Eru[Nothing, Ok[String]] =
+      (cmd: Json[CreateCommand]) => Eru.succeed(Ok(s"post-literal-${cmd.name}"))
+    val getParam: Path[String] => Eru[Nothing, Ok[String]] =
+      (id: Path[String]) => Eru.succeed(Ok(s"get-param-$id"))
+
+    val router = Router.builder
+      .post("/users/me/settings", postLiteral)
+      .get("/users/:id/settings", getParam)
+      .build
+      .getOrElse(fail("build failed"))
+
+    val fallback = run(router.toHandler, requestWith(Method.GET, "/users/me/settings"))
+    assertEquals(fallback.status, StatusCode.Ok)
+    assert(bodyText(fallback).contains("get-param-me"), s"Body: ${bodyText(fallback)}")
+
+    val literalPost = run(
+      router.toHandler,
+      requestWith(
+        Method.POST,
+        "/users/me/settings",
+        body = Body.text("""{"name":"x"}""", MediaType.applicationJson)
+      )
+    )
+    assertEquals(literalPost.status, StatusCode.Ok)
+    assert(bodyText(literalPost).contains("post-literal-x"), s"Body: ${bodyText(literalPost)}")
+
+    val methodNotAllowed = run(router.toHandler, requestWith(Method.DELETE, "/users/me/settings"))
+    assertEquals(methodNotAllowed.status, StatusCode.MethodNotAllowed)
+    val allow = methodNotAllowed.headers.getFirst("Allow").map(_.value).getOrElse("")
+    assert(allow.contains("GET"), s"Allow should contain GET: $allow")
+    assert(allow.contains("HEAD"), s"Allow should contain HEAD: $allow")
+    assert(allow.contains("POST"), s"Allow should contain POST: $allow")
+  }
+
+  test("M27: 404 when no branch matches and 405 when one branch matches") {
+    val literal: () => Eru[Nothing, Ok[String]] =
+      () => Eru.succeed(Ok("literal"))
+    val profile: Path[String] => Eru[Nothing, Ok[String]] =
+      (id: Path[String]) => Eru.succeed(Ok(s"param-$id"))
+
+    val router = Router.builder
+      .get("/users/me/settings", literal)
+      .get("/users/:id/profile", profile)
+      .build
+      .getOrElse(fail("build failed"))
+
+    val notFound = run(router.toHandler, requestWith(Method.GET, "/users/me/unknown"))
+    assertEquals(notFound.status, StatusCode.NotFound)
+
+    val wrongMethod = run(router.toHandler, requestWith(Method.DELETE, "/users/bob/profile"))
+    assertEquals(wrongMethod.status, StatusCode.MethodNotAllowed)
+    val allow = wrongMethod.headers.getFirst("Allow").map(_.value).getOrElse("")
+    assert(allow.contains("GET"), s"Allow should contain GET: $allow")
+    assert(allow.contains("HEAD"), s"Allow should contain HEAD: $allow")
+
+    val literalBranchWrongMethod = run(router.toHandler, requestWith(Method.DELETE, "/users/me/profile"))
+    assertEquals(literalBranchWrongMethod.status, StatusCode.MethodNotAllowed)
+    val literalAllow = literalBranchWrongMethod.headers.getFirst("Allow").map(_.value).getOrElse("")
+    assert(literalAllow.contains("GET"), s"Allow should contain GET: $literalAllow")
+    assert(literalAllow.contains("HEAD"), s"Allow should contain HEAD: $literalAllow")
+  }
+
+  test("duplicate template parameter names are rejected by PathTemplate.parse") {
+    val result = PathTemplate.parse("/a/:id/b/:id")
+    val message = result match {
+      case Left(error) => error
+      case Right(_) => fail("Expected duplicate parameter rejection")
+    }
+    assert(message.contains(":id"), s"Message should name the duplicate parameter: $message")
+    assert(message.contains("/a/:id/b/:id"), s"Message should name the path: $message")
+  }
+
+  test("build rejects a route entry whose template repeats a parameter name") {
+    val handler: (Path[String], Path[String]) => Eru[Nothing, Ok[String]] =
+      (a: Path[String], b: Path[String]) => { val _ = b; Eru.succeed(Ok(a)) }
+    val valid = Router.builder.get("/a/:x/b/:y", handler).entries.head
+    val invalid = valid.copy(pathTemplate = "/a/:id/b/:id")
+    val result = Router.builder.addEntry(invalid).build
+    assert(result.isLeft, "RouteTrie.build must reject duplicate template parameters")
+  }
 }
