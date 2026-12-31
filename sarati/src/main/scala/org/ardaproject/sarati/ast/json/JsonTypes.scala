@@ -56,7 +56,9 @@ val prettyFormat: JsonFormatConfig = (
   * the infinities — unrepresentable in JSON) print as `null`. The formatter is canonical: a
   * [[JsonValue.Number]]'s preserved `raw` token is not consulted. The traversal uses an explicit
   * heap worklist, so host stack use is constant in nesting depth. Indented output is Θ(depth²)
-  * bytes in the nesting depth; use [[formatJsonTo]] to stream it without retaining the result.
+  * bytes in the nesting depth; use [[formatJsonTo]] to stream it without retaining the result. The
+  * stack-safety tests cover 50,000-depth compact output and 5,000-depth default-indent output under
+  * `-Xss1m`.
   */
 def formatJson(value: JsonValue, config: JsonFormatConfig = compactFormat): String = {
   val builder = new StringBuilder

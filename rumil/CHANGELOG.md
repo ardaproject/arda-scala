@@ -41,6 +41,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   explicit heap worklists, so deep internal entity chains parse without `StackOverflowError`. Cycle,
   strictness, external/unparsed entity, and attribute rules are unchanged; expanded output remains
   uncapped.
+- **Consumed accounting in `TrampolineOpt`** — `Attempt` reifies its inner `Result` with outer
+  consumed `0` relative to entry and full inner consumption in the result; `memoize` and `rule`
+  cache-hit and left-recursion consumed counts now match `runRecursive`. Differential tests compare
+  `run` against `runRecursive` for `Attempt`, `Memo`, and the wrapper frames with composite inner
+  parsers.
 
 ## [1.0.0-alpha] - 2026-09
 

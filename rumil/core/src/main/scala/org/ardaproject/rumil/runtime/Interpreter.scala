@@ -77,8 +77,19 @@ private[runtime] def toResult[E, A](ir: IResult[E, A]): Result[E, A] = ir match 
 
 /** Runs a parser on input, producing a result.
   *
-  * This is the main entry point for executing parsers. Uses a stack-safe trampolined interpreter
-  * that can handle arbitrarily deep FlatMap chains without risk of stack overflow.
+  * This is the main entry point for executing parsers. It uses the heap-trampolined `TrampolineOpt`
+  * interpreter: sequential `~`/`flatMap` chains, repetition, deferred structural recursion, and the
+  * memo/wrapper combinators run on continuation frames, so host stack use is O(1) in the depth axis
+  * for the parser shapes listed on [[TrampolineOpt]] (the suite covers a 5,000,000-parser `~`
+  * chain, 100,000 `flatMap` chains, 1,000,000 `many` repetitions, 200,000 structural nesting, and
+  * 50,000-deep wrapper/memo/trace/intern nesting under forked `-Xss1m`). `TrampolineOpt` calls
+  * `interpretI` for leaf terminal parsers (`Succeed`, `Fail`, `FailWith`, `GetOffset`, `Satisfy`,
+  * `StringMatch`, `StringChoice`, `Eof`), each of which returns without evaluating a child, and for
+  * the `Pratt` null-`opTable` `getOp` slow path, which is host-recursive on deep `getOp` (measured
+  * `StackOverflowError` at depth 100 under `-Xss256k` and depth 1,000 under `-Xss1m`). The
+  * stack-invariance ladder passed 50k-1M depth at `-Xss1m` under `-Xmx2g` with no stack ceiling for
+  * the tested fixed entry points. `runRecursive` and `interpret` bypass the trampoline and are not
+  * stack-safe.
   *
   * @param parser
   *   The parser to execute
@@ -100,8 +111,9 @@ def run[E, A](parser: Parser[E, A], input: String): Result[E, A] = {
 
 /** Runs a parser using the recursive (non-stack-safe) interpreter.
   *
-  * This version uses direct recursion and may stack overflow on deeply nested FlatMap chains. Use
-  * this only for debugging or when you are certain your parsers have bounded depth.
+  * This version uses direct recursion and may stack overflow on deeply nested parsers (the register
+  * measured SOE at depth 500 for parenthesized nesting under `-Xss1m`). Use this only for debugging
+  * or when you are certain your parsers have bounded depth.
   *
   * @param parser
   *   The parser to execute

@@ -20,9 +20,12 @@ import org.ardaproject.sarati.ast.xml.{*, given}
   *   - Namespace prefixes
   *
   * DTD entity cycle detection and replacement expansion use explicit heap frames, so host stack use
-  * is constant in entity-chain depth. Input size and expanded output size bound memory: internal
-  * entity references can amplify output and working memory (branching definitions can grow the
-  * expanded text multiplicatively across levels), and no expansion-size cap is applied.
+  * is constant in entity-chain depth. Tests cover 50,000-depth entity chains (declaration-only,
+  * expanded in content and attributes, and cyclic rejection) and 50,000-deep element nesting under
+  * `-Xss1m`; the probe ladder reached 1M depth at `-Xss1m` under `-Xmx2g` with no stack ceiling.
+  * Input size and expanded output size bound memory: internal entity references can amplify output
+  * and working memory (branching definitions can grow the expanded text multiplicatively across
+  * levels), and no expansion-size cap is applied.
   *
   * @param input
   *   XML text
@@ -229,8 +232,9 @@ private def entityExpansion(ctx: XmlCtx, name: String, inAttribute: Boolean): Pa
 
 /** Expands entity and character references inside replacement text. Nested internal entities are
   * expanded with an explicit heap stack (cycles are rejected up front by [[findEntityCycle]]), so
-  * host stack use is constant in entity-chain depth. The output is built in memory without a size
-  * cap; branching entity definitions can grow it multiplicatively across levels.
+  * host stack use is constant in entity-chain depth; tests cover 50,000-depth chains under
+  * `-Xss1m`. The output is built in memory without a size cap; branching entity definitions can
+  * grow it multiplicatively across levels.
   */
 private def expandReplacement(
   text: String,

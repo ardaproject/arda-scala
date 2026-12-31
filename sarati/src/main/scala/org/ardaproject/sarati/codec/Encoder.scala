@@ -10,8 +10,11 @@ trait Encoder[-A, To] {
 
   /** The same encode as an [[Eval]] program, so nesting drains on the heap instead of the JVM call
     * stack. Derived product and sum encoders and the composite `Option`, `List`, `Seq`, `Vector`,
-    * and `Map` encoders suspend recursive steps with `Eval.defer`. Leaf encoders keep the default
-    * `Eval.now(encode(value))`; [[encode]] runs the program.
+    * and `Map` encoders suspend recursive steps with `Eval.defer`; the stack-safety tests cover
+    * those shapes at 50,000 depth across JSON, YAML, TOML, and XML under `-Xss1m`. Leaf encoders
+    * keep the default `Eval.now(encode(value))`. A custom composite encoder that overrides only
+    * [[encode]] also keeps that default and is host-recursive; it must override `encodeEval` and
+    * suspend recursive child calls with `Eval.defer` to be stack-safe. [[encode]] runs the program.
     */
   def encodeEval(value: A): Eval[To] = Eval.now(encode(value))
 

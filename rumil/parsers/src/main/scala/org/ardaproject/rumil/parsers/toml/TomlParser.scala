@@ -19,10 +19,11 @@ import org.ardaproject.sarati.ast.toml.*
   *   - Full datetime support (RFC 3339)
   *
   * The table freeze is iterative and heap-bounded in table nesting depth: host stack use is
-  * constant in the depth of the subtable tree. Memory for the immutable [[TomlDocument]] remains
-  * proportional to the input and the resulting table structure. A single dotted header at depth d
-  * has O(d) input length, while d cumulative headers `[a]`, `[a.a]`, ... have inherently O(d^2)
-  * input length.
+  * constant in the depth of the subtable tree. The tests cover single dotted and array-table
+  * headers at 50,000 depth under `-Xss1m`, and the probe ladder reached 1M depth at `-Xss1m` under
+  * `-Xmx2g` with no stack ceiling. Memory for the immutable [[TomlDocument]] remains proportional
+  * to the input and the resulting table structure. A single dotted header at depth d has O(d) input
+  * length, while d cumulative headers `[a]`, `[a.a]`, ... have inherently O(d^2) input length.
   *
   * @param input
   *   TOML text
@@ -419,7 +420,8 @@ private final class TableBuilder(val isArrayTable: Boolean) {
 
   /** Freezes this builder tree into immutable [[TomlTable]] values. Collects builders
     * parent-before-child with an explicit heap stack, then converts them bottom-up, so host stack
-    * use is constant in table nesting depth.
+    * use is constant in table nesting depth; tests cover 50,000-depth single dotted and array-table
+    * headers under `-Xss1m`.
     */
   def toTable: TomlTable = {
     val order = scala.collection.mutable.ArrayBuffer.empty[TableBuilder]

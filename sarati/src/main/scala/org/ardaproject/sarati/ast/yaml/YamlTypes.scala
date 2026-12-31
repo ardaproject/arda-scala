@@ -34,7 +34,9 @@ type YamlDocument = (
   * `\`-escapes inside double quotes. Floats print as `.nan`/`.inf`/`-.inf` spellings where
   * applicable; block sequences and mappings nest under their key. The traversal uses an explicit
   * heap worklist, so host stack use is constant in nesting depth. Indented output is Θ(depth²)
-  * bytes in the nesting depth; use [[formatYamlTo]] to stream it without retaining the result.
+  * bytes in the nesting depth; use [[formatYamlTo]] to stream it without retaining the result. The
+  * stack-safety tests cover 50,000-depth indent-0 output and 5,000-depth default-indent output
+  * under `-Xss1m`.
   */
 def formatYaml(value: YamlValue, indent: Int = 2, depth: Int = 0): scala.Predef.String = {
   val builder = new StringBuilder
