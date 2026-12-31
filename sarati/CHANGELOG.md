@@ -46,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Derived product encoders and the `List`, `Seq`, `Vector`, and `Map` encoders suspend recursive
   construction with `Eval.defer`, so deeply nested recursive values encode without
   `StackOverflowError` under `-Xss1m` across JSON, YAML, TOML, and XML.
+- XPath axis evaluation for `Descendant`, `DescendantOrSelf`, `Following`, and `Preceding` now tests
+  containment with the element `[order, endOrder)` interval and `Document.order` in O(1) per
+  candidate instead of walking the parent chain, so axis scans over deep documents are linear in
+  the visited node count. Axis ordering and outputs are unchanged; `Document.parentOf` keeps its
+  O(depth) backward-scan cost.
 
 ## [1.0.0-alpha] - 2026-09
 
