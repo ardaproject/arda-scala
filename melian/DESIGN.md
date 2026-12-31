@@ -672,13 +672,18 @@ def getWorkspace(
 
 When `Header[Accept]` is present on a body-carrying route, the macro builds a `ResponseNegotiator`
 from the encoders that exist for the body type: `Encoder[A, JsonValue]` is the baseline (required),
-`Encoder[A, XmlNode]` and `Encoder[A, YamlValue]` are opt-in. At runtime the request's Accept header
-is ranked per RFC 9110: entries with `q=0` are unacceptable (Section 12.5.1); the rest are ranked by
-q-value, ties break by range specificity (Section 12.5.2 -- an exact `type/subtype` beats `type/*`,
-which beats `*/*`), and the server's preference order (JSON, XML, YAML) decides only after that; a
-missing header defaults to JSON. A header matching none of the offered types answers 406 Not
-Acceptable as an RFC 9457 problem+json via the Girdle's `RequestError.NotAcceptable`. The negotiated
-media type becomes the response's Content-Type.
+`Encoder[A, XmlNode]` and `Encoder[A, YamlValue]` are opt-in. A missing Accept header defaults to
+JSON: negotiation selects `application/json`, and the `Header[Accept]` parameter receives
+`Accept("application/json")`. An empty or whitespace-only Accept header also negotiates as missing.
+For a present header, selection follows RFC 9110 Sections 12.5.1 and 12.5.2: for each offered media
+type, the most specific matching media range determines its effective quality (an exact `type/subtype`
+range beats `type/*`, which beats `*/*`; equally specific ranges resolve to the highest q-value). An
+exact `application/json;q=0` range therefore makes JSON unacceptable even when `*/*;q=0.5` or
+`application/*;q=0.5` is present. Offered types with effective quality above zero are selected by
+effective quality, then specificity of the determining range, then server preference order (JSON,
+XML, YAML). When no offered type has effective quality above zero, the answer is 406 Not Acceptable
+as an RFC 9457 problem+json via the Girdle's `RequestError.NotAcceptable`. The negotiated media type
+becomes the response's Content-Type.
 
 Because the offered types are derived from encoder existence, the OpenAPI response documents exactly
 the media types the endpoint can produce (see Section 6 of the OpenAPI module: multi-content

@@ -1,5 +1,7 @@
 package org.ardaproject.melian.router
 
+import java.util.Locale
+
 import org.ardaproject.eru.Eru
 import org.ardaproject.eru.http.{Body, MediaType}
 import org.ardaproject.melian.RequestError
@@ -14,11 +16,14 @@ import org.ardaproject.sarati.codec.Encoder
   * `Encoder[A, JsonValue]` is the baseline, `Encoder[A, XmlNode]` and `Encoder[A, YamlValue]` are
   * opt-in. Endpoints without an `Accept` parameter never construct one -- zero overhead.
   *
-  * Selection follows RFC 9110 Section 12.5.1: entries with q=0 are unacceptable; the remaining
-  * entries are ranked by q-value (default 1). Ties break by range specificity per Section 12.5.2
-  * (an exact `type/subtype` beats `type/*`, which beats `*/*`), then by the server's preference
-  * order (JSON, XML, YAML). A missing Accept header defaults to JSON. No match answers
-  * [[RequestError.NotAcceptable]] (406).
+  * Selection follows RFC 9110 Section 12.5.1 and Section 12.5.2: for each offered media type, the
+  * most specific matching media range determines its effective quality, so an exact `q=0` range
+  * makes that type unacceptable even when a wildcard range has a positive quality. Offered types
+  * with effective quality above zero are ranked by effective quality, then by the specificity of
+  * the determining range (an exact `type/subtype` beats a type wildcard, which beats a full
+  * wildcard), then by the server's preference order (JSON, XML, YAML). A missing or empty Accept
+  * header defaults to JSON. No acceptable offered type answers [[RequestError.NotAcceptable]]
+  * (406).
   */
 final case class ResponseNegotiator[A](
   json: Encoder[A, JsonValue],
@@ -67,29 +72,45 @@ object ResponseNegotiation {
 
   /** Picks the best supported media type for an Accept header.
     *
-    * A missing or empty header accepts anything, so the server's first preference (JSON) wins.
-    * Entries with q=0 are unacceptable (RFC 9110 Section 12.5.1). Among the rest, the best q-value
-    * wins; ties break by range specificity (Section 12.5.2: an exact `type/subtype` beats `type/*`,
-    * which beats `*/*`), then by the server's preference order.
+    * A missing, empty, or whitespace-only header accepts anything, so the server's first preference
+    * (JSON) wins. For each supported type, the matching range with the highest specificity (RFC
+    * 9110 Section 12.5.2: an exact `type/subtype` beats a type wildcard, which beats a full
+    * wildcard) determines that type's effective quality. Equally specific matching ranges resolve
+    * to the highest q-value among them. Ranges with q=0 remain in the matching pool, so an exact
+    * `application/json;q=0` makes JSON unacceptable even when a full wildcard with q=0.5 is
+    * present.
+    *
+    * Among supported types with effective quality above zero, selection takes the highest effective
+    * quality, then the highest specificity of the determining range, then the server's preference
+    * order (position in `supported`). If no supported type has effective quality above zero,
+    * returns `None`.
     */
-  def select(acceptHeader: Option[String], supported: List[MediaType]): Option[MediaType] =
-    acceptHeader match {
-      case None | Some("") => supported.headOption
-      case Some(header) =>
-        val candidates = parseAccept(header).filter(_.quality > 0.0).flatMap { entry =>
-          // Server preference decides which supported type represents an entry: the first
-          // supported type that the entry's pattern accepts.
-          supported.find(s => s.matches(entry.pattern)).map(s => (entry, s))
+  def select(acceptHeader: Option[String], supported: List[MediaType]): Option[MediaType] = {
+    val header = acceptHeader.map(_.trim).filter(_.nonEmpty)
+    header match {
+      case None => supported.headOption
+      case Some(value) =>
+        val entries = parseAccept(value)
+        val ranked = supported.map { s =>
+          val matching = entries.filter(entry => s.matches(entry.pattern))
+          if matching.isEmpty then (s, None)
+          else {
+            val bestSpecificity = matching.map(entry => specificity(entry.pattern)).max
+            val mostSpecific = matching.filter(entry => specificity(entry.pattern) == bestSpecificity)
+            val effectiveQuality = mostSpecific.map(_.quality).max
+            (s, Some((effectiveQuality, bestSpecificity)))
+          }
         }
-        if candidates.isEmpty then None
+        val acceptable = ranked.collect { case (s, Some((quality, spec))) if quality > 0.0 => (s, quality, spec) }
+        if acceptable.isEmpty then None
         else {
-          val bestQ = candidates.map(_._1.quality).max
-          val topQ = candidates.filter(_._1.quality == bestQ)
-          val best =
-            topQ.maxBy { case (entry, s) => (specificity(entry.pattern), -supported.indexOf(s)) }
-          Some(best._2)
+          val bestQuality = acceptable.map(_._2).max
+          val topQuality = acceptable.filter(_._2 == bestQuality)
+          val bestSpecificity = topQuality.map(_._3).max
+          topQuality.filter(_._3 == bestSpecificity).headOption.map(_._1)
         }
     }
+  }
 
   /** Media-range specificity per RFC 9110 Section 12.5.2: `type/subtype` (2) beats `type/*` (1)
     * beats `*/*` (0).
@@ -115,7 +136,7 @@ object ResponseNegotiation {
             segments.headOption.flatMap { typeSegment =>
               parseTypeSegment(typeSegment).map { pattern =>
                 val q = segments.tail.collectFirst {
-                  case s if s.startsWith("q=") || s.startsWith("Q=") =>
+                  case s if s.toLowerCase(Locale.ROOT).startsWith("q=") =>
                     s.drop(2).trim.toDoubleOption.getOrElse(0.0)
                 }.getOrElse(1.0)
                 AcceptEntry(pattern, q.min(1.0).max(0.0))
@@ -126,7 +147,7 @@ object ResponseNegotiation {
       .sortBy(-_.quality)
 
   private def parseTypeSegment(segment: String): Option[MediaType] = {
-    val parts = segment.split("/").toList.map(_.trim.toLowerCase)
+    val parts = segment.split("/").toList.map(_.trim.toLowerCase(Locale.ROOT))
     parts match {
       case main :: sub :: Nil if main.nonEmpty && sub.nonEmpty => Some(MediaType(main, sub))
       case _ => None

@@ -302,8 +302,83 @@ class RouterFeatureSpec extends FunSuite {
   given Encoder[Widget, XmlNode] = Encoder.derived
   given Encoder[Widget, YamlValue] = Encoder.derived
 
+  case class JsonWidget(id: Int)
+  given Encoder[JsonWidget, JsonValue] = Encoder.derived
+
   private def widgetHandler: (Header[Accept], Path[Int]) => Eru[Nothing, Ok[Widget]] =
     (_, id: Path[Int]) => Eru.succeed(Ok(Widget(id, "wrench")))
+
+  test("missing Accept header on a negotiating route defaults to JSON") {
+    val router = Router.builder.get("/widgets/:id", widgetHandler).build.getOrElse(fail("build failed"))
+    val response = run(router.toHandler, requestWith(Method.GET, "/widgets/7"))
+
+    assertEquals(response.status, StatusCode.Ok)
+    assertEquals(header(response, "Content-Type").map(_.takeWhile(_ != ';')), Some("application/json"))
+    assert(bodyText(response).contains("wrench"), s"Body: ${bodyText(response)}")
+  }
+
+  test("explicit Accept application/json keeps the JSON response") {
+    val router = Router.builder.get("/widgets/:id", widgetHandler).build.getOrElse(fail("build failed"))
+    val response = run(
+      router.toHandler,
+      requestWith(Method.GET, "/widgets/7", headerPairs = List("Accept" -> "application/json"))
+    )
+
+    assertEquals(response.status, StatusCode.Ok)
+    assertEquals(header(response, "Content-Type").map(_.takeWhile(_ != ';')), Some("application/json"))
+    assert(bodyText(response).contains("wrench"), s"Body: ${bodyText(response)}")
+  }
+
+  test("the handler receives application/json when Accept is absent") {
+    val handler: (Header[Accept], Path[Int]) => Eru[Nothing, Ok[String]] =
+      (accept: Header[Accept], _: Path[Int]) => Eru.succeed(Ok(accept.value))
+
+    val router = Router.builder.get("/echo-accept/:id", handler).build.getOrElse(fail("build failed"))
+    val response = run(router.toHandler, requestWith(Method.GET, "/echo-accept/7"))
+
+    assertEquals(response.status, StatusCode.Ok)
+    assertEquals(header(response, "Content-Type").map(_.takeWhile(_ != ';')), Some("application/json"))
+    assertEquals(bodyText(response), "\"application/json\"")
+  }
+
+  test("an exact Accept q=0 range excludes JSON in favor of XML behind a wildcard") {
+    val router = Router.builder.get("/widgets/:id", widgetHandler).build.getOrElse(fail("build failed"))
+    val response = run(
+      router.toHandler,
+      requestWith(
+        Method.GET,
+        "/widgets/7",
+        headerPairs = List("Accept" -> "application/json;q=0, */*;q=0.5")
+      )
+    )
+
+    assertEquals(response.status, StatusCode.Ok)
+    assertEquals(header(response, "Content-Type").map(_.takeWhile(_ != ';')), Some("application/xml"))
+    assert(bodyText(response).contains("wrench"), s"Body: ${bodyText(response)}")
+  }
+
+  test("a JSON-only negotiating route rejects JSON excluded by an exact q=0 range") {
+    val handler: (Header[Accept], Path[Int]) => Eru[Nothing, Ok[JsonWidget]] =
+      (_, id: Path[Int]) => Eru.succeed(Ok(JsonWidget(id)))
+
+    val router = Router.builder.get("/json-widgets/:id", handler).build.getOrElse(fail("build failed"))
+
+    val wildcardResponse = run(
+      router.toHandler,
+      requestWith(
+        Method.GET,
+        "/json-widgets/7",
+        headerPairs = List("Accept" -> "application/json;q=0, */*;q=0.5")
+      )
+    )
+    assertEquals(wildcardResponse.status.value, 406)
+
+    val exactResponse = run(
+      router.toHandler,
+      requestWith(Method.GET, "/json-widgets/7", headerPairs = List("Accept" -> "application/json;q=0"))
+    )
+    assertEquals(exactResponse.status.value, 406)
+  }
 
   test("Header[Accept] negotiates XML when an XmlNode encoder exists") {
     val router = Router.builder.get("/widgets/:id", widgetHandler).build.getOrElse(fail("build failed"))
