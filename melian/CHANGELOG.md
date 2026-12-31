@@ -27,6 +27,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Routes that declare `Header[Accept]` treat a missing `Accept` header as `application/json` and
+  pass `Accept("application/json")` to the handler, rather than answering 400 with a missing-header
+  extraction error.
+- `Accept` negotiation applies the most specific matching media range to each offered type before
+  comparing quality, so an exact `application/json;q=0` excludes JSON even when `*/*;q=0.5` or
+  `application/*;q=0.5` is present.
 - Router path parameters are bound from each matched route's own template parameter names, so
   routes that share a structural parameter position keep their parameter names regardless of
   insertion order.

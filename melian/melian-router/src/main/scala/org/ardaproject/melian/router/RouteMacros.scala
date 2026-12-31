@@ -895,12 +895,15 @@ object RouteMacros {
     pathStr: String,
     method: String
   ): Expr[MEru[A]] = {
+    import q.reflect.*
     val fh = summonOrAbort[org.ardaproject.melian.extraction.FromHeader[A]](
       method,
       pathStr,
       "header",
       s"FromHeader[${Type.show[A]}]"
     )
+    val isAccept =
+      TypeRepr.of[A].dealias =:= TypeRepr.of[org.ardaproject.melian.extraction.FromHeader.Accept]
     '{
       val headerName = $fh.headerName
       $request.headers.getFirst(headerName) match {
@@ -909,19 +912,30 @@ object RouteMacros {
             org.ardaproject.melian.RequestError.ExtractionFailed(Vector(err)): ErrType
           }
         case None =>
-          org.ardaproject.eru.Eru.fail(
-            org.ardaproject.melian.RequestError.ExtractionFailed(
-              Vector(
-                org.ardaproject.melian.ExtractionError(
-                  org.ardaproject.melian.ExtractionSource.Header,
-                  headerName,
-                  s"Missing required header: $headerName",
-                  None,
-                  None
+          ${
+            if isAccept then
+              '{
+                $fh.parse("application/json").mapError { err =>
+                  org.ardaproject.melian.RequestError.ExtractionFailed(Vector(err)): ErrType
+                }
+              }
+            else
+              '{
+                org.ardaproject.eru.Eru.fail(
+                  org.ardaproject.melian.RequestError.ExtractionFailed(
+                    Vector(
+                      org.ardaproject.melian.ExtractionError(
+                        org.ardaproject.melian.ExtractionSource.Header,
+                        headerName,
+                        s"Missing required header: $headerName",
+                        None,
+                        None
+                      )
+                    )
+                  ): ErrType
                 )
-              )
-            ): ErrType
-          )
+              }
+          }
       }
     }
   }
