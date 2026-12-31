@@ -270,7 +270,7 @@ error: Cannot bind POST /workspaces/:workspaceId to createWorkspace:
 
 For each handler parameter, the macro generates extraction code based on its marker type:
 
-**Path[T]**: Extracts the string segment from the matched URI position, passes it to `FromPathSegment[T].parse(segment)`.
+**Path[T]**: Extracts the string segment from the matched URI position, percent-decodes it as UTF-8 per RFC 3986, and passes the decoded value to `FromPathSegment[T].parse(segment)`. eru-http delivers raw byte-faithful paths; decoding runs once in the router after the trie matches the path and method, so `+` stays a literal plus. A malformed percent escape, invalid UTF-8, or a decoded `/` or `\` (`%2F`, `%5C`) produces a 400 path extraction error, and the handler does not run. Automatic `Created` Location derivation re-encodes substituted path parameters as RFC 3986 path segments.
 
 **Query[T]**: Extracts from `Uri.queryParam(name)`, passes to `FromQueryParam[T].parse(value)`. `Query[Option[T]]` makes the parameter optional.
 
@@ -328,7 +328,7 @@ The compiled router matches the request path and method together against registe
 
 ### Stage 3: Melian Extractor (Structural)
 
-The compile-time-generated extractor pulls path segments, query parameters, and headers from the typed `Request[Body]`. These are structural extractions from eru-http's typed `Uri`, `Headers`, and `Method` -- no string parsing required beyond path segment coercion via `FromPathSegment[T]`.
+The compile-time-generated extractor pulls path segments, query parameters, and headers from the typed `Request[Body]`. eru-http delivers raw byte-faithful paths; the router percent-decodes each matched path parameter as UTF-8 per RFC 3986 before `FromPathSegment[T]` runs, so extraction receives decoded values and `+` stays a literal plus. Malformed escapes, invalid UTF-8, and encoded path separators (`%2F`, `%5C`) answer 400 path extraction errors without invoking the handler. Automatic `Created` Location derivation re-encodes substituted path parameters as RFC 3986 path segments.
 
 ### Stage 4: Rumil (Syntax)
 

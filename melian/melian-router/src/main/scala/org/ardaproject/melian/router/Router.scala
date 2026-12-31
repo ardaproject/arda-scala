@@ -24,20 +24,27 @@ final class Router private[router] (
           HttpError.InvalidResponse(InvalidResponse(e.toString, "RFC 9110 Section 15.5.6"))
         }
 
-      case RouteTrie.LookupResult.Matched(entry, pathParams) =>
-        entry
-          .handler(request, pathParams)
-          .recoverWith { case e: RequestError =>
-            Eru.succeed(renderRequestError(e))
-          }
-          .mapError {
-            case e: HttpError => e
-            case e => HttpError.ProtocolError(e.toString, "unexpected")
-          }
-          .flatMap { response =>
+      case RouteTrie.LookupResult.Matched(entry, rawPathParams) =>
+        PathSegmentCodec.decodeAll(rawPathParams) match {
+          case Left(errors) =>
+            val response = renderRequestError(RequestError.ExtractionFailed(errors))
             if request.method == Method.HEAD then stripBody(response)
             else Eru.succeed(response)
-          }
+          case Right(pathParams) =>
+            entry
+              .handler(request, pathParams)
+              .recoverWith { case e: RequestError =>
+                Eru.succeed(renderRequestError(e))
+              }
+              .mapError {
+                case e: HttpError => e
+                case e => HttpError.ProtocolError(e.toString, "unexpected")
+              }
+              .flatMap { response =>
+                if request.method == Method.HEAD then stripBody(response)
+                else Eru.succeed(response)
+              }
+        }
     }
   }
 

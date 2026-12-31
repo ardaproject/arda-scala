@@ -1298,7 +1298,8 @@ object RouteMacros {
       case Right(parsed) =>
         parsed.segments.map {
           case PathTemplate.Segment.Literal(v) => v
-          case PathTemplate.Segment.Param(name) => pathParams.getOrElse(name, name)
+          case PathTemplate.Segment.Param(name) =>
+            PathSegmentCodec.encodeSegment(pathParams.getOrElse(name, name))
         }.mkString("/", "/", "")
       case Left(_) => pathTemplate
     }
