@@ -94,6 +94,78 @@ class TrampolineWrapperMemoStackSafety extends FunSuite {
       }
     )
 
+  // Strict grammars fail at the innermost level after recursing Depth levels: each wrapper frame
+  // on the recursion path sees the failure arm. Partial grammars recover at the base so every
+  // outer wrapper frame sees a LazyPartial.
+  private val BalancedWithoutX = ("(" * Depth) + (")" * Depth)
+  private val XToken: GreenNode = Token(TokenKind.Identifier, "x")
+
+  private lazy val ruleStrictAtom: Parser[ParseError, Int] =
+    rule {
+      (char('(') ~ ruleStrictAtom ~ char(')')).map { case ((_, inner), _) => inner + 1 }
+    }
+
+  private lazy val rulePartialAtom: Parser[ParseError, Int] =
+    rule {
+      (char('(') ~ rulePartialAtom ~ char(')')).map { case ((_, inner), _) => inner + 1 }
+        .recover(char('x').map(_ => 0))
+    }
+
+  private lazy val memoStrictAtom: Parser[ParseError, Int] =
+    defer {
+      (char('(') ~ memoStrictAtom ~ char(')')).map { case ((_, inner), _) => inner + 1 }
+    }.memoize
+
+  private lazy val memoPartialAtom: Parser[ParseError, Int] =
+    defer {
+      (char('(') ~ memoPartialAtom ~ char(')')).map { case ((_, inner), _) => inner + 1 }
+        .recover(char('x').map(_ => 0))
+    }.memoize
+
+  private lazy val traceStrictAtom: Parser[ParseError, Int] =
+    org.ardaproject.rumil.core.trace(
+      defer { (char('(') ~ traceStrictAtom ~ char(')')).map { case ((_, inner), _) => inner + 1 } },
+      "parenStrict"
+    )
+
+  private lazy val tracePartialAtom: Parser[ParseError, Int] =
+    org.ardaproject.rumil.core.trace(
+      defer {
+        (char('(') ~ tracePartialAtom ~ char(')')).map { case ((_, inner), _) => inner + 1 }
+          .recover(char('x').map(_ => 0))
+      },
+      "parenPartial"
+    )
+
+  private lazy val debugStrictAtom: Parser[ParseError, Int] =
+    org.ardaproject.rumil.core.debug(
+      defer { (char('(') ~ debugStrictAtom ~ char(')')).map { case ((_, inner), _) => inner + 1 } },
+      "parenStrict"
+    )
+
+  private lazy val debugPartialAtom: Parser[ParseError, Int] =
+    org.ardaproject.rumil.core.debug(
+      defer {
+        (char('(') ~ debugPartialAtom ~ char(')')).map { case ((_, inner), _) => inner + 1 }
+          .recover(char('x').map(_ => 0))
+      },
+      "parenPartial"
+    )
+
+  private lazy val internTokenStrictAtom: Parser[ParseError, GreenNode] =
+    internToken(defer { char('(') *> internTokenStrictAtom <* char(')') })
+
+  private lazy val internTreeStrictAtom: Parser[ParseError, GreenNode] =
+    internTree(defer { char('(') *> internTreeStrictAtom <* char(')') })
+
+  private lazy val internTokenPartialAtom: Parser[ParseError, GreenNode] =
+    internToken(
+      defer {
+        (char('(') *> internTokenPartialAtom <* char(')'))
+          .recover(char('x').map(_ => XToken))
+      }
+    )
+
   test("ruleParens: depth 50000") {
     val r = runDeep("ruleParens") { ruleAtom.run(DeepInput) }
     assert(r.isSuccess, s"ruleParens failed or overflowed: ${r.getClass.getSimpleName}")
@@ -138,6 +210,111 @@ class TrampolineWrapperMemoStackSafety extends FunSuite {
     assert(r.isSuccess, s"internTreeParens failed or overflowed: ${r.getClass.getSimpleName}")
     assertEquals(r.toOption, Some(Token(TokenKind.Identifier, "x")))
     assertEquals(consumedOf(r), DeepInput.length)
+  }
+
+  test("rule strict failure: depth 50000") {
+    val r = runDeep("ruleStrictFail") { ruleStrictAtom.run(BalancedWithoutX) }
+    assert(r.isFailure, s"ruleStrictFail should fail: ${r.getClass.getSimpleName}")
+    assertEquals(r.errors.length, 1)
+    r match {
+      case Result.Failure(_, furthest) => assertEquals(furthest.offset, Depth)
+      case other => fail(s"expected Failure, got $other")
+    }
+  }
+
+  test("memoize strict failure: depth 50000") {
+    val r = runDeep("memoStrictFail") { memoStrictAtom.run(BalancedWithoutX) }
+    assert(r.isFailure, s"memoStrictFail should fail: ${r.getClass.getSimpleName}")
+    assertEquals(r.errors.length, 1)
+    r match {
+      case Result.Failure(_, furthest) => assertEquals(furthest.offset, Depth)
+      case other => fail(s"expected Failure, got $other")
+    }
+  }
+
+  test("rule partial: depth 50000") {
+    val r = runDeep("rulePartial") { rulePartialAtom.run(DeepInput) }
+    assert(r.isPartial, s"rulePartial should be Partial: ${r.getClass.getSimpleName}")
+    assertEquals(r.toOption, Some(Depth))
+    assertEquals(consumedOf(r), DeepInput.length)
+    assertEquals(r.errors.length, 1)
+  }
+
+  test("memoize partial: depth 50000") {
+    val r = runDeep("memoPartial") { memoPartialAtom.run(DeepInput) }
+    assert(r.isPartial, s"memoPartial should be Partial: ${r.getClass.getSimpleName}")
+    assertEquals(r.toOption, Some(Depth))
+    assertEquals(consumedOf(r), DeepInput.length)
+    assertEquals(r.errors.length, 1)
+  }
+
+  test("trace strict failure: depth 50000") {
+    withDiscardedErr {
+      val r = runDeep("traceStrictFail") { traceStrictAtom.run(BalancedWithoutX) }
+      assert(r.isFailure, s"traceStrictFail should fail: ${r.getClass.getSimpleName}")
+      assertEquals(r.errors.length, 1)
+      r match {
+        case Result.Failure(_, furthest) => assertEquals(furthest.offset, Depth)
+        case other => fail(s"expected Failure, got $other")
+      }
+    }
+  }
+
+  test("debug strict failure: depth 50000") {
+    withDiscardedErr {
+      val r = runDeep("debugStrictFail") { debugStrictAtom.run(BalancedWithoutX) }
+      assert(r.isFailure, s"debugStrictFail should fail: ${r.getClass.getSimpleName}")
+      assertEquals(r.errors.length, 1)
+      r match {
+        case Result.Failure(_, furthest) => assertEquals(furthest.offset, Depth)
+        case other => fail(s"expected Failure, got $other")
+      }
+    }
+  }
+
+  test("trace partial: depth 50000") {
+    withDiscardedErr {
+      val r = runDeep("tracePartial") { tracePartialAtom.run(DeepInput) }
+      assert(r.isPartial, s"tracePartial should be Partial: ${r.getClass.getSimpleName}")
+      assertEquals(r.toOption, Some(Depth))
+      assertEquals(consumedOf(r), DeepInput.length)
+      assertEquals(r.errors.length, 1)
+    }
+  }
+
+  test("debug partial: depth 50000") {
+    withDiscardedErr {
+      val r = runDeep("debugPartial") { debugPartialAtom.run(DeepInput) }
+      assert(r.isPartial, s"debugPartial should be Partial: ${r.getClass.getSimpleName}")
+      assertEquals(r.toOption, Some(Depth))
+      assertEquals(consumedOf(r), DeepInput.length)
+      assertEquals(r.errors.length, 1)
+    }
+  }
+
+  test("internToken and internTree strict failure: depth 50000") {
+    val tokenR = runDeep("internTokenStrictFail") { internTokenStrictAtom.run(BalancedWithoutX) }
+    assert(tokenR.isFailure, s"internTokenStrictFail should fail: ${tokenR.getClass.getSimpleName}")
+    assertEquals(tokenR.errors.length, 1)
+    tokenR match {
+      case Result.Failure(_, furthest) => assertEquals(furthest.offset, Depth)
+      case other => fail(s"expected Failure, got $other")
+    }
+    val treeR = runDeep("internTreeStrictFail") { internTreeStrictAtom.run(BalancedWithoutX) }
+    assert(treeR.isFailure, s"internTreeStrictFail should fail: ${treeR.getClass.getSimpleName}")
+    assertEquals(treeR.errors.length, 1)
+    treeR match {
+      case Result.Failure(_, furthest) => assertEquals(furthest.offset, Depth)
+      case other => fail(s"expected Failure, got $other")
+    }
+  }
+
+  test("internToken partial: depth 50000") {
+    val r = runDeep("internTokenPartial") { internTokenPartialAtom.run(DeepInput) }
+    assert(r.isPartial, s"internTokenPartial should be Partial: ${r.getClass.getSimpleName}")
+    assertEquals(r.toOption, Some(XToken))
+    assertEquals(consumedOf(r), DeepInput.length)
+    assertEquals(r.errors.length, 1)
   }
 
   test("TraceFrame works under many, or, and flatMap") {
