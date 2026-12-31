@@ -56,11 +56,13 @@ object XPathEval {
     * measurement, not a CI benchmark). Document traversal ([[descendantText]] and [[stringValue]])
     * is iterative and linear in the visited nodes, and memory is proportional to the document model
     * and the accumulated result. Operations over node-sets retain their sorting and merging costs.
-    * Axis evaluation through [[walkAxis]] uses parent walks (`isDescendantOf`) for
-    * [[Axis.Descendant]], [[Axis.Following]], [[Axis.Preceding]], and [[Axis.DescendantOrSelf]], so
-    * time is O(n·depth) on deep documents; `Document.parentOf` binary-searches interval starts and
-    * scans backward over ended intervals (O(depth) per call on nested shapes, more when many
-    * preceding siblings have ended). Both are stack-safe loops.
+    * Axis evaluation through [[walkAxis]] tests containment for [[Axis.Descendant]],
+    * [[Axis.DescendantOrSelf]], [[Axis.Following]], and [[Axis.Preceding]] with an O(1) interval
+    * check using `ElementNode.order`/`endOrder` and `Document.order`; an axis scan is linear in the
+    * visited node count, plus node-set sorting and merging costs where the caller applies them.
+    * Parent and ancestor axes still walk the parent chain. `Document.parentOf` binary-searches
+    * interval starts and scans backward over ended intervals (O(depth) per call on nested shapes,
+    * more when many preceding siblings or subtrees have ended), and both loops are stack-safe.
     */
   def eval(expr: XPathExpr, doc: XmlDocument): Either[XPathError, XPathValue] = {
     val document = wrapDocument(doc)
@@ -299,9 +301,10 @@ object XPathEval {
 
   /** Axis walk. Forward axes return nodes in document order; reverse axes in reverse document order
     * (predicate proximity positions follow). [[Axis.Descendant]], [[Axis.Following]],
-    * [[Axis.Preceding]], and [[Axis.DescendantOrSelf]] test containment with the parent walk in
-    * `isDescendantOf`, giving O(n·depth) time in node count and document depth on deep documents;
-    * the walk itself is an iterative loop.
+    * [[Axis.Preceding]], and [[Axis.DescendantOrSelf]] test containment in O(1) per node with the
+    * element subtree interval `[order, endOrder)` and `Document.order`; an axis scan is linear in
+    * the visited node count. [[Axis.Parent]], [[Axis.Ancestor]], and [[Axis.AncestorOrSelf]] still
+    * navigate through the parent chain. The walk is an iterative loop.
     */
   private[xpath] def walkAxis(axis: Axis, node: XNode): List[XNode] = {
     val doc = node.doc
@@ -364,14 +367,10 @@ object XPathEval {
     }
   }
 
-  private def isDescendantOf(n: XNode, ancestor: XNode): Boolean = {
-    var cur = n.parent
-    var found = false
-    while cur.isDefined && !found do {
-      if cur.get eq ancestor then found = true
-      else cur = cur.get.parent
-    }
-    found
+  private def isDescendantOf(n: XNode, ancestor: XNode): Boolean = ancestor match {
+    case e: ElementNode => (n ne e) && n.order > e.order && n.order < e.endOrder
+    case _: Document => n.order > 0
+    case _ => false
   }
 
   private def isAncestorOf(n: XNode, maybeDescendant: XNode): Boolean =
