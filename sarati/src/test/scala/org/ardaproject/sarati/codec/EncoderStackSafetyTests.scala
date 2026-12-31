@@ -22,6 +22,11 @@ class EncoderStackSafetyTests extends FunSuite {
   private case class MNode(value: Int, children: Map[String, MNode])
   private case class ONode(value: Int, next: Option[ONode])
 
+  private enum RecNode {
+    case Leaf(value: Int)
+    case Branch(child: RecNode)
+  }
+
   private def tag(value: Any): String = value.getClass.getSimpleName
 
   private def deepList(): LNode = {
@@ -69,6 +74,16 @@ class EncoderStackSafetyTests extends FunSuite {
     var i = 1
     while i < depth do {
       node = ONode(i, Some(node))
+      i += 1
+    }
+    node
+  }
+
+  private def deepRecNode(): RecNode = {
+    var node: RecNode = RecNode.Leaf(0)
+    var i = 1
+    while i < depth do {
+      node = RecNode.Branch(node)
       i += 1
     }
     node
@@ -299,6 +314,137 @@ class EncoderStackSafetyTests extends FunSuite {
     case other => fail(s"XML: expected empty Text or <object>, got ${tag(other)}")
   }
 
+  private def verifyJsonSum(root: JsonValue): Unit = {
+    var current: JsonValue = root
+    var level = 0
+    var done = false
+    while !done do {
+      current match {
+        case JsonValue.Object(fields) =>
+          fields.get("_type") match {
+            case Some(JsonValue.Str("Branch")) =>
+              fields.get("child") match {
+                case Some(next) =>
+                  if level >= depth - 1 then fail(s"JSON sum: expected leaf at level $level")
+                  current = next
+                  level += 1
+                case other => fail(s"JSON sum: child field ${tag(other.getOrElse("missing"))}")
+              }
+            case Some(JsonValue.Str("Leaf")) =>
+              fields.get("value") match {
+                case Some(JsonValue.Number(v, _)) =>
+                  val expected = (depth - 1 - level).toDouble
+                  if v != expected then fail(s"JSON sum level $level: expected value $expected, got $v")
+                case other => fail(s"JSON sum: value field ${tag(other.getOrElse("missing"))}")
+              }
+              if level != depth - 1 then fail(s"JSON sum: leaf at level $level, expected ${depth - 1}")
+              done = true
+            case other => fail(s"JSON sum: _type field ${tag(other.getOrElse("missing"))}")
+          }
+        case other => fail(s"JSON sum: expected Object, got ${tag(other)}")
+      }
+    }
+  }
+
+  private def verifyYamlSum(root: YamlValue): Unit = {
+    var current: YamlValue = root
+    var level = 0
+    var done = false
+    while !done do {
+      current match {
+        case YamlValue.Mapping(fields) =>
+          fields.get("_type") match {
+            case Some(YamlValue.String("Branch")) =>
+              fields.get("child") match {
+                case Some(next) =>
+                  if level >= depth - 1 then fail(s"YAML sum: expected leaf at level $level")
+                  current = next
+                  level += 1
+                case other => fail(s"YAML sum: child field ${tag(other.getOrElse("missing"))}")
+              }
+            case Some(YamlValue.String("Leaf")) =>
+              fields.get("value") match {
+                case Some(YamlValue.Integer(v)) =>
+                  val expected = (depth - 1 - level).toLong
+                  if v != expected then fail(s"YAML sum level $level: expected value $expected, got $v")
+                case other => fail(s"YAML sum: value field ${tag(other.getOrElse("missing"))}")
+              }
+              if level != depth - 1 then fail(s"YAML sum: leaf at level $level, expected ${depth - 1}")
+              done = true
+            case other => fail(s"YAML sum: _type field ${tag(other.getOrElse("missing"))}")
+          }
+        case other => fail(s"YAML sum: expected Mapping, got ${tag(other)}")
+      }
+    }
+  }
+
+  private def verifyTomlSum(root: TomlValue): Unit = {
+    var current: TomlValue = root
+    var level = 0
+    var done = false
+    while !done do {
+      current match {
+        case TomlValue.InlineTable(fields) =>
+          fields.get("_type") match {
+            case Some(TomlValue.String("Branch")) =>
+              fields.get("child") match {
+                case Some(next) =>
+                  if level >= depth - 1 then fail(s"TOML sum: expected leaf at level $level")
+                  current = next
+                  level += 1
+                case other => fail(s"TOML sum: child field ${tag(other.getOrElse("missing"))}")
+              }
+            case Some(TomlValue.String("Leaf")) =>
+              fields.get("value") match {
+                case Some(TomlValue.Integer(v)) =>
+                  val expected = (depth - 1 - level).toLong
+                  if v != expected then fail(s"TOML sum level $level: expected value $expected, got $v")
+                case other => fail(s"TOML sum: value field ${tag(other.getOrElse("missing"))}")
+              }
+              if level != depth - 1 then fail(s"TOML sum: leaf at level $level, expected ${depth - 1}")
+              done = true
+            case other => fail(s"TOML sum: _type field ${tag(other.getOrElse("missing"))}")
+          }
+        case other => fail(s"TOML sum: expected InlineTable, got ${tag(other)}")
+      }
+    }
+  }
+
+  private def verifyXmlSum(root: XmlNode): Unit = {
+    var current: XmlNode = root
+    var level = 0
+    var done = false
+    while !done do {
+      current match {
+        case XmlNode.Element((_, local), _, children) if local == "object" =>
+          val byName = children.collect { case e @ XmlNode.Element((_, name), _, _) =>
+            name -> e
+          }.toMap
+          byName.get("_type") match {
+            case Some(XmlNode.Element(_, _, List(XmlNode.Text("Branch")))) =>
+              byName.get("child") match {
+                case Some(XmlNode.Element(_, _, List(next))) =>
+                  if level >= depth - 1 then fail(s"XML sum: expected leaf at level $level")
+                  current = next
+                  level += 1
+                case other => fail(s"XML sum: child field ${tag(other.getOrElse("missing"))}")
+              }
+            case Some(XmlNode.Element(_, _, List(XmlNode.Text("Leaf")))) =>
+              byName.get("value") match {
+                case Some(XmlNode.Element(_, _, List(XmlNode.Text(content)))) =>
+                  val expected = (depth - 1 - level).toString
+                  if content != expected then fail(s"XML sum level $level: expected value $expected, got $content")
+                case other => fail(s"XML sum: value field ${tag(other.getOrElse("missing"))}")
+              }
+              if level != depth - 1 then fail(s"XML sum: leaf at level $level, expected ${depth - 1}")
+              done = true
+            case other => fail(s"XML sum: _type field ${tag(other.getOrElse("missing"))}")
+          }
+        case other => fail(s"XML sum: expected <object>, got ${tag(other)}")
+      }
+    }
+  }
+
   // JSON
 
   test("JSON encodes List-recursive product at 50,000 depth") {
@@ -419,5 +565,31 @@ class EncoderStackSafetyTests extends FunSuite {
     import XmlEncoders.given
     given Encoder[ONode, XmlNode] = Encoder.derived
     verifyXml(Encoder[ONode, XmlNode].encode(deepOption()), "next")(xmlOptionStep)
+  }
+
+  // Recursive derived sum
+
+  test("JSON encodes recursive-sum ADT at 50,000 depth") {
+    import JsonEncoders.given
+    given Encoder[RecNode, JsonValue] = Encoder.derived
+    verifyJsonSum(Encoder[RecNode, JsonValue].encode(deepRecNode()))
+  }
+
+  test("YAML encodes recursive-sum ADT at 50,000 depth") {
+    import YamlEncoders.given
+    given Encoder[RecNode, YamlValue] = Encoder.derived
+    verifyYamlSum(Encoder[RecNode, YamlValue].encode(deepRecNode()))
+  }
+
+  test("TOML encodes recursive-sum ADT at 50,000 depth") {
+    import TomlEncoders.given
+    given Encoder[RecNode, TomlValue] = Encoder.derived
+    verifyTomlSum(Encoder[RecNode, TomlValue].encode(deepRecNode()))
+  }
+
+  test("XML encodes recursive-sum ADT at 50,000 depth") {
+    import XmlEncoders.given
+    given Encoder[RecNode, XmlNode] = Encoder.derived
+    verifyXmlSum(Encoder[RecNode, XmlNode].encode(deepRecNode()))
   }
 }

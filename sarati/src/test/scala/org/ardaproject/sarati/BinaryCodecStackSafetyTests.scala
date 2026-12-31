@@ -359,4 +359,39 @@ class BinaryCodecStackSafetyTests extends munit.FunSuite {
       s"BinaryCodecStackSafetyTests TreeManual depth=$depth bytes=${bytes.length} decodeMs=$decodeMs"
     )
   }
+
+  test("deep Option decode rejects an invalid option tag at 50,000 depth") {
+    val valid = manualOptBytes(depth)
+    val bytes = valid.clone()
+    bytes(bytes.length - 1) = 0x02.toByte
+    summon[SaratiCodec[OptNode]].decode(IArray.unsafeFromArray(bytes)) match {
+      case Left(SaratiError.ParseError(message)) =>
+        assertEquals(message, "Invalid option tag: 2")
+      case Right(_) => fail("expected ParseError, got Right")
+      case Left(err) => fail(s"expected ParseError, got ${err.message}")
+    }
+  }
+
+  test("deep list decode reports truncated input at 50,000 depth") {
+    val valid = manualListBytes(depth)
+    val bytes = java.util.Arrays.copyOf(valid, valid.length - 1)
+    summon[SaratiCodec[LNode]].decode(IArray.unsafeFromArray(bytes)) match {
+      case Left(SaratiError.Eof(position)) =>
+        assertEquals(position, bytes.length)
+      case Right(_) => fail("expected Eof, got Right")
+      case Left(err) => fail(s"expected Eof, got ${err.message}")
+    }
+  }
+
+  test("deep sum decode rejects an invalid ordinal at 50,000 depth") {
+    val valid = manualTreeBytes(depth)
+    val bytes = valid.clone()
+    bytes(bytes.length - 1) = 0x0a.toByte
+    summon[SaratiCodec[Tree]].decode(IArray.unsafeFromArray(bytes)) match {
+      case Left(SaratiError.ParseError(message)) =>
+        assertEquals(message, "Invalid ordinal: 5")
+      case Right(_) => fail("expected ParseError, got Right")
+      case Left(err) => fail(s"expected ParseError, got ${err.message}")
+    }
+  }
 }
