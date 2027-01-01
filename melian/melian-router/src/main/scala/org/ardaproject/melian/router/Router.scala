@@ -2,16 +2,17 @@ package org.ardaproject.melian.router
 
 import org.ardaproject.eru.Eru
 import org.ardaproject.eru.http.*
-import org.ardaproject.melian.{RequestError, ResponseContentType}
+import org.ardaproject.melian.{ErrorSanitizer, RequestError, ResponseContentType}
 
 /** Compiled router that dispatches HTTP requests via a segment trie.
   *
   * Produces a handler function compatible with eru-http's RequestHandler type. RequestErrors from
-  * the Girdle pipeline are rendered as 400 Bad Request responses with RFC 9457 problem details.
+  * the Girdle pipeline render through `ErrorSanitizer.production` by default, hiding client values
+  * and internal details; pass `ErrorSanitizer.development` explicitly to opt into detailed errors.
   */
 final class Router private[router] (
   private val trie: RouteTrie,
-  private val sanitizer: org.ardaproject.melian.ErrorSanitizer = summon[org.ardaproject.melian.ErrorSanitizer]
+  private val sanitizer: ErrorSanitizer = ErrorSanitizer.production
 ) {
 
   def toHandler: Request[Body] => Eru[HttpError, Response[Body]] = { (request: Request[Body]) =>
@@ -75,8 +76,14 @@ object Router {
 
   def builder: RouterBuilder = RouterBuilder()
 
+  /** Builds a router from already-registered route entries, using `ErrorSanitizer.production` when
+    * no sanitizer is supplied.
+    *
+    * Pass `ErrorSanitizer.development` explicitly to opt into detailed error responses:
+    * `fromRoutes(routes)(using ErrorSanitizer.development)`.
+    */
   def fromRoutes(routes: Vector[RouteEntry])(using
-    sanitizer: org.ardaproject.melian.ErrorSanitizer
+    sanitizer: ErrorSanitizer = ErrorSanitizer.production
   ): Either[String, Router] =
     RouteTrie.build(routes).map(trie => new Router(trie, sanitizer))
 }

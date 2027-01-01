@@ -1080,7 +1080,11 @@ class RouterBuilderSpec extends FunSuite {
     val handler: Query["status", SpecStatus] => Eru[Nothing, Ok[String]] =
       (status: Query["status", SpecStatus]) => Eru.succeed(Ok(s"status-${status}"))
 
-    val router = Router.builder.get("/widgets", handler).build.getOrElse(fail("build failed"))
+    // M11: this test asserts development-only accepted-label details.
+    val router = Router.builder
+      .get("/widgets", handler)
+      .build(using ErrorSanitizer.development)
+      .getOrElse(fail("build failed"))
     val response = run(router.toHandler, requestWithQuery(Method.GET, "/widgets?status=active"))
 
     assertEquals(response.status, StatusCode.BadRequest)
@@ -1407,7 +1411,11 @@ class RouterBuilderSpec extends FunSuite {
         Eru.succeed(Ok(name))
       }
 
-    val router = Router.builder.get("/p/:name", handler).build.getOrElse(fail("build failed"))
+    // M11: this test asserts development-only path decoder details.
+    val router = Router.builder
+      .get("/p/:name", handler)
+      .build(using ErrorSanitizer.development)
+      .getOrElse(fail("build failed"))
     List("/p/%ZZ", "/p/%", "/p/%2").foreach { path =>
       val response = run(router.toHandler, requestWith(Method.GET, path))
       assertPathExtractionError(
@@ -1427,7 +1435,11 @@ class RouterBuilderSpec extends FunSuite {
         Eru.succeed(Ok(name))
       }
 
-    val router = Router.builder.get("/p/:name", handler).build.getOrElse(fail("build failed"))
+    // M11: this test asserts development-only path decoder details.
+    val router = Router.builder
+      .get("/p/:name", handler)
+      .build(using ErrorSanitizer.development)
+      .getOrElse(fail("build failed"))
     List("/p/%C3%28", "/p/%FF").foreach { path =>
       val response = run(router.toHandler, requestWith(Method.GET, path))
       assertPathExtractionError(
@@ -1447,7 +1459,11 @@ class RouterBuilderSpec extends FunSuite {
         Eru.succeed(Ok(name))
       }
 
-    val router = Router.builder.get("/p/:name", handler).build.getOrElse(fail("build failed"))
+    // M11: this test asserts development-only path decoder details.
+    val router = Router.builder
+      .get("/p/:name", handler)
+      .build(using ErrorSanitizer.development)
+      .getOrElse(fail("build failed"))
     List("/p/a%2Fb", "/p/a%5Cb", "/p/a%2fb", "/p/a%5cb").foreach { path =>
       val response = run(router.toHandler, requestWith(Method.GET, path))
       assertPathExtractionError(response, "name", "Encoded path separator in path parameter 'name'")
