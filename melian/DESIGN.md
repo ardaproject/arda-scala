@@ -879,6 +879,7 @@ MelianServer.withAcme(
     contactEmail = "admin@example.com",
     staging = false,                // true for Let's Encrypt staging
     storePath = Path.of("./certs"), // persistent certificate storage
+    keyStorePassword = sys.env("ACME_KEYSTORE_PASSWORD"), // required, no default
   ),
   HttpServerConfig.localhost,
   router,
@@ -887,6 +888,8 @@ MelianServer.withAcme(
   server.start.map(println)
 }
 ```
+
+`keyStorePassword` is required and has no default. Construction rejects an empty or whitespace-only value with `IllegalArgumentException`, and `withAcme` forwards the caller-supplied password to `eru-http-acme`'s `AcmeConfig`.
 
 Under the hood: `eru-http-acme` runs the RFC 8555 client (ES256 JWS, nonce management), persists the account key and issued material, and builds a PKCS12 keystore; the renewal loop re-issues before expiry and swaps the produced `TlsConfig`. The HTTP-01 challenge responder answers `/.well-known/acme-challenge/<token>` on the listener `withAcme` starts on `http01Port` (ACME validates on port 80). A still-valid stored certificate is reused without ACME traffic, so restarts are cheap. Melian doesn't manage TLS itself.
 
