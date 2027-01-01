@@ -18,6 +18,10 @@ All notable changes to this project are documented here. The format follows [Kee
   munit 1.3.7 replaces munit 1.3.6. The server middleware uses eru-http's `Cookie.of` and
   `ETag.of` APIs. The six Melian projects use the strict scalafix configuration, and
   `melianDocCoverage` enforces the scaladoc coverage ratchet.
+- `Csrf.Config` adds `httpOnly` (default `true`) and `tokenResponseHeader` (default
+  `Some("X-CSRF-Token")`). Safe responses carry the current or newly issued token in that header
+  for single-page app clients, and `httpOnly = false` with `tokenResponseHeader = None` is the
+  readable-cookie mode.
 
 ### Changed
 

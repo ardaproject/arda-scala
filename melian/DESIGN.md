@@ -981,13 +981,22 @@ val app = Csrf.middleware(Csrf.Config(
   headerName = "X-CSRF-Token",
   secureCookie = true,
   sameSite = SameSite.Strict,
+  httpOnly = true,
+  tokenResponseHeader = Some("X-CSRF-Token"),
 ))(router.toHandler)
 ```
 
-Safe requests (GET, HEAD, OPTIONS, TRACE, QUERY) pass through; when the browser has no CSRF cookie
-yet, a cryptographically random token is issued via `Set-Cookie` (Secure, HttpOnly, SameSite).
-State-changing requests must present the same token in the cookie and the header; anything else
-answers 403 Forbidden. The comparison is constant-time.
+Safe requests (GET, HEAD, OPTIONS, TRACE, QUERY) pass through. When the browser has no CSRF cookie
+yet, a cryptographically random token is issued via `Set-Cookie` (`Secure`, `HttpOnly` when
+`httpOnly` is true, `SameSite`). When `tokenResponseHeader` is `Some(name)`, safe responses carry
+the current or newly issued token in that header, so a single-page app can read the token and
+return it in `headerName`; the token response header is set on safe responses only. State-changing
+requests must present the same token in the cookie and in `headerName`; anything else answers 403
+Forbidden. The comparison is constant-time.
+
+`httpOnly` defaults to `true`. Setting `httpOnly = false` and `tokenResponseHeader = None` lets
+JavaScript read the CSRF cookie directly (readable-cookie mode); this removes the `HttpOnly` XSS
+mitigation for the token.
 
 ### 14.7 Session Management
 
