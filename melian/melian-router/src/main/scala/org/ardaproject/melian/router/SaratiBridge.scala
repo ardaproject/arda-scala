@@ -18,7 +18,10 @@ import org.ardaproject.sarati.codec.{Decoder, Encoder}
   */
 object SaratiBridge {
 
-  val MaxJsonDepth: Int = 64
+  /** Maximum JSON container nesting depth accepted by [[decodeJsonBody]]; shared with XML, YAML,
+    * and WebSocket inbound decoding through [[DepthGuard.MaxDepth]].
+    */
+  val MaxJsonDepth: Int = DepthGuard.MaxDepth
 
   final case class DecodeResult[A](value: A, warnings: List[String]) derives CanEqual
 
@@ -88,17 +91,12 @@ object SaratiBridge {
 
   // --- JSON depth guard (security: prevents stack overflow from nested payloads) ---
 
+  // Runs after the stack-safe Rumil parser and stops as soon as the AST exceeds the shared
+  // 64-level limit, before Sarati decode.
   private def guardDepth(json: JsonValue): Eru[DecodeError, JsonValue] =
-    if depth(json) > MaxJsonDepth then Eru.fail(DecodeError(s"JSON nesting depth exceeds limit of $MaxJsonDepth", None))
+    if DepthGuard.exceedsJson(json) then
+      Eru.fail(DecodeError(s"JSON nesting depth exceeds limit of $MaxJsonDepth", None))
     else Eru.succeed(json)
-
-  private def depth(json: JsonValue): Int = json match {
-    case JsonValue.Array(elements) =>
-      if elements.isEmpty then 1 else 1 + elements.iterator.map(depth).max
-    case JsonValue.Object(fields) =>
-      if fields.isEmpty then 1 else 1 + fields.valuesIterator.map(depth).max
-    case _ => 0
-  }
 
   // --- Sarati decode with warning accumulation ---
 

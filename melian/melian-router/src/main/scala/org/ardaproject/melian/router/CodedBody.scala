@@ -39,10 +39,10 @@ object CodedBody {
     else
       ContentTypeValidation.require(headers, codedMediaTypes).flatMap { mediaType =>
         if mediaType.mainType == "application" && mediaType.subType == "xml" then
-          decodeParsed[A, XmlNode](body, strict)(parseXmlRoot, xmlDepth)(coded.xml, validator)
+          decodeParsed[A, XmlNode](body, strict)(parseXmlRoot, DepthGuard.exceedsXml)(coded.xml, validator)
         else if mediaType.mainType == "application" && mediaType.subType == "yaml" then
-          decodeParsed[A, YamlValue](body, strict)(parseYamlRoot, yamlDepth)(coded.yaml, validator)
-        else decodeParsed[A, JsonValue](body, strict)(parseJsonText, jsonDepth)(coded.json, validator)
+          decodeParsed[A, YamlValue](body, strict)(parseYamlRoot, DepthGuard.exceedsYaml)(coded.yaml, validator)
+        else decodeParsed[A, JsonValue](body, strict)(parseJsonText, DepthGuard.exceedsJson)(coded.json, validator)
       }
   private def parseJsonText(t: String): RumilResult[ParseError, JsonValue] = parseJson(t)
 
@@ -65,14 +65,14 @@ object CodedBody {
     strict: Boolean
   )(
     parse: String => RumilResult[ParseError, AST],
-    depthOf: AST => Int
+    exceeds: AST => Boolean
   )(dec: Decoder[AST, A], validator: Validator[A]): Eru[RequestError, SaratiBridge.DecodeResult[A]] =
     readText(body).mapError(e => RequestError.DecodeFailed(List(e.message))).flatMap { t =>
       parse(t) match {
-        case RumilResult.Success(ast, _) => decodeGuarded(ast, dec, validator, depthOf, Nil, strict)
+        case RumilResult.Success(ast, _) => decodeGuarded(ast, dec, validator, exceeds, Nil, strict)
         case RumilResult.Partial(ast, parseErrors, _) =>
           if strict then Eru.fail(RequestError.ParseFailed(parseErrors.map(_.toString)))
-          else decodeGuarded(ast, dec, validator, depthOf, parseErrors.map(e => s"parse warning: $e"), strict)
+          else decodeGuarded(ast, dec, validator, exceeds, parseErrors.map(e => s"parse warning: $e"), strict)
         case RumilResult.Failure(errs, _) => Eru.fail(RequestError.ParseFailed(errs.map(_.toString)))
       }
     }
@@ -81,12 +81,14 @@ object CodedBody {
     ast: AST,
     dec: Decoder[AST, A],
     validator: Validator[A],
-    depthOf: AST => Int,
+    exceeds: AST => Boolean,
     priorWarnings: List[String],
     strict: Boolean
   ): Eru[RequestError, SaratiBridge.DecodeResult[A]] =
-    if depthOf(ast) > SaratiBridge.MaxJsonDepth then
-      Eru.fail(RequestError.DecodeFailed(List(s"Body nesting depth exceeds limit of ${SaratiBridge.MaxJsonDepth}")))
+    // Runs after the stack-safe Rumil parser and stops once the AST exceeds the shared 64-level
+    // limit, before Sarati decode or Valar validation.
+    if exceeds(ast) then
+      Eru.fail(RequestError.DecodeFailed(List(s"Body nesting depth exceeds limit of ${DepthGuard.MaxDepth}")))
     else decodeAndValidate(ast, dec, validator, priorWarnings, strict)
 
   private def decodeAndValidate[A, AST](
@@ -114,25 +116,6 @@ object CodedBody {
       case ValidationResult.Invalid(errs) =>
         Eru.fail(RequestError.ValidationFailed(errs.map(e => FieldError(e.fieldPath.mkString("."), e.message, e.code))))
     }
-
-  // --- Depth guards (security: prevents stack overflow from nested payloads) ---
-
-  private def jsonDepth(value: JsonValue): Int = value match {
-    case JsonValue.Array(elements) => if elements.isEmpty then 1 else 1 + elements.iterator.map(jsonDepth).max
-    case JsonValue.Object(fields) => if fields.isEmpty then 1 else 1 + fields.valuesIterator.map(jsonDepth).max
-    case _ => 0
-  }
-
-  private def xmlDepth(node: XmlNode): Int = node match {
-    case XmlNode.Element(_, _, children) => if children.isEmpty then 1 else 1 + children.iterator.map(xmlDepth).max
-    case _ => 0
-  }
-
-  private def yamlDepth(value: YamlValue): Int = value match {
-    case YamlValue.Sequence(elements) => if elements.isEmpty then 1 else 1 + elements.iterator.map(yamlDepth).max
-    case YamlValue.Mapping(pairs) => if pairs.isEmpty then 1 else 1 + pairs.valuesIterator.map(yamlDepth).max
-    case _ => 0
-  }
 
   /** Reads a body's raw text without routing through `BodyDecoder[String]`, so a JSON body is not
     * decoded and re-encoded before the Coded dispatch parses the text. Mirrors the plain-text

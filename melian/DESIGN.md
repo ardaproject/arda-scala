@@ -338,7 +338,7 @@ For `Json[A]` / `Coded[A]` parameters, the request `Content-Type` is validated f
 String -> Result[ParseError, JsonValue]   (or XmlNode, TomlDocument, YamlDocument)
 ```
 
-Rumil produces Sarati's AST types directly (they share types -- e.g., `org.ardaproject.sarati.ast.json.JsonValue`). Parse errors carry line, column, and offset information via Rumil's `Location` type.
+Rumil produces Sarati's AST types directly (they share types -- e.g., `org.ardaproject.sarati.ast.json.JsonValue`). Parse errors carry line, column, and offset information via Rumil's `Location` type. After parsing, JSON, XML, and YAML request bodies are checked iteratively against a shared maximum nesting depth of 64; deeper payloads fail with a typed `DecodeFailed` (HTTP 400 `application/problem+json`) without a `StackOverflowError`.
 
 **Resilient parsing mode** (implemented). JSON body parsing is resilient by default: a syntax error is recovered at structural boundaries (object members, array elements), producing `Result.Partial(value, errors, consumed)` -- a best-effort AST *and* the syntax errors in one pass. Subsequent Sarati and Valar stages process the partial AST and add their own errors, so a single malformed request returns comprehensive feedback across all three pipeline stages. Recovered errors surface as decode warnings (`RequestContext.warnings` for Endpoint handlers, `X-Melian-Warnings` on the response).
 
@@ -634,7 +634,9 @@ handshake is performed by eru-http. A plain GET to a WebSocket path answers 426 
 Inbound messages are decoded strictly: a message that fails parsing, decoding, or validation closes
 the connection with 1003 (Unsupported Data) and fails `receive` with a
 `WebSocketError.ProtocolViolation` carrying the detail, so a malformed peer cannot feed garbage into
-business logic unbounded.
+business logic unbounded. Inbound WebSocket JSON messages share the 64-level nesting limit used by
+request bodies; deeper messages are rejected as decode failures, closing the connection with 1003
+and failing `receive`.
 
 WebSocket endpoints support bidirectional, low-latency communication for interactive applications: collaborative editing, live dashboards, streaming queries, or any use case where request-response is insufficient.
 

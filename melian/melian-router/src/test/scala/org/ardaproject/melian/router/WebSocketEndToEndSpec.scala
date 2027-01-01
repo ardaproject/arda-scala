@@ -6,7 +6,7 @@ import org.ardaproject.eru.EruRuntime
 import org.ardaproject.eru.http.*
 import org.ardaproject.eru.http.client.{WebSocketClient, WebSocketClientConfig}
 import org.ardaproject.eru.http.server.{HttpServer, HttpServerConfig}
-import org.ardaproject.eru.http.websocket.WebSocketMessage
+import org.ardaproject.eru.http.websocket.{WebSocketError, WebSocketMessage}
 import org.ardaproject.melian.*
 import org.ardaproject.sarati.ast.json.JsonValue
 import org.ardaproject.sarati.codec.{Decoder, Encoder, JsonDecoders, JsonEncoders}
@@ -31,6 +31,20 @@ class WebSocketEndToEndSpec extends FunSuite {
   given Validator[ClientMsg] = Validator.derive
   given Encoder[ServerMsg, JsonValue] = Encoder.derived
   given Decoder[JsonValue, ServerMsg] = Decoder.derived
+
+  case class DepthMsg(accepted: Boolean)
+
+  given Decoder[JsonValue, DepthMsg] = new Decoder[JsonValue, DepthMsg] {
+    def decode(
+      value: JsonValue
+    ): org.ardaproject.sarati.Result[org.ardaproject.sarati.DecodeError, DepthMsg] =
+      org.ardaproject.sarati.Result.Success(DepthMsg(accepted = true), 0)
+  }
+
+  given Validator[DepthMsg] with {
+    def validate(a: DepthMsg): org.ardaproject.valar.ValidationResult[DepthMsg] =
+      org.ardaproject.valar.ValidationResult.Valid(a)
+  }
 
   test("a compiled websocket route echoes through the typed session over a real socket") {
     val handler: Path[String] => WebSocketEndpoint[ClientMsg, ServerMsg] =
@@ -85,5 +99,79 @@ class WebSocketEndToEndSpec extends FunSuite {
     }
 
     assertEquals(decoded, ServerMsg("room-7:hello"))
+  }
+
+  private def nestedJsonArray(n: Int): String = "[" * n + "1" + "]" * n
+
+  private def runDepthMessage(router: Router, message: String): Either[String, String] = {
+    val program = HttpServer.scoped(HttpServerConfig.localhost.withPort(0))(router.toHandler) { server =>
+      for {
+        address <- server.start
+        uri <- Uri
+          .parse(s"ws://${address.host}:${address.port}/ws/deep/test")
+          .mapError(e => HttpError.InvalidUri(e): HttpError)
+        received <- WebSocketClient
+          .scoped(uri, WebSocketClientConfig.default, Headers.empty) { conn =>
+            for {
+              _ <- conn.sendText(message)
+              received <- conn.receive()
+            } yield received
+          }
+          .mapError {
+            case e: WebSocketError =>
+              HttpError.ProtocolError(e.errorMessage, "WebSocket depth test"): HttpError
+            case e: HttpError => e
+          }
+      } yield received
+    }
+
+    program.attempt.unsafeRunSync() match {
+      case org.ardaproject.eru.Result.Success(received) =>
+        received match {
+          case WebSocketMessage.Text(json) => Right(json)
+          case other => Left(s"unexpected message: $other")
+        }
+      case org.ardaproject.eru.Result.Failure(error) => Left(error.toString)
+    }
+  }
+
+  test("a compiled websocket route enforces the 64-level inbound JSON depth guard") {
+    val handler: Path[String] => WebSocketEndpoint[DepthMsg, ServerMsg] =
+      (_: Path[String]) =>
+        session =>
+          for {
+            msg <- session.receive()
+            _ <- session.send(ServerMsg(s"accepted:${msg.accepted}"))
+            _ <- session.close()
+          } yield ()
+
+    val router = Router.builder.websocket("/ws/deep/:tag", handler).build.getOrElse(fail("build failed"))
+
+    val accepted = runDepthMessage(router, nestedJsonArray(64))
+    accepted match {
+      case Right(text) => assert(text.contains("accepted:true"), s"64-level message was not accepted: $text")
+      case Left(error) => fail(s"64-level message should be accepted, got: $error")
+    }
+
+    val rejected65 = runDepthMessage(router, nestedJsonArray(65))
+    assert(rejected65.isLeft, s"65-level message should be rejected, got: $rejected65")
+    rejected65 match {
+      case Left(error) =>
+        assert(error.contains("1003"), s"Expected close code 1003, got: $error")
+        assert(error.contains("nesting depth exceeds limit of 64"), s"Expected depth detail, got: $error")
+        assert(error.contains("decode failed"), s"Expected decode failure detail, got: $error")
+        assert(!error.contains("validation failed"), s"Expected depth rejection, got: $error")
+      case Right(value) => fail(s"Expected rejection, got: $value")
+    }
+
+    val rejected15000 = runDepthMessage(router, nestedJsonArray(15000))
+    assert(rejected15000.isLeft, s"15,000-level message should be rejected, got: $rejected15000")
+    rejected15000 match {
+      case Left(error) =>
+        assert(error.contains("1003"), s"Expected close code 1003, got: $error")
+        assert(error.contains("nesting depth exceeds limit of 64"), s"Expected depth detail, got: $error")
+        assert(error.contains("decode failed"), s"Expected decode failure detail, got: $error")
+      case Right(value) => fail(s"Expected rejection, got: $value")
+    }
   }
 }
