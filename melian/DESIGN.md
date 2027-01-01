@@ -965,7 +965,11 @@ val app = Router.builder
   .build
 ```
 
-Produces eru-http handler for matching paths. Sets `Content-Type` from file extension, `Cache-Control`, `ETag`, `Last-Modified`. Handles conditional requests (`If-None-Match`, `If-Modified-Since`) returning 304 when appropriate.
+Produces eru-http handler for matching paths. Sets `Content-Type` from file extension, `Cache-Control`, `ETag`, `Last-Modified`.
+
+The middleware resolves the base directory when it is built and rejects a base directory that cannot be resolved or is not a directory. Each path component from the resolved base to the requested file is checked: every symlink under the resolved base answers 400, including dangling symlinks and symlinks whose target is inside the base. Lexical escapes answer 400. Missing files and directories pass through to the inner handler. Only regular files within `maxFileSize` (default 64 MiB, `StaticFiles.Config` field) are served, and larger files answer 413.
+
+Conditional requests evaluate `If-None-Match` first with weak ETag comparison and ignore `If-Modified-Since` when `If-None-Match` is present. `If-Modified-Since` comparison truncates both instants to seconds. 304 responses carry `ETag` (when enabled), `Cache-Control`, and `Last-Modified`.
 
 ### 14.6 CSRF Protection
 

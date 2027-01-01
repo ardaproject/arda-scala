@@ -31,6 +31,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Static file serving rejects every symlink under the resolved base directory with 400, answers lexical escapes with 400, and passes missing files and directories through to the inner handler. Only regular files within `StaticFiles.Config.maxFileSize` (default 64 MiB) are served; larger files answer 413.
+- Static file conditional requests evaluate `If-None-Match` before `If-Modified-Since`, use weak ETag comparison, truncate `Last-Modified` comparisons to seconds, and include `ETag` (when enabled), `Cache-Control`, and `Last-Modified` on 304 responses.
 - `Header[BearerToken]` parse failures omit `actual` (`None`) and keep only the fixed `Bearer <token>` format hint and `Authorization` field, so the client Authorization value and its first 20 characters never appear in error data under either sanitizer mode.
 - Direct responses now set `Content-Type` from the body media type when no header is already present: RFC 9457 problem documents, router 404, WebSocket 426, health liveness and readiness, CSRF 403, rate-limit 429, drain 503, OpenAPI spec and Swagger UI, and StaticFiles bad requests. Responses that already set a negotiated, static-file, error-page, or SSE `Content-Type`, and empty-body responses such as 405, are unchanged.
 - Explicit `Created(body, Some(uri))` responses preserve the supplied URI in the `Location` header,
