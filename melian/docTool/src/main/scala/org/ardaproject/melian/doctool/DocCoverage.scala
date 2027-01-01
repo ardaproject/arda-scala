@@ -5,6 +5,7 @@ import scala.jdk.CollectionConverters.*
 import scala.meta.*
 import scala.meta.dialects.Scala3
 import scala.meta.tokens.{Token, Tokens}
+import scala.util.Using
 
 /** Per-file documentation counts used by the ratchet. */
 final case class FileReport(documented: Int, total: Int) derives CanEqual {
@@ -36,35 +37,45 @@ object DocCoverage {
 
   final case class CheckResult(ok: Boolean, regressions: Vector[String], summary: String)
 
-  /** Parse and count every source tree under `dirs` (relative keys computed against `root`). */
-  def analyze(root: Path, dirs: Seq[Path]): Either[String, Analysis] = {
-    val files: Vector[(Path, String)] = dirs.toVector.flatMap { dir =>
-      if Files.exists(dir) then {
-        Files
-          .walk(dir)
+  private def scalaFiles(root: Path, dir: Path): Either[String, Vector[(Path, String)]] =
+    if !Files.exists(dir) then {
+      Right(Vector.empty)
+    } else {
+      Using(Files.walk(dir)) { stream =>
+        stream
           .filter((p: Path) => p.toString.endsWith(".scala"))
           .toList
           .asScala
           .toVector
           .map(p => p -> root.relativize(p).toString)
-      } else Vector.empty
+      }.toEither.left.map(error => s"$dir: directory walk failed: ${error.getMessage}")
     }
-    val parsed = files.map { (path, key) =>
-      analyzeFile(key, path).map { case (report, violations) =>
-        key -> (report, violations)
-      }
-    }
-    val failures = parsed.collect { case Left(message) => message }
-    if failures.nonEmpty then {
-      Left(failures.mkString("\n"))
+
+  /** Parse and count every source tree under `dirs` (relative keys computed against `root`). */
+  def analyze(root: Path, dirs: Seq[Path]): Either[String, Analysis] = {
+    val walked = dirs.toVector.map(dir => scalaFiles(root, dir))
+    val walkFailures = walked.collect { case Left(message) => message }
+    if walkFailures.nonEmpty then {
+      Left(walkFailures.mkString("\n"))
     } else {
-      val perFile = parsed.collect { case Right(entry) => entry }
-      Right(
-        Analysis(
-          perFile.map((k, v) => k -> v._1).toMap,
-          perFile.collect { case (k, (_, vs)) if vs.nonEmpty => k -> vs }.toMap
+      val files: Vector[(Path, String)] = walked.collect { case Right(entries) => entries }.flatten
+      val parsed = files.map { (path, key) =>
+        analyzeFile(key, path).map { case (report, violations) =>
+          key -> (report, violations)
+        }
+      }
+      val failures = parsed.collect { case Left(message) => message }
+      if failures.nonEmpty then {
+        Left(failures.mkString("\n"))
+      } else {
+        val perFile = parsed.collect { case Right(entry) => entry }
+        Right(
+          Analysis(
+            perFile.map((k, v) => k -> v._1).toMap,
+            perFile.collect { case (k, (_, vs)) if vs.nonEmpty => k -> vs }.toMap
+          )
         )
-      )
+      }
     }
   }
 
@@ -190,7 +201,13 @@ object DocCoverage {
     val total = current.values.foldLeft(0)((a, r) => a + r.total)
     val documented = current.values.foldLeft(0)((a, r) => a + r.documented)
     val pct = if total == 0 then 100.0 else documented * 100.0 / total
-    val summary = f"doc coverage: $documented/$total documented ($pct%.1f%%)"
+    val summary = String.format(
+      java.util.Locale.ROOT,
+      "doc coverage: %d/%d documented (%.1f%%)",
+      Integer.valueOf(documented),
+      Integer.valueOf(total),
+      java.lang.Double.valueOf(pct)
+    )
     CheckResult(regressions.isEmpty, regressions, summary)
   }
 

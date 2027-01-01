@@ -45,6 +45,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- The doc coverage gate removes the stale `Equality.scala` entry from `doc-coverage.json`, closes the `Files.walk` stream in `DocCoverage`, and formats the coverage summary with `Locale.ROOT` so the decimal separator is always a dot; `README.md` describes the per-file ratchet baseline and exemptions (M19).
 - JSON, XML, and YAML request bodies and WebSocket inbound messages enforce one shared 64-level
   nesting limit iteratively over the parsed ASTs. Deeper inputs return typed decode failures (HTTP
   400 `application/problem+json`; WebSocket rejection closing with 1003) and never a

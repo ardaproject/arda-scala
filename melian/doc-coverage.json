@@ -1,6 +1,5 @@
 {
   "melian-core/src/main/scala/org/ardaproject/melian/Endpoint.scala": {"documented": 1, "total": 1},
-  "melian-core/src/main/scala/org/ardaproject/melian/Equality.scala": {"documented": 0, "total": 0},
   "melian-core/src/main/scala/org/ardaproject/melian/ErrorRenderer.scala": {"documented": 1, "total": 3},
   "melian-core/src/main/scala/org/ardaproject/melian/ErrorSanitizer.scala": {"documented": 2, "total": 4},
   "melian-core/src/main/scala/org/ardaproject/melian/EventStream.scala": {"documented": 9, "total": 13},
