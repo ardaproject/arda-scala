@@ -2,6 +2,7 @@ package org.ardaproject.melian.server
 
 import org.ardaproject.eru.Eru
 import org.ardaproject.eru.http.*
+import org.ardaproject.melian.ResponseContentType
 
 /** Liveness and readiness endpoints for orchestrators (Kubernetes, load balancers).
   *
@@ -19,7 +20,7 @@ object Health {
   /** Serves 200 at the liveness path, so a process that accepts connections reports healthy. */
   def livenessHandler(path: String = "/health"): Request[Body] => Eru[HttpError, Option[Response[Body]]] = { request =>
     if request.method.value == "GET" && request.uri.path == path then
-      Eru.succeed(Some(Response(StatusCode.Ok, Headers.empty, Body.text("ok"))))
+      ResponseContentType.ensure(Response(StatusCode.Ok, Headers.empty, Body.text("ok"))).map(Some(_))
     else Eru.succeed(None)
   }
 
@@ -28,11 +29,11 @@ object Health {
     isReady: () => Eru[HttpError, Boolean]
   ): Request[Body] => Eru[HttpError, Option[Response[Body]]] = { request =>
     if request.method.value == "GET" && request.uri.path == path then
-      isReady().map { ready =>
-        Some(
+      isReady().flatMap { ready =>
+        val response =
           if ready then Response(StatusCode.Ok, Headers.empty, Body.text("ok"))
           else Response(StatusCode.ServiceUnavailable, Headers.empty, Body.text("not ready"))
-        )
+        ResponseContentType.ensure(response).map(Some(_))
       }
     else Eru.succeed(None)
   }

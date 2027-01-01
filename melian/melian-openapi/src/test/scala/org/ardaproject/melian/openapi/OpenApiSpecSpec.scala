@@ -619,6 +619,7 @@ class OpenApiSpecSpec extends FunSuite {
     assert(result.isDefined, "Should match /openapi.json")
     val response = result.get
     assertEquals(response.status, StatusCode.Ok)
+    assertEquals(response.headers.getFirst("Content-Type").map(_.value), Some("application/json"))
     val body = response.body match {
       case Body.Text(text, _, _) => text
       case other => fail(s"Expected text body, got: $other"); ""
@@ -641,7 +642,9 @@ class OpenApiSpecSpec extends FunSuite {
     val result = handler(request).unsafeRunSync()
 
     assert(result.isDefined, "Should match /docs")
-    val body = result.get.body match {
+    val response = result.get
+    assertEquals(response.headers.getFirst("Content-Type").map(_.value), Some("text/html"))
+    val body = response.body match {
       case Body.Text(text, _, _) => text
       case other => fail(s"Expected text body, got: $other"); ""
     }
@@ -659,10 +662,12 @@ class OpenApiSpecSpec extends FunSuite {
     val specReq = Request(Method.GET, Uri.http("localhost", path = "/openapi.json"), Headers.empty, Body.empty)
     val specResp = composed(specReq).unsafeRunSync()
     assertEquals(specResp.status, StatusCode.Ok)
+    assertEquals(specResp.headers.getFirst("Content-Type").map(_.value), Some("application/json"))
 
     val docsReq = Request(Method.GET, Uri.http("localhost", path = "/docs"), Headers.empty, Body.empty)
     val docsResp = composed(docsReq).unsafeRunSync()
     assertEquals(docsResp.status, StatusCode.Ok)
+    assertEquals(docsResp.headers.getFirst("Content-Type").map(_.value), Some("text/html"))
 
     val otherReq = Request(Method.GET, Uri.http("localhost", path = "/users"), Headers.empty, Body.empty)
     val otherResp = composed(otherReq).unsafeRunSync()

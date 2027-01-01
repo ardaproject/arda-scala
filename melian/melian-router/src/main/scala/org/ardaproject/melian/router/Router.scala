@@ -2,7 +2,7 @@ package org.ardaproject.melian.router
 
 import org.ardaproject.eru.Eru
 import org.ardaproject.eru.http.*
-import org.ardaproject.melian.RequestError
+import org.ardaproject.melian.{RequestError, ResponseContentType}
 
 /** Compiled router that dispatches HTTP requests via a segment trie.
   *
@@ -17,7 +17,9 @@ final class Router private[router] (
   def toHandler: Request[Body] => Eru[HttpError, Response[Body]] = { (request: Request[Body]) =>
     trie.lookup(request.uri.path, request.method) match {
       case RouteTrie.LookupResult.NotFound =>
-        Eru.succeed(Response(StatusCode.NotFound, Headers.empty, Body.text(s"Not Found: ${request.uri.path}")))
+        ResponseContentType.ensure(
+          Response(StatusCode.NotFound, Headers.empty, Body.text(s"Not Found: ${request.uri.path}"))
+        )
 
       case RouteTrie.LookupResult.MethodNotAllowed(allowed) =>
         Response.methodNotAllowed(allowed).mapError { e =>

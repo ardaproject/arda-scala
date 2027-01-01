@@ -9,7 +9,7 @@ import org.ardaproject.eru.http.server.{
   WebSocketServerConfig
 }
 import org.ardaproject.eru.http.websocket.{WebSocketCloseCode, WebSocketError, WebSocketHandshake, WebSocketMessage}
-import org.ardaproject.melian.WebSocketTransport
+import org.ardaproject.melian.{ResponseContentType, WebSocketTransport}
 
 /** Runtime support for compiled WebSocket routes.
   *
@@ -29,6 +29,7 @@ object WebSocketRoutes {
       .mapError { case err: (HeaderName.InvalidHeaderName | HeaderValue.InvalidHeaderValue) =>
         HttpError.InvalidResponse(InvalidResponse(err.toString, "Upgrade header"))
       }
+      .flatMap(ResponseContentType.ensure)
 
   /** Dispatches a matched request for a WebSocket route. */
   def dispatch(request: Request[Body], config: WebSocketServerConfig)(

@@ -30,6 +30,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Direct responses now set `Content-Type` from the body media type when no header is already present: RFC 9457 problem documents, router 404, WebSocket 426, health liveness and readiness, CSRF 403, rate-limit 429, drain 503, OpenAPI spec and Swagger UI, and StaticFiles bad requests. Responses that already set a negotiated, static-file, error-page, or SSE `Content-Type`, and empty-body responses such as 405, are unchanged.
 - Explicit `Created(body, Some(uri))` responses preserve the supplied URI in the `Location` header,
   including scheme, authority, path, query, and fragment, instead of keeping only the path.
   Automatic `Created` Location derivation uses the matched path template with path parameters

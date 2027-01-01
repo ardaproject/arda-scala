@@ -79,6 +79,7 @@ class WebSocketRouteSpec extends FunSuite {
 
     assertEquals(response.status.value, 426)
     assertEquals(header(response, "Upgrade"), Some("websocket"))
+    assertEquals(header(response, "Content-Type"), Some("text/plain; charset=utf-8"))
   }
 
   test("extraction failures on an upgrade request answer 400 without upgrading") {

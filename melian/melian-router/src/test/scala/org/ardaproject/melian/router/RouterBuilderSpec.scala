@@ -68,6 +68,9 @@ class RouterBuilderSpec extends FunSuite {
     case other => fail(s"Expected Text body, got: $other"); ""
   }
 
+  private def contentType(response: Response[Body]): Option[String] =
+    response.headers.getFirst("Content-Type").map(_.value)
+
   private def requestWith(
     method: Method,
     path: String,
@@ -124,6 +127,7 @@ class RouterBuilderSpec extends FunSuite {
     val response = run(router.toHandler, requestWith(Method.GET, "/unknown"))
 
     assertEquals(response.status, StatusCode.NotFound)
+    assertEquals(contentType(response), Some("text/plain; charset=utf-8"))
   }
 
   test("POST to GET-only route returns 405") {
@@ -134,6 +138,7 @@ class RouterBuilderSpec extends FunSuite {
     val response = run(router.toHandler, requestWith(Method.POST, "/users/550e8400-e29b-41d4-a716-446655440000"))
 
     assertEquals(response.status, StatusCode.MethodNotAllowed)
+    assertEquals(contentType(response), None)
   }
 
   test("duplicate route is rejected at build time") {

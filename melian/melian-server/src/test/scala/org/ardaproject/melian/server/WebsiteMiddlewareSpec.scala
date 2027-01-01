@@ -46,6 +46,7 @@ class WebsiteMiddlewareSpec extends FunSuite {
 
     assertEquals(response.status, StatusCode.Ok)
     assert(bodyText(response).contains("color: red"))
+    assertEquals(response.headers.getFirst("Content-Type").map(_.value), Some("text/css; charset=utf-8"))
   }
 
   test("serves HTML file") {
@@ -77,6 +78,7 @@ class WebsiteMiddlewareSpec extends FunSuite {
     val response = handler(get("/../etc/passwd")).unsafeRunSync()
 
     assertEquals(response.status, StatusCode.BadRequest)
+    assertEquals(response.headers.getFirst("Content-Type").map(_.value), Some("text/plain; charset=utf-8"))
   }
 
   test("serves binary file") {
@@ -257,6 +259,7 @@ class WebsiteMiddlewareSpec extends FunSuite {
 
     assertEquals(response.status, StatusCode.NotFound)
     assert(bodyText(response).contains("<h1>Not Found</h1>"))
+    assertEquals(response.headers.getFirst("Content-Type").map(_.value), Some("text/html; charset=utf-8"))
   }
 
   test("passes through non-error responses unchanged") {

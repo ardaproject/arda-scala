@@ -6,6 +6,7 @@ import java.util.Base64
 
 import org.ardaproject.eru.Eru
 import org.ardaproject.eru.http.*
+import org.ardaproject.melian.ResponseContentType
 
 /** Cross-site request forgery protection via the double-submit cookie pattern.
   *
@@ -51,7 +52,9 @@ object Csrf {
     )
 
   private def forbidden: Response[Body] =
-    Response(StatusCode.Forbidden, Headers.empty, Body.text("CSRF token missing or invalid"))
+    ResponseContentType.ensureSync(
+      Response(StatusCode.Forbidden, Headers.empty, Body.text("CSRF token missing or invalid"))
+    )
 
   private def issueCookie(value: String, config: Config): Eru[HttpError, Cookie] =
     Cookie
