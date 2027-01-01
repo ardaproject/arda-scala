@@ -22,7 +22,8 @@ sealed trait XNode {
 /** The document node (`/`). Document order 0 is the document itself; the root element and
   * everything below it occupy orders 1..n. The document carries the wrapped document's node index:
   * [[allNodes]] in document order, [[root]], and [[parentOf]] for parent and ancestor navigation.
-  * Attributes sit in document order directly after their element.
+  * Attributes keep their owning element's source attribute order and occupy consecutive document
+  * order slots directly after that element, before the element's children.
   */
 final class Document private[xpath] () extends XNode {
   private[xpath] var nodesSlot: Vector[XNode] = Vector.empty
@@ -63,10 +64,12 @@ final class Document private[xpath] () extends XNode {
     }
 }
 
-/** An element node. `attributes` are its attribute nodes in document order; per XPath 1.0
-  * attributes are properties of their element, not child nodes, so they never appear in `children`
-  * or on the child axis. `children` lists the non-attribute content in document order, and the
-  * subtree spans the `[order, endOrder)` interval — attributes and descendants both fall inside.
+/** An element node. `attributes` are its attribute nodes in source attribute order, which is also
+  * their document order: each attribute occupies the next document-order slot directly after this
+  * element, before its children. Per XPath 1.0 attributes are properties of their element, not
+  * child nodes, so they never appear in `children` or on the child axis. `children` lists the
+  * non-attribute content in document order, and the subtree spans the `[order, endOrder)` interval
+  * — attributes and descendants both fall inside.
   */
 final class ElementNode(
   val name: QName,
@@ -81,8 +84,8 @@ final class ElementNode(
 ) extends XNode
 
 /** An attribute node. Childless — per XPath 1.0 an attribute is a property of its element, not a
-  * child node — and its document order sits directly after the owning element's order, before the
-  * element's other children.
+  * child node — and its document order occupies the next slot after the owning element's order in
+  * that element's source attribute order, before the element's children.
   */
 final class AttributeNode(
   val name: QName,
@@ -168,10 +171,11 @@ def wrapDocument(doc: XmlDocument): Document = {
     entries += Right(Entry(order, raw, parentOrder))
     raw match {
       case e: XmlNode.Element =>
-        e.attributes.reverse.foreach { a =>
+        e.attributes.foreach { a =>
+          val attrOrder = counter
           counter += 1
           parentOrders += order
-          entries += Left(AttrEntry(order, a.name, a.value, order))
+          entries += Left(AttrEntry(attrOrder, a.name, a.value, order))
         }
         e.children.reverse.foreach(c => stack.prepend((c, order)))
       case _ => ()

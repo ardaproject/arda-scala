@@ -312,7 +312,8 @@ object XPathEval {
     axis match {
       case Axis.Child => node.children
       case Axis.Descendant =>
-        all.filter(n => n.order > node.order && isDescendantOf(n, node))
+        val ownAttrOrders = ownAttributeOrders(node)
+        all.filter(n => n.order > node.order && !ownAttrOrders.contains(n.order) && isDescendantOf(n, node))
       case Axis.Parent => node.parent.toList
       case Axis.Ancestor => {
         var cur = node.parent
@@ -354,7 +355,8 @@ object XPathEval {
       case Axis.Namespace => List.empty
       case Axis.Self => List(node)
       case Axis.DescendantOrSelf =>
-        node :: all.filter(n => n.order > node.order && isDescendantOf(n, node))
+        val ownAttrOrders = ownAttributeOrders(node)
+        node :: all.filter(n => n.order > node.order && !ownAttrOrders.contains(n.order) && isDescendantOf(n, node))
       case Axis.AncestorOrSelf => {
         var cur: Option[XNode] = Some(node)
         val acc = scala.collection.mutable.ListBuffer.empty[XNode]
@@ -365,6 +367,15 @@ object XPathEval {
         acc.toList
       }
     }
+  }
+
+  /** The context element's own attribute orders. [[Axis.Descendant]] and [[Axis.DescendantOrSelf]]
+    * exclude these so an element's own attributes stay out of its descendant axis while attributes
+    * of its descendant elements remain included.
+    */
+  private def ownAttributeOrders(node: XNode): Set[Int] = node match {
+    case e: ElementNode if e.attributes.nonEmpty => e.attributes.iterator.map(_.order).toSet
+    case _ => Set.empty
   }
 
   private def isDescendantOf(n: XNode, ancestor: XNode): Boolean = ancestor match {
