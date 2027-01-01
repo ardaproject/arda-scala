@@ -8,7 +8,8 @@ import org.ardaproject.sarati.ast.json.{JsonValue, compactFormat, formatJson}
 /** RFC 9457 Problem Details renderer for Melian's RequestError types.
   *
   * Produces `application/problem+json` responses from extraction, parsing, decoding, and validation
-  * errors accumulated by the Girdle pipeline.
+  * errors accumulated by the Girdle pipeline. Extraction entries render with `in`, `field`, and
+  * `detail`; body entries render with `in: "body"`, a `stage` tag, and stage-specific fields.
   */
 object ProblemDetails {
 
@@ -21,21 +22,64 @@ object ProblemDetails {
   def render(error: RequestError): Response[Body] = {
     val (status, json) = error match {
       case RequestError.ExtractionFailed(errors) =>
-        (StatusCode.BadRequest, extractionErrors(errors))
+        (
+          StatusCode.BadRequest,
+          problem(
+            "Bad Request",
+            s"${errors.size} extraction error(s)",
+            errors.toList.map(extractionEntry)
+          )
+        )
       case RequestError.ParseFailed(errors) =>
-        (StatusCode.BadRequest, parseErrors(errors))
+        (
+          StatusCode.BadRequest,
+          problem(
+            "Bad Request",
+            "Malformed request body",
+            errors.map(e => bodyEntry("parse", Map("detail" -> JsonValue.Str(e))))
+          )
+        )
       case RequestError.DecodeFailed(errors) =>
-        (StatusCode.BadRequest, decodeErrors(errors))
+        (
+          StatusCode.BadRequest,
+          problem(
+            "Bad Request",
+            "Invalid request body structure",
+            errors.map(e => bodyEntry("decode", Map("detail" -> JsonValue.Str(e))))
+          )
+        )
       case RequestError.ValidationFailed(errors) =>
-        (UnprocessableContent, validationErrors(errors))
+        (
+          UnprocessableContent,
+          problem(
+            "Unprocessable Entity",
+            s"${errors.size} validation error(s)",
+            errors.toList.map(validationEntry)
+          )
+        )
       case RequestError.BodyMissing =>
-        (StatusCode.BadRequest, simple("Bad Request", "Request body is required"))
+        (
+          StatusCode.BadRequest,
+          problem(
+            "Bad Request",
+            "Request body is required",
+            List(bodyEntry("body_missing", Map("detail" -> JsonValue.Str("Request body is required"))))
+          )
+        )
       case RequestError.UnsupportedMediaType(expected, actual) =>
-        val detail = actual match {
-          case Some(mt) => s"Expected one of ${expected.mkString(", ")}, got $mt"
-          case None => s"Expected one of ${expected.mkString(", ")}, Content-Type header missing"
-        }
-        (StatusCode.UnsupportedMediaType, simple("Unsupported Media Type", detail))
+        (
+          StatusCode.UnsupportedMediaType,
+          problem(
+            "Unsupported Media Type",
+            unsupportedMediaTypeDetail(expected, actual),
+            List(
+              bodyEntry(
+                "unsupported_media_type",
+                Map("detail" -> JsonValue.Str(unsupportedMediaTypeDetail(expected, actual)))
+              )
+            )
+          )
+        )
       case RequestError.NotAcceptable(supported, acceptHeader) =>
         (
           NotAcceptable,
@@ -44,6 +88,17 @@ object ProblemDetails {
             s"Accept header '$acceptHeader' matches none of ${supported.mkString(", ")}"
           )
         )
+      case RequestError.Composite(extraction, body) =>
+        val extractionEntries = extraction.toList.map(extractionEntry)
+        val bodyEntriesList = body.toList.flatMap(bodyEntries)
+        val entries = extractionEntries ++ bodyEntriesList
+        val validationOnly = extraction.isEmpty && body.nonEmpty && body.forall(isValidationError)
+        if validationOnly then
+          (
+            UnprocessableContent,
+            problem("Unprocessable Entity", s"${entries.size} error(s)", entries)
+          )
+        else (StatusCode.BadRequest, problem("Bad Request", s"${entries.size} error(s)", entries))
     }
     Response(
       status,
@@ -79,61 +134,86 @@ object ProblemDetails {
       )
     )
 
-  private def extractionErrors(errors: Vector[ExtractionError]): JsonValue =
+  private def problem(title: String, detail: String, errors: List[JsonValue]): JsonValue =
     JsonValue.Object(
       Map(
         "type" -> JsonValue.Str("about:blank"),
-        "title" -> JsonValue.Str("Bad Request"),
-        "detail" -> JsonValue.Str(s"${errors.size} extraction error(s)"),
-        "errors" -> JsonValue.Array(errors.toList.map { e =>
-          JsonValue.Object(
-            Map(
-              "in" -> JsonValue.Str(sourceToString(e.source)),
-              "field" -> JsonValue.Str(e.field),
-              "detail" -> JsonValue.Str(e.message)
-            ) ++ e.expected.map(v => "expected" -> JsonValue.Str(v))
-              ++ e.actual.map(v => "actual" -> JsonValue.Str(v))
+        "title" -> JsonValue.Str(title),
+        "detail" -> JsonValue.Str(detail),
+        "errors" -> JsonValue.Array(errors)
+      )
+    )
+
+  private def extractionEntry(e: ExtractionError): JsonValue =
+    JsonValue.Object(
+      Map(
+        "in" -> JsonValue.Str(sourceToString(e.source)),
+        "field" -> JsonValue.Str(e.field),
+        "detail" -> JsonValue.Str(e.message)
+      ) ++ e.expected.map(v => "expected" -> JsonValue.Str(v))
+        ++ e.actual.map(v => "actual" -> JsonValue.Str(v))
+    )
+
+  private def bodyEntry(stage: String, fields: Map[String, JsonValue]): JsonValue =
+    JsonValue.Object(
+      Map(
+        "in" -> JsonValue.Str("body"),
+        "stage" -> JsonValue.Str(stage)
+      ) ++ fields
+    )
+
+  private def validationEntry(e: FieldError): JsonValue =
+    bodyEntry(
+      "validation",
+      Map(
+        "path" -> JsonValue.Str(e.path),
+        "detail" -> JsonValue.Str(e.message)
+      ) ++ e.code.map(c => "code" -> JsonValue.Str(c))
+    )
+
+  private def bodyEntries(error: RequestError): List[JsonValue] = error match {
+    case RequestError.ParseFailed(errors) =>
+      errors.map(e => bodyEntry("parse", Map("detail" -> JsonValue.Str(e))))
+    case RequestError.DecodeFailed(errors) =>
+      errors.map(e => bodyEntry("decode", Map("detail" -> JsonValue.Str(e))))
+    case RequestError.ValidationFailed(errors) =>
+      errors.toList.map(validationEntry)
+    case RequestError.BodyMissing =>
+      List(bodyEntry("body_missing", Map("detail" -> JsonValue.Str("Request body is required"))))
+    case RequestError.UnsupportedMediaType(expected, actual) =>
+      List(
+        bodyEntry(
+          "unsupported_media_type",
+          Map("detail" -> JsonValue.Str(unsupportedMediaTypeDetail(expected, actual)))
+        )
+      )
+    case RequestError.Composite(extraction, body) =>
+      extraction.toList.map(extractionEntry) ++ body.toList.flatMap(bodyEntries)
+    case RequestError.ExtractionFailed(errors) =>
+      errors.toList.map(extractionEntry)
+    case RequestError.NotAcceptable(supported, acceptHeader) =>
+      List(
+        bodyEntry(
+          "not_acceptable",
+          Map(
+            "detail" -> JsonValue.Str(
+              s"Accept header '$acceptHeader' matches none of ${supported.mkString(", ")}"
+            )
           )
-        })
+        )
       )
-    )
+  }
 
-  private def parseErrors(errors: List[String]): JsonValue =
-    JsonValue.Object(
-      Map(
-        "type" -> JsonValue.Str("about:blank"),
-        "title" -> JsonValue.Str("Bad Request"),
-        "detail" -> JsonValue.Str("Malformed request body"),
-        "errors" -> JsonValue.Array(errors.map(e => JsonValue.Str(e)))
-      )
-    )
+  private def isValidationError(error: RequestError): Boolean = error match {
+    case _: RequestError.ValidationFailed => true
+    case _ => false
+  }
 
-  private def decodeErrors(errors: List[String]): JsonValue =
-    JsonValue.Object(
-      Map(
-        "type" -> JsonValue.Str("about:blank"),
-        "title" -> JsonValue.Str("Bad Request"),
-        "detail" -> JsonValue.Str("Invalid request body structure"),
-        "errors" -> JsonValue.Array(errors.map(e => JsonValue.Str(e)))
-      )
-    )
-
-  private def validationErrors(errors: Vector[FieldError]): JsonValue =
-    JsonValue.Object(
-      Map(
-        "type" -> JsonValue.Str("about:blank"),
-        "title" -> JsonValue.Str("Unprocessable Entity"),
-        "detail" -> JsonValue.Str(s"${errors.size} validation error(s)"),
-        "errors" -> JsonValue.Array(errors.toList.map { e =>
-          JsonValue.Object(
-            Map(
-              "path" -> JsonValue.Str(e.path),
-              "detail" -> JsonValue.Str(e.message)
-            ) ++ e.code.map(c => "code" -> JsonValue.Str(c))
-          )
-        })
-      )
-    )
+  private def unsupportedMediaTypeDetail(expected: List[MediaType], actual: Option[MediaType]): String =
+    actual match {
+      case Some(mt) => s"Expected one of ${expected.mkString(", ")}, got $mt"
+      case None => s"Expected one of ${expected.mkString(", ")}, Content-Type header missing"
+    }
 
   private def sourceToString(source: ExtractionSource): String = source match {
     case ExtractionSource.Path => "path"

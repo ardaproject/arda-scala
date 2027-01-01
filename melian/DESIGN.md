@@ -398,23 +398,27 @@ enum RequestError {
   case ValidationFailed(errors: Vector[FieldError])       // Valar: constraint violations
   case BodyMissing                                        // Body required but absent
   case UnsupportedMediaType(expected: List[MediaType], actual: Option[MediaType])
+  case NotAcceptable(supported: List[MediaType], acceptHeader: String)
+  case Composite(extraction: Vector[ExtractionError], body: Vector[RequestError])
 }
 ```
 
-Errors from all pipeline stages coexist in a single response. Path, query, and header extraction errors are collected in parallel. With resilient parsing enabled, body pipeline errors also accumulate across stages -- Rumil reports syntax errors, Sarati reports structural mismatches on the recovered AST, and Valar reports constraint violations on the decoded values. A single malformed request returns comprehensive feedback in one round-trip:
+Errors from all pipeline stages coexist in a single response. Path, query, and header extraction errors are collected in parallel. Body errors accumulate across Rumil, Sarati, and Valar stages. `RequestError.combine` flattens the extraction entries and keeps body errors in order; when only extraction errors or a single body error are present, the response uses that group's individual case, and otherwise it uses `Composite(extraction, body)`. A single malformed request returns comprehensive feedback in one round-trip. Extraction entries render first, in parameter order, and body entries follow in body-error order tagged with `in: "body"` and a `stage` of `parse`, `decode`, `validation`, `body_missing`, or `unsupported_media_type`:
 
 ```json
 {
   "type": "about:blank",
-  "status": 400,
   "title": "Bad Request",
+  "detail": "3 error(s)",
   "errors": [
-    {"in": "path", "path": "workspaceId", "detail": "invalid UUID format"},
-    {"in": "body", "path": "email", "detail": "must not be empty"},
-    {"in": "body", "path": "age", "detail": "must be >= 0, got -5"}
+    {"in": "path", "field": "workspaceId", "detail": "Invalid UUID"},
+    {"in": "header", "field": "Authorization", "detail": "Missing required header: Authorization"},
+    {"in": "body", "stage": "decode", "detail": "Decode failed: ..."}
   ]
 }
 ```
+
+A validation entry carries `{"in": "body", "stage": "validation", "path": "email", "detail": "must not be empty"}` and an optional `code`. The status is 400 when any extraction, parse, decode, or body-missing error exists. It is 422 only when the body parsed and decoded and every failure is a validation error. Unsupported media types answer 415 and unacceptable `Accept` headers answer 406. The OpenAPI `ProblemDetails` schema alignment for these entry variants follows in M16, and the remaining production sanitizer rules follow in M11.
 
 ## 6. The Reverse Girdle: Outbound Response Pipeline
 

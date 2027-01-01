@@ -20,23 +20,26 @@ object ErrorSanitizer {
   val production: ErrorSanitizer = new ErrorSanitizer {
     def sanitize(error: RequestError): RequestError = error match {
       case RequestError.ExtractionFailed(errors) =>
-        RequestError.ExtractionFailed(
-          errors.map(e =>
-            e.copy(
-              message = genericMessage(e.source),
-              expected = None,
-              actual = None
-            )
-          )
-        )
+        RequestError.ExtractionFailed(sanitizeExtraction(errors))
       case RequestError.ParseFailed(_) =>
         RequestError.ParseFailed(List("Malformed request body"))
       case RequestError.DecodeFailed(_) =>
         RequestError.DecodeFailed(List("Invalid request body structure"))
       case RequestError.ValidationFailed(errors) =>
         RequestError.ValidationFailed(errors.map(e => e.copy(code = None)))
+      case RequestError.Composite(extraction, body) =>
+        RequestError.Composite(sanitizeExtraction(extraction), body.map(sanitize))
       case other => other
     }
+
+    private def sanitizeExtraction(errors: Vector[ExtractionError]): Vector[ExtractionError] =
+      errors.map(e =>
+        e.copy(
+          message = genericMessage(e.source),
+          expected = None,
+          actual = None
+        )
+      )
 
     private def genericMessage(source: ExtractionSource): String = source match {
       case ExtractionSource.Path => "Invalid path parameter"
