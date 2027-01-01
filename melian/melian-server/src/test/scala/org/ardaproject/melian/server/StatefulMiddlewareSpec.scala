@@ -2,12 +2,17 @@ package org.ardaproject.melian.server
 
 import munit.FunSuite
 
+import java.io.{ByteArrayOutputStream, EOFException, InputStream}
+import java.net.Socket
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicLong
+import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
+import scala.util.Try
 
 import org.ardaproject.eru.Eru
 import org.ardaproject.eru.http.*
-import org.ardaproject.eru.http.server.HttpServerConfig
+import org.ardaproject.eru.http.server.{HttpServerConfig, Middleware}
 import org.ardaproject.sarati.ast.json.JsonValue
 import org.ardaproject.sarati.codec.{Decoder, Encoder, JsonDecoders}
 
@@ -267,6 +272,120 @@ class StatefulMiddlewareSpec extends FunSuite {
 
   private def okHandlerMelian: () => Eru[Nothing, org.ardaproject.melian.Ok[String]] =
     () => Eru.succeed(org.ardaproject.melian.Ok("ok"))
+
+  private final case class RawResponse(
+    statusLine: String,
+    headers: List[(String, String)],
+    body: String
+  ) {
+    def status: Int = statusLine.split(" ", 3)(1).toInt
+    def header(name: String): Option[String] =
+      headers.collectFirst { case (n, v) if n.equalsIgnoreCase(name) => v }
+  }
+
+  private def addResponseHeader(name: String, value: String): Middleware = handler =>
+    request =>
+      handler(request).flatMap { response =>
+        response
+          .setHeader(name, value)
+          .mapError(e => HttpError.InvalidResponse(InvalidResponse(e.toString, s"$name header")): HttpError)
+      }
+
+  private def readHeaderLine(in: InputStream): String = {
+    val out = new ByteArrayOutputStream()
+    var line = ""
+    var reading = true
+    while reading do {
+      val b = in.read()
+      if b < 0 then throw new EOFException("EOF while reading HTTP line")
+      if b == '\n' then {
+        val bytes = out.toByteArray
+        val len = if bytes.nonEmpty && bytes.last == '\r' then bytes.length - 1 else bytes.length
+        line = new String(bytes, 0, len, StandardCharsets.ISO_8859_1)
+        reading = false
+      } else out.write(b)
+    }
+    line
+  }
+
+  private def readResponse(in: InputStream): RawResponse = {
+    val statusLine = readHeaderLine(in)
+    val headers = ListBuffer.empty[(String, String)]
+    var line = readHeaderLine(in)
+    while line.nonEmpty do {
+      val colon = line.indexOf(':')
+      if colon > 0 then headers += (line.substring(0, colon).trim -> line.substring(colon + 1).trim)
+      line = readHeaderLine(in)
+    }
+    val contentLength = headers.collectFirst {
+      case (name, value) if name.equalsIgnoreCase("Content-Length") => value.toInt
+    }.getOrElse(0)
+    val body = new Array[Byte](contentLength)
+    var read = 0
+    while read < contentLength do {
+      val n = in.read(body, read, contentLength - read)
+      if n < 0 then throw new EOFException(s"EOF at $read of $contentLength body bytes")
+      read += n
+    }
+    RawResponse(statusLine, headers.toList, new String(body, StandardCharsets.UTF_8))
+  }
+
+  private def sendAndRead(address: org.ardaproject.eru.http.server.ServerAddress, request: String): RawResponse = {
+    val socket = new Socket(address.host, address.port)
+    try {
+      socket.setSoTimeout(3000)
+      socket.getOutputStream.write(request.getBytes(StandardCharsets.US_ASCII))
+      socket.getOutputStream.flush()
+      readResponse(socket.getInputStream)
+    } finally Try(socket.close()): Unit
+  }
+
+  test("MelianServer.start with middleware applies middleware and serves the route over HTTP/1.1") {
+    // M23: melian-closeout-goal.md objective 4; melian-closeout-decisions-2026-12-30.md;
+    // melian-audit-findings-v2-2026-12-30.md M23.
+    given org.ardaproject.eru.EruRuntime = org.ardaproject.eru.EruRuntime.shared
+
+    val router = org.ardaproject.melian.router.Router.builder
+      .get("/hello", okHandlerMelian)
+      .build
+      .getOrElse(fail("build failed"))
+    val running = MelianServer
+      .start(HttpServerConfig.localhost.withPort(0), router, addResponseHeader("X-Middleware", "applied"))
+      .unsafeRunSync()
+
+    try {
+      val response = sendAndRead(running.address, "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+      assertEquals(response.status, 200)
+      assertEquals(response.header("X-Middleware"), Some("applied"))
+      assertEquals(response.body, "ok")
+    } finally running.stop.unsafeRunSync()
+  }
+
+  test("MelianServer.start accepts middleware with an explicit ShutdownConfig") {
+    // M23: melian-closeout-goal.md objective 4; melian-closeout-decisions-2026-12-30.md;
+    // melian-audit-findings-v2-2026-12-30.md M23.
+    given org.ardaproject.eru.EruRuntime = org.ardaproject.eru.EruRuntime.shared
+
+    val router = org.ardaproject.melian.router.Router.builder
+      .get("/hello", okHandlerMelian)
+      .build
+      .getOrElse(fail("build failed"))
+    val running = MelianServer
+      .start(
+        HttpServerConfig.localhost.withPort(0),
+        router,
+        addResponseHeader("X-Middleware", "explicit"),
+        ShutdownConfig(gracePeriod = 1.second)
+      )
+      .unsafeRunSync()
+
+    try {
+      val response = sendAndRead(running.address, "GET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+      assertEquals(response.status, 200)
+      assertEquals(response.header("X-Middleware"), Some("explicit"))
+      assertEquals(response.body, "ok")
+    } finally running.stop.unsafeRunSync()
+  }
 
   test("Csrf and Session compose without clobbering each other's Set-Cookie") {
     val sessionWriter: Request[Body] => Eru[HttpError, Response[Body]] = { _ =>

@@ -152,7 +152,8 @@ type SeeOther       // 303 - Location header required, no body
 type NotModified    // 304 - no body allowed
 
 // Streaming
-type EventStream[A] // 200 - SSE stream, typed events encoded via Encoder[A, JsonValue]
+type EventStream[A]  // 200 - SSE stream, typed events encoded via Encoder[A, JsonValue]
+type StreamResponse  // 200 - pull-driven byte stream with optional media type, content length, and trailers
 
 // 4xx / 429 with protocol-required data on the wrapper itself
 type Unauthorized[A]     // 401 - challenge becomes WWW-Authenticate, body encoded like Ok
@@ -168,6 +169,7 @@ The compiler maps each response type to its eru-http `StatusCode` and enforces `
 - `NoContent` -> status 204 -> `allowsResponseBody = false` -> parameterized `NoContent[A]` is a compile error
 - `Ok[A]` -> status 200 -> body is encoded via `Encoder[A, JsonValue]` and serialized
 - `EventStream[A]` -> status 200 -> sets `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`
+- `StreamResponse` -> status 200 -> `Body.Stream` or `Body.StreamWithTrailers`: `chunks: Eru[Nothing, ChunkStream]` is pull-driven, `mediaType` becomes `Content-Type` when present (no header when `None`), `contentLength = Some(n)` writes fixed-length framing and `None` writes chunked framing, and `trailers = Some(...)` writes response trailers and requires `contentLength = None` (RFC 9112 Section 7.1.2). Upstream `eru-http` validates trailer fields with `TrailerLimits.default` (64 fields, 8 KiB); chunk and trailer producer failures occur after response headers. `EventStream[A]` remains the typed SSE wrapper and `StreamResponse` is the general byte-stream and trailer wrapper; `Ok[Body]` and raw `Body` remain the open-schema escape hatch.
 
 ### 3.4 Router Binding
 
@@ -618,6 +620,28 @@ completion or disconnect hook -- sources backed by producers must be bounded or 
 
 SSE endpoints enable any push-based pattern: live notifications, progress tracking, dashboard updates, streaming computation results, or real-time validation feedback.
 
+### Response streams and trailers
+
+`StreamResponse` carries a general 200 OK byte stream with optional metadata:
+
+```scala
+def download(
+  id: Path[UUID]
+): Endpoint[DomainError, StreamResponse] =
+  Eru.succeed(
+    StreamResponse(
+      chunks = Eru.succeed(ChunkStream.fromString("data")),
+      mediaType = Some(MediaType.applicationOctetStream),
+      contentLength = None,
+      trailers = Some(Eru.succeed(List("X-Checksum" -> "abc123"))),
+    )
+  )
+```
+
+`chunks` is a pull-driven `Eru[Nothing, ChunkStream]`: the wrapper and route encoding do not evaluate or buffer it, and upstream `eru-http` pulls chunks with backpressure and `responseWriteTimeout` write deadlines. `mediaType` becomes the `Content-Type` header when present and adds no header when `None`. `contentLength = Some(n)` writes fixed-length framing and `None` writes chunked framing. `trailers = Some(...)` supplies an `Eru[HttpError, List[(String, String)]]` producer evaluated after the chunk stream reaches clean `None`; it requires `contentLength = None` and route encoding rejects `contentLength = Some` with `HttpError.InvalidResponse` without pulling chunks or evaluating the trailer effect. Upstream `eru-http` validates trailer fields with `TrailerLimits.default` (64 fields, 8 KiB), and chunk or trailer failures occur after response headers are sent.
+
+`StreamResponse` maps directly to upstream `Body.Stream` (no trailers) or `Body.StreamWithTrailers` (trailers). SchemaGen and OpenAPI document the response as open `*/*` content with schema `{}` and omit the conditional 406 because the response does not negotiate `Accept`. `EventStream[A]` stays the typed SSE wrapper; `Ok[Body]` and raw `Body` remain the open-schema escape hatch for source compatibility.
+
 ### WebSocket Endpoints
 
 Implemented on top of eru-http's RFC 6455 support (`WebSocketHandshake`, `WebSocketFrame`,
@@ -908,6 +932,8 @@ MelianServer.withAcme(
 
 Under the hood: `eru-http-acme` runs the RFC 8555 client (ES256 JWS, nonce management), persists the account key and issued material, and builds a PKCS12 keystore; the renewal loop re-issues before expiry and swaps the produced `TlsConfig`. The HTTP-01 challenge responder answers `/.well-known/acme-challenge/<token>` on the listener `withAcme` starts on `http01Port` (ACME validates on port 80). A still-valid stored certificate is reused without ACME traffic, so restarts are cheap. Melian doesn't manage TLS itself.
 
+A middleware-aware overload `withAcme(acme, config, router, middleware)` applies `middleware(router.toHandler)` to the TLS application server only. The HTTP-01 challenge listener keeps the unwrapped `AcmeHttp01.challengeHandler`, and the existing no-middleware `withAcme(acme, config, router)` signature remains source compatible.
+
 ### 14.2 CORS Configuration
 
 Provided by `eru-http`'s `Middleware.cors`; Melian does not reimplement it. Compose it with `MelianServer.serveWith`.
@@ -1117,6 +1143,14 @@ path answers 503 so orchestrators stop routing traffic first (`healthDuringDrain
 health path untouched). `running.isDraining` exposes the state for custom readiness logic. The
 bracket-scoped `serve`/`serveWith` entry points remain the right choice when the server's lifetime
 is bounded by a resource scope.
+
+Middleware-aware overloads `start(config, router, middleware)` and
+`start(config, router, middleware, shutdown)` compose the handler as
+`middleware(router.toHandler)`, matching `serveWith`; existing `start` signatures remain source
+compatible. The drain-health wrapper stays logically outside the composed handler: when
+`healthDuringDrain = false`, a draining `GET` to `healthPath` answers 503 before the middleware and
+router run; when `healthDuringDrain = true`, the composed middleware-wrapped handler is used
+directly.
 
 ### Design principle
 

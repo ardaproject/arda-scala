@@ -925,6 +925,53 @@ class OpenApiSpecSpec extends FunSuite {
     assertEquals(schema, JsonValue.Object(Map.empty))
   }
 
+  test("StreamResponse routes document wildcard success content and omit 406 and 415 (M23)") {
+    // M23: melian-closeout-goal.md objective 4; melian-closeout-decisions-2026-12-30.md;
+    // melian-audit-findings-v2-2026-12-30.md M23.
+    val streamOp = OperationSchema(
+      pathTemplate = "/download",
+      method = "GET",
+      parameters = Vector.empty,
+      requestBody = None,
+      responseStatus = 200,
+      responseBody = Some(TypeSchema.UnitSchema),
+      responseMediaTypes = Vector("*/*"),
+      isEventStream = false
+    )
+    val spec = OpenApiSpec.generate(info, Vector(streamOp))
+    val responses = responsesOf(spec, "/download", "get")
+    assertEquals(keys(responses), Set("200", "400", "404", "405", "422", "500"))
+
+    val success = field(responses, "200")
+    val content = field(success, "content")
+    assertEquals(keys(content), Set("*/*"))
+    assertEquals(field(field(content, "*/*"), "schema"), JsonValue.Object(Map.empty))
+
+    val negotiatingKeys = keys(
+      responsesOf(
+        OpenApiSpec.generate(info, Vector(getRoute.copy(responseMediaTypes = Vector("application/json")))),
+        "/users/{id}",
+        "get"
+      )
+    )
+    assert(negotiatingKeys.contains("406"), s"Negotiating route must still emit 406: $negotiatingKeys")
+
+    List(
+      Vector("application/json"),
+      Vector("application/json", "application/xml", "application/yaml"),
+      Vector("application/x-www-form-urlencoded")
+    ).foreach { mediaTypes =>
+      val bodyKeys = keys(
+        responsesOf(
+          OpenApiSpec.generate(info, Vector(postRoute.copy(requestMediaTypes = mediaTypes))),
+          "/users",
+          "post"
+        )
+      )
+      assert(bodyKeys.contains("415"), s"Body route $mediaTypes must still emit 415: $bodyKeys")
+    }
+  }
+
   test("negotiating routes document 406 with ProblemDetails") {
     val negotiating = getRoute.copy(responseMediaTypes = Vector("application/json", "application/xml"))
     val responses = responsesOf(OpenApiSpec.generate(info, Vector(negotiating)), "/users/{id}", "get")

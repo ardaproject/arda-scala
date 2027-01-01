@@ -239,8 +239,10 @@ object OpenApiSpec {
     * 405, and 500 come from the router itself; 422 is the RFC 9457 validation error rendered from
     * the Girdle pipeline. 400/422 carry the problem+json schema; the others are empty. Negotiating
     * routes add 406, body routes add 415 except open wildcard streaming bodies (which perform no
-    * Content-Type validation), and WebSocket routes add 426 with the `Upgrade` header and
-    * plain-text body that [[org.ardaproject.melian.router.WebSocketRoutes]] emits.
+    * Content-Type validation), open wildcard streaming responses (full wildcard response media
+    * types) add neither 406 nor 415 because they do not negotiate `Accept`, and WebSocket routes
+    * add 426 with the `Upgrade` header and plain-text body that
+    * [[org.ardaproject.melian.router.WebSocketRoutes]] emits.
     */
   private def standardErrorResponses(op: OperationSchema): Map[String, JsonValue] = {
     val problemJson = JsonValue.Object(
@@ -266,7 +268,7 @@ object OpenApiSpec {
       "500" -> JsonValue.Object(Map("description" -> JsonValue.Str("Internal Server Error")))
     )
     val notAcceptable =
-      if op.responseMediaTypes.nonEmpty then
+      if op.responseMediaTypes.nonEmpty && op.responseMediaTypes != Vector("*/*") then
         Map(
           "406" -> JsonValue.Object(
             Map(

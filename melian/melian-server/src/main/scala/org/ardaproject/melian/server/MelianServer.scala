@@ -172,6 +172,29 @@ object MelianServer {
     router: Router
   )(
     use: (HttpServer, AcmeHandle) => Eru[HttpError, A]
+  )(using runtime: EruRuntime): Eru[HttpError, A] =
+    withAcmeHandler(acme, config, router.toHandler)(use)
+
+  /** Serves `router` over TLS with certificates provisioned by ACME and `middleware` wrapped around
+    * the TLS application server only (DESIGN.md Section 14.1). The HTTP-01 challenge listener keeps
+    * the unwrapped challenge handler. Existing signatures remain source compatible.
+    */
+  def withAcme[A](
+    acme: AcmeSettings,
+    config: HttpServerConfig,
+    router: Router,
+    middleware: Middleware
+  )(
+    use: (HttpServer, AcmeHandle) => Eru[HttpError, A]
+  )(using runtime: EruRuntime): Eru[HttpError, A] =
+    withAcmeHandler(acme, config, middleware(router.toHandler))(use)
+
+  private def withAcmeHandler[A](
+    acme: AcmeSettings,
+    config: HttpServerConfig,
+    applicationHandler: RequestHandler
+  )(
+    use: (HttpServer, AcmeHandle) => Eru[HttpError, A]
   )(using runtime: EruRuntime): Eru[HttpError, A] = {
     val responder = AcmeHttp01.create()
     val acmeConfig = AcmeConfig(
@@ -194,7 +217,7 @@ object MelianServer {
           .scoped(challengeConfig)(challengeHandler) { challengeServer =>
             challengeServer.start.flatMap { challengeAddress =>
               val tlsConfig = provisioner.tlsConfig
-              HttpServer.scoped(config.withTls(tlsConfig))(router.toHandler) { server =>
+              HttpServer.scoped(config.withTls(tlsConfig))(applicationHandler) { server =>
                 use(server, AcmeHandle(provisioner, responder, challengeAddress))
               }
             }
@@ -219,9 +242,36 @@ object MelianServer {
     config: HttpServerConfig,
     router: Router,
     shutdown: ShutdownConfig = ShutdownConfig()
+  )(using runtime: EruRuntime): Eru[HttpError, RunningServer] =
+    startWith(config, router.toHandler, shutdown)
+
+  /** Starts a server with `middleware` composed as `middleware(router.toHandler)`, matching
+    * [[serveWith]], and the default [[ShutdownConfig]] (DESIGN.md Section 14.9).
+    */
+  def start(
+    config: HttpServerConfig,
+    router: Router,
+    middleware: Middleware
+  )(using runtime: EruRuntime): Eru[HttpError, RunningServer] =
+    startWith(config, middleware(router.toHandler), ShutdownConfig())
+
+  /** Starts a server with `middleware` composed as `middleware(router.toHandler)`, matching
+    * [[serveWith]], and an explicit [[ShutdownConfig]] (DESIGN.md Section 14.9).
+    */
+  def start(
+    config: HttpServerConfig,
+    router: Router,
+    middleware: Middleware,
+    shutdown: ShutdownConfig
+  )(using runtime: EruRuntime): Eru[HttpError, RunningServer] =
+    startWith(config, middleware(router.toHandler), shutdown)
+
+  private def startWith(
+    config: HttpServerConfig,
+    baseHandler: RequestHandler,
+    shutdown: ShutdownConfig
   )(using runtime: EruRuntime): Eru[HttpError, RunningServer] = {
     val draining = new AtomicBoolean(false)
-    val baseHandler = router.toHandler
     val handler: RequestHandler =
       if shutdown.healthDuringDrain then baseHandler
       else
