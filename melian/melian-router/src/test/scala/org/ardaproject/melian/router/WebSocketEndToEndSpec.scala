@@ -46,6 +46,24 @@ class WebSocketEndToEndSpec extends FunSuite {
       org.ardaproject.valar.ValidationResult.Valid(a)
   }
 
+  case class GuardedMsg(text: String)
+
+  given Decoder[JsonValue, GuardedMsg] = Decoder.derived
+
+  given Validator[GuardedMsg] with {
+    def validate(a: GuardedMsg): org.ardaproject.valar.ValidationResult[GuardedMsg] =
+      if a.text.isEmpty then
+        org.ardaproject.valar.ValidationResult.Invalid(
+          Vector(
+            org.ardaproject.valar.ValidationErrors.ValidationError(
+              message = "text must not be empty",
+              fieldPath = List("text")
+            )
+          )
+        )
+      else org.ardaproject.valar.ValidationResult.Valid(a)
+  }
+
   test("a compiled websocket route echoes through the typed session over a real socket") {
     val handler: Path[String] => WebSocketEndpoint[ClientMsg, ServerMsg] =
       (sessionId: Path[String]) =>
@@ -171,6 +189,82 @@ class WebSocketEndToEndSpec extends FunSuite {
         assert(error.contains("1003"), s"Expected close code 1003, got: $error")
         assert(error.contains("nesting depth exceeds limit of 64"), s"Expected depth detail, got: $error")
         assert(error.contains("decode failed"), s"Expected decode failure detail, got: $error")
+      case Right(value) => fail(s"Expected rejection, got: $value")
+    }
+  }
+
+  private def runSingleMessage(router: Router, path: String, message: String): Either[String, String] = {
+    val program = HttpServer.scoped(HttpServerConfig.localhost.withPort(0))(router.toHandler) { server =>
+      for {
+        address <- server.start
+        uri <- Uri
+          .parse(s"ws://${address.host}:${address.port}$path")
+          .mapError(e => HttpError.InvalidUri(e): HttpError)
+        received <- WebSocketClient
+          .scoped(uri, WebSocketClientConfig.default, Headers.empty) { conn =>
+            for {
+              _ <- conn.sendText(message)
+              received <- conn.receive()
+            } yield received
+          }
+          .mapError {
+            case e: WebSocketError =>
+              HttpError.ProtocolError(e.errorMessage, "WebSocket rejection test"): HttpError
+            case e: HttpError => e
+          }
+      } yield received
+    }
+
+    program.attempt.unsafeRunSync() match {
+      case org.ardaproject.eru.Result.Success(received) =>
+        received match {
+          case WebSocketMessage.Text(json) => Right(json)
+          case other => Left(s"unexpected message: $other")
+        }
+      case org.ardaproject.eru.Result.Failure(error) => Left(error.toString)
+    }
+  }
+
+  test("a compiled websocket route closes 1003 on malformed JSON") {
+    val handler: Path[String] => WebSocketEndpoint[ClientMsg, ServerMsg] =
+      (_: Path[String]) =>
+        session =>
+          for {
+            _ <- session.receive()
+            _ <- session.close()
+          } yield ()
+
+    val router = Router.builder.websocket("/ws/malformed/:tag", handler).build.getOrElse(fail("build failed"))
+
+    val result = runSingleMessage(router, "/ws/malformed/test", "{not json")
+    result match {
+      case Left(error) =>
+        assert(error.contains("1003"), s"Expected close code 1003, got: $error")
+        assert(error.contains("parse failed"), s"Expected macro-generated parse detail, got: $error")
+        assert(!error.contains("validation failed"), s"Expected a parse failure, got: $error")
+      case Right(value) => fail(s"Expected rejection, got: $value")
+    }
+  }
+
+  test("a compiled websocket route closes 1003 on validation failure") {
+    val handler: Path[String] => WebSocketEndpoint[GuardedMsg, ServerMsg] =
+      (_: Path[String]) =>
+        session =>
+          for {
+            _ <- session.receive()
+            _ <- session.close()
+          } yield ()
+
+    val router = Router.builder.websocket("/ws/guarded/:tag", handler).build.getOrElse(fail("build failed"))
+
+    val result = runSingleMessage(router, "/ws/guarded/test", """{"text":""}""")
+    result match {
+      case Left(error) =>
+        assert(error.contains("1003"), s"Expected close code 1003, got: $error")
+        assert(error.contains("validation failed"), s"Expected macro-generated validation detail, got: $error")
+        assert(error.contains("text must not be empty"), s"Expected field validation detail, got: $error")
+        assert(!error.contains("parse failed"), s"Expected a validation failure, got: $error")
+        assert(!error.contains("decode failed"), s"Expected a validation failure, got: $error")
       case Right(value) => fail(s"Expected rejection, got: $value")
     }
   }

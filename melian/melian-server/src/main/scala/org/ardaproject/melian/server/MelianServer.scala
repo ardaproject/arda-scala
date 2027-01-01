@@ -232,6 +232,22 @@ object MelianServer {
   private[server] def drainHealthResponse(): Response[Body] =
     ResponseContentType.ensureSync(Response(StatusCode.ServiceUnavailable, Headers.empty, Body.text("draining")))
 
+  /** Wraps `baseHandler` so the configured health path answers 503 while draining, unless
+    * `shutdown.healthDuringDrain` leaves the health path to the application handler. Extracted so
+    * tests exercise the wrapper installed by [[startWith]] rather than a duplicated local copy.
+    */
+  private[server] def drainAwareHandler(
+    baseHandler: RequestHandler,
+    draining: AtomicBoolean,
+    shutdown: ShutdownConfig
+  ): RequestHandler =
+    if shutdown.healthDuringDrain then baseHandler
+    else
+      (request: Request[Body]) =>
+        if draining.get() && request.method == Method.GET && request.uri.path == shutdown.healthPath then
+          Eru.succeed(drainHealthResponse())
+        else baseHandler(request)
+
   /** Starts a server with connection draining on process termination.
     *
     * Stops accepting new connections on [[RunningServer.stop]] or JVM shutdown, lets in-flight
@@ -272,13 +288,7 @@ object MelianServer {
     shutdown: ShutdownConfig
   )(using runtime: EruRuntime): Eru[HttpError, RunningServer] = {
     val draining = new AtomicBoolean(false)
-    val handler: RequestHandler =
-      if shutdown.healthDuringDrain then baseHandler
-      else
-        (request: Request[Body]) =>
-          if draining.get() && request.method == Method.GET && request.uri.path == shutdown.healthPath then
-            Eru.succeed(drainHealthResponse())
-          else baseHandler(request)
+    val handler: RequestHandler = drainAwareHandler(baseHandler, draining, shutdown)
 
     val effectiveConfig = config.copy(gracefulShutdownTimeout = shutdown.gracePeriod)
 

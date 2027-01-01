@@ -387,6 +387,8 @@ class RouterBuilderSpec extends FunSuite {
   }
 
   test("POST with missing header AND malformed body surfaces decode error") {
+    // M24/M21: melian-closeout-decisions-2026-12-30.md and melian-audit-findings-v2-2026-12-30.md
+    // require one composite response carrying both extraction and body entries.
     val handler: (Path[UUID], Header[BearerToken], Json[CreateCommand]) => Eru[Nothing, Ok[Workspace]] =
       (id, auth, cmd) => { val _ = auth; Eru.succeed(Ok(Workspace(id, cmd.name))) }
 
@@ -407,6 +409,13 @@ class RouterBuilderSpec extends FunSuite {
     assert(
       body.contains("parse") || body.contains("Decode") || body.contains("decode"),
       s"Should mention body error: $body"
+    )
+    assert(body.contains("\"in\":\"header\""), s"Missing header extraction entry: $body")
+    assert(body.contains("Authorization"), s"Missing Authorization extraction field: $body")
+    assert(body.contains("\"in\":\"body\""), s"Missing body error entry: $body")
+    assert(
+      body.contains("\"stage\":\"parse\"") || body.contains("\"stage\":\"decode\""),
+      s"Missing body parse/decode stage: $body"
     )
   }
 
