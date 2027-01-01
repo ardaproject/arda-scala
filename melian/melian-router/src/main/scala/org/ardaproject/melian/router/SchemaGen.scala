@@ -281,11 +281,14 @@ object SchemaGen {
         case (tpe, paramInfo)
             if paramInfo.kind == HandlerIntrospection.ParamKind.JsonBody
               || paramInfo.kind == HandlerIntrospection.ParamKind.CodedBody
-              || paramInfo.kind == HandlerIntrospection.ParamKind.FormBody =>
+              || paramInfo.kind == HandlerIntrospection.ParamKind.FormBody
+              || paramInfo.kind == HandlerIntrospection.ParamKind.BodyStream =>
           (tpe, paramInfo.kind)
       }
 
     val requestBodyExpr: Expr[Option[TypeSchema]] = bodyParam match {
+      case Some((_, HandlerIntrospection.ParamKind.BodyStream)) =>
+        '{ Some(TypeSchema.UnitSchema) }
       case Some((tpe, _)) =>
         val innerType = HandlerIntrospection.innerTypeOf(tpe)
         val schema = schemaFor(innerType, Set.empty)
@@ -298,6 +301,8 @@ object SchemaGen {
         '{ Vector("application/json", "application/xml", "application/yaml") }
       case Some((_, HandlerIntrospection.ParamKind.FormBody)) =>
         '{ Vector("application/x-www-form-urlencoded") }
+      case Some((_, HandlerIntrospection.ParamKind.BodyStream)) =>
+        '{ Vector("*/*") }
       case _ => '{ Vector("application/json") }
     }
 

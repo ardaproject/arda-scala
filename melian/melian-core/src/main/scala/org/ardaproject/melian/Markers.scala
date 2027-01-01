@@ -8,6 +8,9 @@ package org.ardaproject.melian
   *
   * This eliminates asInstanceOf at the handler call boundary: the macro extracts a UUID, and the
   * handler receives a UUID directly (since Path[UUID] = UUID).
+  *
+  * The request-body markers are `Json[A]`, `Coded[A]`, `Form[A]`, and the `BodyStream` class
+  * handle; at most one body marker is allowed per handler.
   */
 
 type Path[A] = A

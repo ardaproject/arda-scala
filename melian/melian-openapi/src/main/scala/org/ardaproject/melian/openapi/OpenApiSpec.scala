@@ -238,8 +238,9 @@ object OpenApiSpec {
   /** Every Melian operation can fail at the router/transport level with these responses. 400, 404,
     * 405, and 500 come from the router itself; 422 is the RFC 9457 validation error rendered from
     * the Girdle pipeline. 400/422 carry the problem+json schema; the others are empty. Negotiating
-    * routes add 406, body routes add 415, and WebSocket routes add 426 with the `Upgrade` header
-    * and plain-text body that [[org.ardaproject.melian.router.WebSocketRoutes]] emits.
+    * routes add 406, body routes add 415 except open wildcard streaming bodies (which perform no
+    * Content-Type validation), and WebSocket routes add 426 with the `Upgrade` header and
+    * plain-text body that [[org.ardaproject.melian.router.WebSocketRoutes]] emits.
     */
   private def standardErrorResponses(op: OperationSchema): Map[String, JsonValue] = {
     val problemJson = JsonValue.Object(
@@ -276,7 +277,7 @@ object OpenApiSpec {
         )
       else Map.empty[String, JsonValue]
     val unsupportedMediaType =
-      if op.requestBody.nonEmpty then
+      if op.requestBody.nonEmpty && op.requestMediaTypes != Vector("*/*") then
         Map(
           "415" -> JsonValue.Object(
             Map(
