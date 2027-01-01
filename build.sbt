@@ -748,13 +748,19 @@ lazy val vaireDocTool = (project in file("vaire/docTool"))
 lazy val melianCore = (project in file("melian/melian-core"))
   .settings(melianCommonSettings)
   .settings(melianModuleSettings)
-  .settings(name := "melian-core")
+  .settings(
+    name := "melian-core",
+    description := "Core types, request markers, response wrappers, error model, schema AST, and extraction typeclasses for Melian, a compile-time web framework for Scala 3."
+  )
   .dependsOn(eruHttpCore)
 
 lazy val melianRouter = (project in file("melian/melian-router"))
   .settings(melianCommonSettings)
   .settings(melianModuleSettings)
-  .settings(name := "melian-router")
+  .settings(
+    name := "melian-router",
+    description := "Compile-time macro router, extraction and validation pipeline, response encoding, WebSocket dispatch, and schema metadata generation for Melian."
+  )
   .dependsOn(
     melianCore,
     sarati,
@@ -767,19 +773,28 @@ lazy val melianRouter = (project in file("melian/melian-router"))
 lazy val melianOpenapi = (project in file("melian/melian-openapi"))
   .settings(melianCommonSettings)
   .settings(melianModuleSettings)
-  .settings(name := "melian-openapi")
+  .settings(
+    name := "melian-openapi",
+    description := "OpenAPI 3.1 specification generation and Swagger UI middleware for Melian routes."
+  )
   .dependsOn(melianCore, sarati)
 
 lazy val melianServer = (project in file("melian/melian-server"))
   .settings(melianCommonSettings)
   .settings(melianModuleSettings)
-  .settings(name := "melian-server")
+  .settings(
+    name := "melian-server",
+    description := "Server entry points and composable middleware for Melian: static files, security headers, error pages, health, CSRF, sessions, rate limiting, and ACME/TLS wiring."
+  )
   .dependsOn(melianCore, melianRouter, eruHttpServer, eruHttpAcme)
 
 lazy val melianTest = (project in file("melian/melian-test"))
   .settings(melianCommonSettings)
   .settings(melianModuleSettings)
-  .settings(name := "melian-test")
+  .settings(
+    name := "melian-test",
+    description := "Test helper kit for executing Melian routers without a live server."
+  )
   .dependsOn(melianCore, melianRouter, eruHttpServer, eruHttpClient)
 
 lazy val melianDocTool = (project in file("melian/docTool"))
@@ -793,7 +808,8 @@ lazy val melianDocTool = (project in file("melian/docTool"))
     ),
     Compile / run / mainClass := Some("org.ardaproject.melian.doctool.DocCoverageMain"),
     Compile / run / fork := true,
-    Compile / run / baseDirectory := (ThisBuild / baseDirectory).value / "melian"
+    Compile / run / baseDirectory := (ThisBuild / baseDirectory).value / "melian",
+    Test / fork := true
   )
 
 Global / onChangedBuildSource := ReloadOnSourceChanges

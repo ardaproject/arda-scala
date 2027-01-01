@@ -179,7 +179,7 @@ The `melian` import defines `melianCore`, `melianRouter`, `melianOpenapi`, `meli
 
 The package `net.ghoula.melian` maps to `org.ardaproject.melian`, and coordinates move from `net.ghoula` to `org.ardaproject`. The monorepo `eruHttpCore`, `eruHttpServer`, `eruHttpAcme`, `eruHttpClient` (Test), `sarati`, `rumilParsers`, and `valarCore` projects replace the external Arda dependencies. The shared munit 1.3.7 replaces munit 1.3.6; `melianDocTool` retains scalameta 4.17.4 and ScalaTest 3.2.20. The server middleware uses eru-http's validated `Cookie.of` and `ETag.of` APIs. All six Melian projects use the strict scalafix configuration at `target/arda/.scalafix-strict.conf` while `ThisBuild / ardaScalafixStrict` stays false. Melian uses LGPL-3.0-or-later. There is no previous `org.ardaproject` artifact baseline for MiMa.
 
-The doc gate is `melianDocCoverage`; `melianDocTool` runs with its working directory set to `melian/`, and `doc-coverage.json` keys use `org/ardaproject/melian` paths. Tests run with `Test / fork := true` and the shared munit version.
+The doc gate is `melianDocCoverage`; `melianDocTool` runs with its working directory set to `melian/`, and `doc-coverage.json` keys use `org/ardaproject/melian` paths. The five published library modules test with the shared munit version and `Test / fork := true`; `melianDocTool` tests with ScalaTest 3.2.20 and `Test / fork := true`, with `publish / skip := true`.
 
 ```sh
 sbt -batch melianTestAll
