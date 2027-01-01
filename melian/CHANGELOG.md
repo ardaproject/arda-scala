@@ -37,6 +37,11 @@ All notable changes to this project are documented here. The format follows [Kee
   build metadata, and documentation. LGPL keeps the copyleft protection of the source while
   permitting applications to link and use the framework without license obligations on
   application code.
+- The five published Melian POMs (`melian-core`, `melian-router`, `melian-openapi`,
+  `melian-server`, and `melian-test`) carry module-specific `description` values instead of the
+  monorepo description. `melianDocTool` tests run with `Test / fork := true`, and
+  `docs/MIGRATION.md` distinguishes munit library-module tests from ScalaTest docTool tests,
+  both forked (M22).
 
 ### Fixed
 
