@@ -119,7 +119,14 @@ lazy val melianCommonSettings = Seq(
 
 lazy val melianModuleSettings = Seq(
   libraryDependencies += Dependencies.munit % Test,
-  Test / fork := true
+  Test / fork := true,
+  /* sbt 2 forks test JVMs with a clean environment, so HOSTILE=true on the command line never
+   * reaches HostileTestBase. Forward both opt-in spellings (env var and system property).
+   */
+  Test / envVars :=
+    Option(System.getenv("HOSTILE")).map(v => Map("HOSTILE" -> v)).getOrElse(Map.empty),
+  Test / javaOptions ++=
+    Option(System.getProperty("hostile")).map(v => s"-Dhostile=$v").toList
 )
 
 lazy val eruDescription =
@@ -767,7 +774,8 @@ lazy val melianRouter = (project in file("melian/melian-router"))
     rumilParsers,
     valarCore,
     eruHttpServer,
-    eruHttpClient % "test->compile"
+    eruHttpClient % "test->compile",
+    eruHttpCore % "test->test"
   )
 
 lazy val melianOpenapi = (project in file("melian/melian-openapi"))
@@ -777,7 +785,7 @@ lazy val melianOpenapi = (project in file("melian/melian-openapi"))
     name := "melian-openapi",
     description := "OpenAPI 3.1 specification generation and Swagger UI middleware for Melian routes."
   )
-  .dependsOn(melianCore, sarati)
+  .dependsOn(melianCore, sarati, eruHttpCore % "test->test")
 
 lazy val melianServer = (project in file("melian/melian-server"))
   .settings(melianCommonSettings)
@@ -786,7 +794,7 @@ lazy val melianServer = (project in file("melian/melian-server"))
     name := "melian-server",
     description := "Server entry points and composable middleware for Melian: static files, security headers, error pages, health, CSRF, sessions, rate limiting, and ACME/TLS wiring."
   )
-  .dependsOn(melianCore, melianRouter, eruHttpServer, eruHttpAcme)
+  .dependsOn(melianCore, melianRouter, eruHttpServer, eruHttpAcme, eruHttpCore % "test->test")
 
 lazy val melianTest = (project in file("melian/melian-test"))
   .settings(melianCommonSettings)

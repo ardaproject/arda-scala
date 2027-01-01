@@ -684,8 +684,8 @@ bounds a pending response write or flow-control wait rather than stream lifetime
 chunks, trailers, and error responses on HTTP/1.1 and response frames plus send-window waits on
 HTTP/2 expire and close the connection, while healthy SSE idle gaps with no pending write do not
 start the deadline (upstream `eru-http` `HttpServerConfig.responseWriteTimeout` and
-`ResponseWriteTimeoutSpec`). Melian-level security rows belong to `SECURITY.md` (M20); transport,
-TLS, HTTP/1.1, HTTP/2, and generic limits are documented in `eru-http`.
+`ResponseWriteTimeoutSpec`). Melian-level security rows belong to [`SECURITY.md`](SECURITY.md) in this directory; transport,
+TLS, HTTP/1.1, HTTP/2, and generic limits are documented in [`../eru-http/SECURITY.md`](../eru-http/SECURITY.md).
 
 ### WebSocket Endpoints
 

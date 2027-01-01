@@ -170,6 +170,8 @@ sbt -batch melianDocCoverageSnapshot    # regenerate the baseline after intentio
 ## Documentation
 
 - [DESIGN.md](DESIGN.md): architecture and design decisions
+- [SECURITY.md](SECURITY.md): Melian-level security posture and documented gaps
+- [HOSTILE_TESTING.md](HOSTILE_TESTING.md): opt-in hostile test suite guide
 - [ROADMAP.md](ROADMAP.md): current state and plan
 
 ## License
