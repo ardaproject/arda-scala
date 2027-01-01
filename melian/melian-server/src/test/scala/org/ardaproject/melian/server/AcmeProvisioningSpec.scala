@@ -30,6 +30,8 @@ class AcmeProvisioningSpec extends FunSuite {
 
   private val Domain = "issued.example.com"
 
+  private val TestKeyStorePassword = "melian-acme-test-password"
+
   /** Pre-provisions `storePath/<domain>/<domain>.p12` + `cert.pem` with a keytool-generated
     * self-signed leaf, so the provisioner reuses it instead of talking ACME.
     */
@@ -49,9 +51,9 @@ class AcmeProvisioningSpec extends FunSuite {
       "-dname",
       s"CN=$Domain",
       "-keypass",
-      "changeit",
+      TestKeyStorePassword,
       "-storepass",
-      "changeit",
+      TestKeyStorePassword,
       "-storetype",
       "PKCS12",
       "-keystore",
@@ -70,9 +72,9 @@ class AcmeProvisioningSpec extends FunSuite {
       "-alias",
       Domain,
       "-keypass",
-      "changeit",
+      TestKeyStorePassword,
       "-storepass",
-      "changeit",
+      TestKeyStorePassword,
       "-storetype",
       "PKCS12",
       "-keystore",
@@ -91,6 +93,9 @@ class AcmeProvisioningSpec extends FunSuite {
     val storePath = Files.createTempDirectory("melian-acme")
     preProvision(storePath)
 
+    // M15 (melian-closeout-decisions-2026-12-30.md; audit v2 M15): the test previously omitted
+    // keyStorePassword and relied on the "changeit" default. The non-default supplied password
+    // proves the settings password is forwarded to the pre-provisioned PKCS12 load.
     val settings = MelianServer.AcmeSettings(
       domain = Domain,
       contactEmail = "ops@example.com",
@@ -98,7 +103,8 @@ class AcmeProvisioningSpec extends FunSuite {
       storePath = storePath,
       http01Port = 0,
       // Unreachable on purpose: reuse must never dial the directory.
-      directoryUrl = Some("http://localhost:1/directory")
+      directoryUrl = Some("http://localhost:1/directory"),
+      keyStorePassword = TestKeyStorePassword
     )
 
     val router = Router.builder
@@ -121,5 +127,40 @@ class AcmeProvisioningSpec extends FunSuite {
 
     val addr = result.unsafeRunSync()
     assert(addr.port > 0)
+  }
+
+  test("AcmeSettings: empty and whitespace-only keyStorePassword are rejected") {
+    val storePath = Files.createTempDirectory("melian-acme-password")
+    val valid = MelianServer.AcmeSettings(
+      domain = Domain,
+      contactEmail = "ops@example.com",
+      storePath = storePath,
+      keyStorePassword = TestKeyStorePassword
+    )
+
+    val empty = intercept[IllegalArgumentException] {
+      MelianServer.AcmeSettings(
+        domain = Domain,
+        contactEmail = "ops@example.com",
+        storePath = storePath,
+        keyStorePassword = ""
+      )
+    }
+    assert(empty.getMessage.contains("keyStorePassword"))
+
+    val whitespace = intercept[IllegalArgumentException] {
+      MelianServer.AcmeSettings(
+        domain = Domain,
+        contactEmail = "ops@example.com",
+        storePath = storePath,
+        keyStorePassword = "   "
+      )
+    }
+    assert(whitespace.getMessage.contains("keyStorePassword"))
+
+    val copied = intercept[IllegalArgumentException] {
+      valid.copy(keyStorePassword = "")
+    }
+    assert(copied.getMessage.contains("keyStorePassword"))
   }
 }

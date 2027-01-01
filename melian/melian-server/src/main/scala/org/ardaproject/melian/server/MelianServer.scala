@@ -135,6 +135,10 @@ object MelianServer {
     *   port the built-in HTTP-01 challenge listener binds (ACME validates on 80)
     * @param directoryUrl
     *   explicit ACME directory override (e.g. a local Pebble instance); wins over `staging`
+    * @param keyStorePassword
+    *   password for the generated PKCS12 keystores. Required with no default, and must be
+    *   non-empty; construction rejects an empty or whitespace-only value with
+    *   `IllegalArgumentException`.
     */
   final case class AcmeSettings(
     domain: String,
@@ -143,8 +147,10 @@ object MelianServer {
     storePath: Path,
     http01Port: Int = 80,
     directoryUrl: Option[String] = None,
-    keyStorePassword: String = "changeit"
-  )
+    keyStorePassword: String
+  ) {
+    require(keyStorePassword.trim.nonEmpty, "keyStorePassword must not be empty")
+  }
 
   /** What [[withAcme]] hands to the use-callback alongside the TLS server. */
   final case class AcmeHandle(
