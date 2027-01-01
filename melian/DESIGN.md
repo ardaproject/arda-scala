@@ -243,9 +243,10 @@ The macro knows the HTTP method from the router method (`.post(...)` -> `POST`).
 - If `!method.expectsResponseBody`: the return type must not carry a body (`NoContent`, `SeeOther`, etc.)
 - A handler declares at most one request-body marker among `Json[A]`, `Coded[A]`, `Form[A]`, and `BodyStream`; more than one is a compile error that lists the markers and suggests moving other values to path, query, or header parameters (M26)
 
-The first-class response streaming/trailer wrapper and middleware-aware `start` and `withAcme`
-overloads remain follow-up M23 increments; `Ok[Body]` and `RequestContext.rawRequest` remain the
-current response-streaming and escape-hatch paths.
+The M23 increments add request streaming through `BodyStream`, the first-class response
+streaming/trailer wrapper `StreamResponse`, middleware-aware `start` and `withAcme` overloads, and
+the live HTTP/1.1 and HTTP/2 protocol matrix. `Ok[Body]` and `RequestContext.rawRequest` remain the
+open-schema and raw escape-hatch paths.
 
 Violations are compile errors:
 ```
@@ -335,7 +336,7 @@ The Girdle is the multi-stage validation pipeline that transforms raw HTTP bytes
 
 ### Stage 1: eru-http (Transport)
 
-eru-http's `NativeHttpServer` handles TCP, TLS, HTTP/1.1 and HTTP/2 parsing, and dispatches `Request[Body]` on a Virtual Thread. By the time Melian receives the request, HTTP protocol parsing is complete and the request is a fully-typed eru-http value with opaque-typed `Method`, `StatusCode`, `Uri`, and `Headers`.
+eru-http's `NativeHttpServer` handles TCP, TLS, HTTP/1.1 and HTTP/2 parsing, and dispatches `Request[Body]` on a Virtual Thread. By the time Melian receives the request, HTTP protocol parsing is complete and the request is a fully-typed eru-http value with opaque-typed `Method`, `StatusCode`, `Uri`, and `Headers`. Protocol selection (plaintext HTTP/1.1 with prior-knowledge h2c, TLS ALPN `h2` preference with HTTP/1.1 fallback) and streaming transport limits are described in Section 9.
 
 ### Stage 2: Melian Router (Dispatch)
 
@@ -642,6 +643,44 @@ def download(
 
 `StreamResponse` maps directly to upstream `Body.Stream` (no trailers) or `Body.StreamWithTrailers` (trailers). SchemaGen and OpenAPI document the response as open `*/*` content with schema `{}` and omit the conditional 406 because the response does not negotiate `Accept`. `EventStream[A]` stays the typed SSE wrapper; `Ok[Body]` and raw `Body` remain the open-schema escape hatch for source compatibility.
 
+### Protocol matrix and transport limits
+
+Protocol negotiation and transport limits are owned by upstream `eru-http`'s `NativeHttpServer`,
+`HttpWriter`, `H2ServerConnection`, and `HttpServerConfig`; the live tests pin the Melian
+integration without duplicating the transport implementation.
+
+Plaintext listeners serve ordinary HTTP/1.1 clients and prior-knowledge h2c. When `enableHttp2` is
+`true` (the default), a connection whose bytes match the 24-byte HTTP/2 client connection preface is
+routed to HTTP/2; other connections stay on HTTP/1.1, including HTTP/1.1 `Upgrade: h2c` requests
+(cleartext upgrade is not implemented, so those requests remain HTTP/1.1). With
+`enableHttp2 = false`, a full h2c preface is rejected as an invalid HTTP/1.1 request (400) while
+ordinary HTTP/1.1 requests continue to serve.
+
+TLS listeners offer ALPN `h2` then `http/1.1` when `enableHttp2` is `true` (the default): a client
+offering both negotiates `h2`, and a client offering only `http/1.1` negotiates `http/1.1`. Setting
+`enableHttp2 = false` offers only `http/1.1`, forcing HTTP/1.1 even when the client prefers `h2`.
+HTTP/3 is a later upstream protocol preference and is out of scope here.
+
+`EventStream[A]` (SSE), `StreamResponse` (pull-driven chunks, fixed or chunked framing, and
+response trailers), and `BodyStream` (streaming request bodies and request trailers) work over both
+HTTP/1.1 and HTTP/2. Over HTTP/1.1, `StreamResponse` with `contentLength = None` and response
+trailers use chunked framing, and `trailers = Some(...)` requires `contentLength = None`; request
+bodies and request trailers arrive through the upstream chunked parser. Over HTTP/2, streaming
+responses use DATA frames and optional trailing HEADERS with END_STREAM, and streaming request
+bodies use DATA frames with request trailers arriving as a trailing HEADERS frame. Both directions
+validate trailer fields with `TrailerLimits.default` (64 fields, 8 KiB).
+
+`maxRequestSize` bounds streaming request bodies in both protocols (the HTTP/1.1 parser stream and
+HTTP/2 DATA/SETTINGS accumulation); an oversized pull fails with `HttpError.PayloadTooLarge`, and
+the HTTP/2 server resets the stream with `RST_STREAM(ENHANCE_YOUR_CALM)`. HTTP/2 receive-window and
+send-window flow control apply to streaming request and response bodies. `responseWriteTimeout`
+bounds a pending response write or flow-control wait rather than stream lifetime: headers, body
+chunks, trailers, and error responses on HTTP/1.1 and response frames plus send-window waits on
+HTTP/2 expire and close the connection, while healthy SSE idle gaps with no pending write do not
+start the deadline (upstream `eru-http` `HttpServerConfig.responseWriteTimeout` and
+`ResponseWriteTimeoutSpec`). Melian-level security rows belong to `SECURITY.md` (M20); transport,
+TLS, HTTP/1.1, HTTP/2, and generic limits are documented in `eru-http`.
+
 ### WebSocket Endpoints
 
 Implemented on top of eru-http's RFC 6455 support (`WebSocketHandshake`, `WebSocketFrame`,
@@ -856,7 +895,8 @@ mirror.fromProduct(Tuple.fromArray(fieldValues.toArray))
 melian/
   melian-core/       Type alias markers (Path, Query, Header, Json, Coded, Form, Strict),
                      response types (Ok, Created, NoContent, SeeOther, NotModified, EventStream,
-                     Unauthorized, TooManyRequests, Status), Endpoint and WebSocketEndpoint types,
+                     StreamResponse, Unauthorized, TooManyRequests, Status), Endpoint and
+                     WebSocketEndpoint types,
                      WebSocketSession/transport, RequestContext trait,
                      RequestError enum, ErrorRenderer typeclass,
                      extraction typeclasses (FromPathSegment, FromQueryParam, FromHeader, FormDecoder)
