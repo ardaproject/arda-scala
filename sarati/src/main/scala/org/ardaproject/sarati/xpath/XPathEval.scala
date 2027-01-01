@@ -325,15 +325,23 @@ object XPathEval {
         acc.toList
       }
       case Axis.FollowingSibling =>
-        node.parent.toList
-          .flatMap(p => p.children)
-          .dropWhile(_ ne node)
-          .drop(1)
+        node match {
+          case _: AttributeNode => List.empty
+          case _ =>
+            node.parent.toList
+              .flatMap(p => p.children)
+              .dropWhile(_ ne node)
+              .drop(1)
+        }
       case Axis.PrecedingSibling =>
-        node.parent.toList
-          .flatMap(p => p.children)
-          .takeWhile(_ ne node)
-          .reverse
+        node match {
+          case _: AttributeNode => List.empty
+          case _ =>
+            node.parent.toList
+              .flatMap(p => p.children)
+              .takeWhile(_ ne node)
+              .reverse
+        }
       case Axis.Following =>
         all.flatMap {
           case _: AttributeNode => None

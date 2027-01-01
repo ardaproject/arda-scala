@@ -31,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Document.parentOf(attribute.order)` and `AttributeNode.parent` return the owning element instead
   of that element's parent or the document, and `wrapDocument` no longer assigns the owning
   element's order to every attribute. `Axis.Descendant` and `Axis.DescendantOrSelf` exclude the
-  context element's own attributes, keeping the pinned axis outputs unchanged.
+  context element's own attributes, keeping the pinned axis outputs unchanged, and
+  `Axis.FollowingSibling` and `Axis.PrecedingSibling` return empty for attribute contexts.
 - Derived product and sum binary codecs and the built-in binary `Option` and `List` codecs
   suspend recursive encode and decode through the `Eval` trampoline, so deeply nested recursive
   values encode and decode without `StackOverflowError` under `-Xss1m`. The binary wire format

@@ -256,6 +256,24 @@ class XPathAttributeOrderTests extends FunSuite {
     assertEquals(evalOrders(multiRaw, multiChildAttrs), List(5, 6))
   }
 
+  test("following-sibling and preceding-sibling are empty for attribute contexts") {
+    val doc = wrapDocument(withChildrenRaw)
+    val root = doc.root
+    val e = element(doc, "e")
+
+    (root.attributes ++ e.attributes).foreach { a =>
+      assertEquals(axis(Axis.FollowingSibling, a), List.empty)
+      assertEquals(axis(Axis.PrecedingSibling, a), List.empty)
+    }
+
+    val textT = root.children.headOption.getOrElse(fail("missing text child of r"))
+    val childE = root.children.drop(1).headOption.getOrElse(fail("missing element child of r"))
+    assertEquals(axis(Axis.FollowingSibling, textT), List("E:e@5"))
+    assertEquals(axis(Axis.PrecedingSibling, childE), List("T:t@4"))
+    assertEquals(axis(Axis.FollowingSibling, childE), List.empty)
+    assertEquals(axis(Axis.PrecedingSibling, textT), List.empty)
+  }
+
   test("following and preceding over attribute contexts exclude attribute candidates") {
     val doc = wrapDocument(siblingRaw)
     val root = doc.root
