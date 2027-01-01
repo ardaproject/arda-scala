@@ -2,6 +2,7 @@ package org.ardaproject.melian.server
 
 import munit.FunSuite
 
+import java.util.concurrent.atomic.AtomicLong
 import scala.concurrent.duration.*
 
 import org.ardaproject.eru.Eru
@@ -304,19 +305,25 @@ class StatefulMiddlewareSpec extends FunSuite {
     assertEquals(secondId, freshId, "The issued id must be sticky across requests")
   }
 
+  // Corrected under M12 (melian-closeout-decisions-2026-12-30.md; audit v2 M12): the store enforces
+  // maxTrackedKeys as a hard cap and answers Limited for new keys when the cap is full.
   test("RateLimit: tracking is bounded and stale windows are evicted") {
-    val store = new RateLimit.InMemoryRateLimitStore(maxTrackedKeys = 4)
+    val now = new AtomicLong(0L)
+    val store = new RateLimit.InMemoryRateLimitStore(maxTrackedKeys = 4, nanoTime = () => now.get())
     val handler = RateLimit.middleware(
       RateLimit.Config(limit = 1, window = 50.millis, store = store, keyExtractor = (r: Request[Body]) => r.uri.path)
     )(okHandler)
 
-    (1 to 6).foreach { i =>
-      val _ = run(handler, get(s"/k$i"))
+    (1 to 4).foreach { i =>
+      assertEquals(run(handler, get(s"/k$i")).status, StatusCode.Ok)
     }
-    assertEquals(store.trackedKeys, 6)
+    (5 to 6).foreach { i =>
+      assertEquals(run(handler, get(s"/k$i")).status.value, 429)
+    }
+    assertEquals(store.trackedKeys, 4)
 
-    Thread.sleep(80)
-    val _ = run(handler, get("/fresh"))
-    assert(store.trackedKeys <= 2, s"Expired windows must be evicted, got ${store.trackedKeys}")
+    now.addAndGet(51.millis.toNanos)
+    assertEquals(run(handler, get("/fresh")).status, StatusCode.Ok)
+    assertEquals(store.trackedKeys, 1)
   }
 }
