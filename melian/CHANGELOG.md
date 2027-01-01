@@ -36,6 +36,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- OpenAPI 3.1 generation documents `Header[A]` parameters with the HTTP header name from
+  `FromHeader` and a string schema instead of the Scala type name and object schema, emits `QUERY`
+  operations under the `x-query` path-item extension field, converts only `:name` path segments to
+  `{name}` so literal colons stay intact, adds conditional 406 (`Not Acceptable`), 415 (`Unsupported
+  Media Type`), and 426 (`Upgrade Required`) standard responses, updates the `ProblemDetails` and
+  `FieldError` components to the unified extraction and body error entries, derives
+  punctuation-distinct `operationId` values (`-` as `X2D`, `_` as `X5F`), and rejects duplicate
+  resolved `operationId` values with `IllegalArgumentException`.
 - Static file serving rejects every symlink under the resolved base directory with 400, answers lexical escapes with 400, and passes missing files and directories through to the inner handler. Only regular files within `StaticFiles.Config.maxFileSize` (default 64 MiB) are served; larger files answer 413.
 - Static file conditional requests evaluate `If-None-Match` before `If-Modified-Since`, use weak ETag comparison, truncate `Last-Modified` comparisons to seconds, and include `ETag` (when enabled), `Cache-Control`, and `Last-Modified` on 304 responses.
 - `Header[BearerToken]` parse failures omit `actual` (`None`) and keep only the fixed `Bearer <token>` format hint and `Authorization` field, so the client Authorization value and its first 20 characters never appear in error data under either sanitizer mode.

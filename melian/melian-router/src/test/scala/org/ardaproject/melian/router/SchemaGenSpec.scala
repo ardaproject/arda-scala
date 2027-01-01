@@ -2,8 +2,13 @@ package org.ardaproject.melian.router
 
 import munit.FunSuite
 
+import org.ardaproject.eru.Eru
+import org.ardaproject.melian.extraction.FromHeader.{Accept, BearerToken, ContentType}
 import org.ardaproject.melian.schema.*
 import org.ardaproject.melian.schema.{description, discriminator}
+import org.ardaproject.melian.{Header, Ok}
+import org.ardaproject.sarati.ast.json.JsonValue
+import org.ardaproject.sarati.codec.Encoder
 
 enum GenStatus {
   case Active, Inactive
@@ -136,5 +141,27 @@ class SchemaGenSpec extends FunSuite {
         Map.empty
       )
     )
+  }
+
+  test("header parameters use FromHeader names and string schemas") {
+    given Encoder[String, JsonValue] with {
+      def encode(value: String): JsonValue = JsonValue.Str(value)
+    }
+
+    val handler: (Header[BearerToken], Header[ContentType], Header[Accept]) => Eru[Nothing, Ok[String]] =
+      (_: Header[BearerToken], _: Header[ContentType], _: Header[Accept]) => Eru.succeed(Ok("ok"))
+
+    val builder = Router.builder.get("/headers", handler)
+    val params = builder.operationSchemas.head.parameters
+
+    assertEquals(params.map(_.name), Vector("Authorization", "Content-Type", "Accept"))
+    assertEquals(
+      params.map(_.in),
+      Vector(ParameterLocation.Header, ParameterLocation.Header, ParameterLocation.Header)
+    )
+    params.foreach { param =>
+      assertEquals(param.schema, TypeSchema.StringSchema)
+      assert(param.required, s"Header parameter ${param.name} must be required")
+    }
   }
 }
