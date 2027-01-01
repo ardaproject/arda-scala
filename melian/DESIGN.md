@@ -135,7 +135,7 @@ Response types encode HTTP status semantics:
 ```scala
 // 2xx - Success
 type Ok[A]          // 200 - body required
-type Created[A]     // 201 - body + Location header auto-derived from path template + ID
+type Created[A]     // 201 - body + Location from matched path template and parameters, or explicit Uri
 type Accepted[A]    // 202 - body, no Location needed
 type NoContent      // 204 - no body allowed
 
@@ -156,7 +156,7 @@ type Status[Code <: Int & Singleton, A]  // e.g. Status[203, Report]
 
 The compiler maps each response type to its eru-http `StatusCode` and enforces `allowsResponseBody` and `requiredHeaders` constraints. For example:
 
-- `Created[A]` -> status 201 -> `requiredHeaders = Set("Location")` -> Location auto-derived from the path template and resource (see Section 10.1)
+- `Created[A]` -> status 201 -> `requiredHeaders = Set("Location")` -> Location derived from the matched path template and substituted path parameters, or taken unchanged from an explicit `Uri` (see Section 10.1)
 - `NoContent` -> status 204 -> `allowsResponseBody = false` -> parameterized `NoContent[A]` is a compile error
 - `Ok[A]` -> status 200 -> body is encoded via `Encoder[A, JsonValue]` and serialized
 - `EventStream[A]` -> status 200 -> sets `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `Connection: keep-alive`
@@ -636,23 +636,22 @@ Rumil's resilient parser and lossless syntax trees (GreenNode/RedTree) compose n
 
 ### 10.1 Location Header for 201 Created
 
-**Decision: Auto-derive with explicit override.**
+**Decision: Automatic derivation from the matched template, with explicit override.**
 
-The macro knows the path template (e.g., `/workspaces/:workspaceId`) and the response body type. For `Created[Workspace]`, the framework:
+Automatic `Created` Location derivation uses the matched path template and the decoded request path parameter values. Each template parameter is replaced by its request value, percent-encoded as an RFC 3986 path segment; literal template segments are copied unchanged. A template with no path parameters, such as `POST /workspaces`, derives `/workspaces`. No response-body identifier extraction or `HasId` typeclass exists: the macro does not read the `Created[A]` body to build the `Location` header.
 
-1. Extracts the resource identifier from the response body (via a `HasId` typeclass or the first `Path[T]` parameter)
-2. Substitutes it into the path template to produce the Location URI
-3. Passes it to `Response.created(locationUri, body)`
-
-For cases where auto-derivation doesn't apply (the resource URI differs from the creation path), developers provide an explicit Location:
+For a resource URI that differs from the creation path, or when the response should carry scheme, authority, query, or fragment, the handler passes an explicit `Uri`:
 
 ```scala
 def createWorkspace(...): Endpoint[DomainError, Created[Workspace]] = {
   Database.insert(workspaceId, cmd).map { ws =>
-    Created(ws, location = uri"/workspaces/${ws.id}/dashboard")
+    val location = Uri.parse(s"https://example.com/workspaces/${ws.id}/dashboard").unsafeRunSync()
+    Created(ws, location = Some(location))
   }
 }
 ```
+
+An explicit `Created(body, location = Some(uri))` overrides automatic derivation and preserves the supplied `Uri` unchanged, including scheme, authority, path, query, and fragment. `Response.withLocation` writes `uri.value`; `Uri.value` omits default ports 80 for `http` and 443 for `https`.
 
 ### 10.2 Content Negotiation
 
