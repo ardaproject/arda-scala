@@ -1204,25 +1204,23 @@ object RouteMacros {
       case _: org.ardaproject.melian.NoContent.type =>
         Eru.succeed(Response.noContent)
       case created: org.ardaproject.melian.Created[B @unchecked] =>
-        val locationPath = created.location match {
-          case Some(uri) => uri.path
-          case None => deriveLocation(pathTemplate, pathParams)
-        }
         encodeBody(created.body).flatMap { body =>
-          Uri
-            .parse(locationPath)
-            .mapError { err =>
-              HttpError.InvalidUri(err): ErrType
-            }
-            .flatMap { uri =>
-              withContentType(Response(StatusCode.Created, Headers.empty, body), body)
-                .flatMap(_.withLocation(uri))
-                .mapError {
-                  case err: (HeaderName.InvalidHeaderName | HeaderValue.InvalidHeaderValue) =>
-                    HttpError.InvalidResponse(InvalidResponse(err.toString, "Location header")): ErrType
-                  case err: ErrType => err
-                }
-            }
+          val location: Eru[ErrType, Uri] = created.location match {
+            case Some(uri) => Eru.succeed(uri)
+            case None =>
+              Uri.parse(deriveLocation(pathTemplate, pathParams)).mapError { err =>
+                HttpError.InvalidUri(err): ErrType
+              }
+          }
+          location.flatMap { uri =>
+            withContentType(Response(StatusCode.Created, Headers.empty, body), body)
+              .flatMap(_.withLocation(uri))
+              .mapError {
+                case err: (HeaderName.InvalidHeaderName | HeaderValue.InvalidHeaderValue) =>
+                  HttpError.InvalidResponse(InvalidResponse(err.toString, "Location header")): ErrType
+                case err: ErrType => err
+              }
+          }
         }
       case accepted: org.ardaproject.melian.Accepted[B @unchecked] =>
         negotiator match {

@@ -1496,4 +1496,58 @@ class RouterBuilderSpec extends FunSuite {
     check("/items/a+b", "/items/a+b", "a+b")
     check("/items/%3F", "/items/%3F", "?")
   }
+
+  test("M5: explicit Created Location preserves scheme, authority, query, and fragment") {
+    def check(uriString: String): Unit = {
+      val location = Uri.parse(uriString).unsafeRunSync()
+      val handler: () => Eru[Nothing, Created[String]] =
+        () => Eru.succeed(Created("created", Some(location)))
+
+      val router = Router.builder.get("/items", handler).build.getOrElse(fail("build failed"))
+      val response = run(router.toHandler, requestWith(Method.GET, "/items"))
+
+      assertEquals(response.status, StatusCode.Created)
+      assertEquals(header(response, "Location"), Some(uriString))
+      assert(bodyText(response).contains("created"), s"Body: ${bodyText(response)}")
+    }
+
+    check("https://example.com:8443/items/a%20b?x=y#frag")
+    check("https://example.com/items/2")
+    check("/items/1?x=y#frag")
+  }
+
+  test("M5: automatic Created Location encodes every substituted path parameter") {
+    val handler: (Path[String], Path[String]) => Eru[Nothing, Created[String]] =
+      (orgId: Path[String], id: Path[String]) => Eru.succeed(Created(s"$orgId:$id"))
+
+    val router = Router.builder
+      .get("/workspaces/:orgId/items/:id", handler)
+      .build
+      .getOrElse(fail("build failed"))
+    val response = run(router.toHandler, requestWith(Method.GET, "/workspaces/acme%20corp/items/caf%c3%a9"))
+
+    assertEquals(response.status, StatusCode.Created)
+    assertEquals(header(response, "Location"), Some("/workspaces/acme%20corp/items/caf%C3%A9"))
+    assert(bodyText(response).contains("acme corp:café"), s"Body: ${bodyText(response)}")
+  }
+
+  test("M5: automatic Created Location on a collection template has no body-derived id") {
+    val handler: Json[CreateCommand] => Eru[Nothing, Created[String]] =
+      (cmd: Json[CreateCommand]) => Eru.succeed(Created(s"created-${cmd.name}"))
+
+    val router = Router.builder.post("/workspaces", handler).build.getOrElse(fail("build failed"))
+    val response = run(
+      router.toHandler,
+      requestWith(
+        Method.POST,
+        "/workspaces",
+        body = Body.text("""{"name":"ws"}""", MediaType.applicationJson),
+        headerPairs = List("Content-Type" -> "application/json")
+      )
+    )
+
+    assertEquals(response.status, StatusCode.Created)
+    assertEquals(header(response, "Location"), Some("/workspaces"))
+    assert(bodyText(response).contains("created-ws"), s"Body: ${bodyText(response)}")
+  }
 }

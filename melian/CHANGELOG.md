@@ -29,6 +29,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Explicit `Created(body, Some(uri))` responses preserve the supplied URI in the `Location` header,
+  including scheme, authority, path, query, and fragment, instead of keeping only the path.
+  Automatic `Created` Location derivation uses the matched path template with path parameters
+  substituted and percent-encoded as RFC 3986 path segments.
 - Routes that declare `Header[Accept]` treat a missing `Accept` header as `application/json` and
   pass `Accept("application/json")` to the handler, rather than answering 400 with a missing-header
   extraction error.
