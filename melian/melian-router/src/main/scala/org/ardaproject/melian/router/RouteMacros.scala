@@ -798,22 +798,27 @@ object RouteMacros {
       }
       org.ardaproject.rumil.parsers.json.parseJson(text) match {
         case RumilResult.Success(json, _) =>
-          $decoderExpr.decode(json) match {
-            case org.ardaproject.sarati.Result.Success(value, _) =>
-              $validatorExpr.validate(value) match {
-                case org.ardaproject.valar.ValidationResult.Valid(validated) => Right(validated)
-                case org.ardaproject.valar.ValidationResult.Invalid(errors) =>
-                  Left(
-                    "validation failed: " + errors
-                      .map(e => s"${e.fieldPath.mkString(".")}: ${e.message}")
-                      .mkString("; ")
-                  )
-              }
-            case org.ardaproject.sarati.Result.Partial(_, errors, _) =>
-              Left("decode failed: " + errors.map(_.toString).mkString("; "))
-            case org.ardaproject.sarati.Result.Failure(errors, _) =>
-              Left("decode failed: " + errors.map(_.toString).mkString("; "))
-          }
+          if org.ardaproject.melian.router.DepthGuard.exceedsJson(json) then
+            Left(
+              s"decode failed: JSON nesting depth exceeds limit of ${org.ardaproject.melian.router.DepthGuard.MaxDepth}"
+            )
+          else
+            $decoderExpr.decode(json) match {
+              case org.ardaproject.sarati.Result.Success(value, _) =>
+                $validatorExpr.validate(value) match {
+                  case org.ardaproject.valar.ValidationResult.Valid(validated) => Right(validated)
+                  case org.ardaproject.valar.ValidationResult.Invalid(errors) =>
+                    Left(
+                      "validation failed: " + errors
+                        .map(e => s"${e.fieldPath.mkString(".")}: ${e.message}")
+                        .mkString("; ")
+                    )
+                }
+              case org.ardaproject.sarati.Result.Partial(_, errors, _) =>
+                Left("decode failed: " + errors.map(_.toString).mkString("; "))
+              case org.ardaproject.sarati.Result.Failure(errors, _) =>
+                Left("decode failed: " + errors.map(_.toString).mkString("; "))
+            }
         case RumilResult.Partial(_, errors, _) =>
           Left("parse failed: " + errors.map(_.toString).mkString("; "))
         case RumilResult.Failure(errors, _) =>

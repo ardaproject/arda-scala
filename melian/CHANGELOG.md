@@ -36,6 +36,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- JSON, XML, and YAML request bodies and WebSocket inbound messages enforce one shared 64-level
+  nesting limit iteratively over the parsed ASTs. Deeper inputs return typed decode failures (HTTP
+  400 `application/problem+json`; WebSocket rejection closing with 1003) and never a
+  `StackOverflowError`.
 - OpenAPI 3.1 generation documents `Header[A]` parameters with the HTTP header name from
   `FromHeader` and a string schema instead of the Scala type name and object schema, emits `QUERY`
   operations under the `x-query` path-item extension field, converts only `:name` path segments to
