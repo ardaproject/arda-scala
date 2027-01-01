@@ -148,12 +148,19 @@ sbt -batch melianTestAll
 
 ### Documentation coverage
 
-`melianDocCoverage` enforces the pana-style scaladoc ratchet: every public member of
-`src/main/scala` (defs, vals, types, classes/objects/enums, enum cases, extension methods) needs
-a non-empty `/** */` doc. Overrides, givens, exports, private/protected members, and test
-sources are exempt. Coverage may only improve: the checked-in `doc-coverage.json` records the
-per-file baseline, and the gate fails when a file's undocumented count grows (a new member
-without a doc, or a doc removed). Documenting members never fails.
+`melianDocCoverage` runs a pana-style scaladoc ratchet over `src/main/scala` in the five library
+modules (`melian-core`, `melian-router`, `melian-openapi`, `melian-server`, `melian-test`). It
+counts public classes, objects, traits, enums, enum cases, defs, vars, vals, types, and
+extension methods. Overrides, givens, exports, private and protected members, and test sources
+are exempt. A counted member is documented when a non-empty `/** */` scaladoc is attached to it.
+
+The checked-in `doc-coverage.json` records a per-file baseline, so existing baseline gaps are
+tolerated and the gate does not require every public member to be documented immediately. The
+gate fails when a file's undocumented count grows: a new undocumented member or a removed doc
+raises the count above the baseline. A file absent from the snapshot has an implicit baseline
+of zero undocumented members, so any undocumented member in a new file fails the check.
+Documenting members never fails, and `melianDocCoverageSnapshot` regenerates the baseline after
+intentional doc work.
 
 ```bash
 sbt -batch melianDocCoverage            # ratchet check

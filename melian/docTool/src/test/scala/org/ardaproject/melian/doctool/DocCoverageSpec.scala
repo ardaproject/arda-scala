@@ -4,6 +4,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
 import java.nio.file.{Files, Path}
+import java.util.Locale
 
 /** The coverage gate's contract: what counts as a member, what attaches a doc, and what the ratchet
   * lets through.
@@ -175,6 +176,26 @@ class DocCoverageSpec extends AnyFlatSpec with Matchers {
     report.total shouldBe 2
   }
 
+  "the summary" should "use a dot decimal separator under comma-decimal default locales" in {
+    val current = Map("f.scala" -> FileReport(1, 3))
+    val baseline = Map("f.scala" -> FileReport(1, 3))
+    val previous = Locale.getDefault
+    try {
+      Seq("tr-TR", "de-DE").foreach { tag =>
+        Locale.setDefault(Locale.forLanguageTag(tag))
+        val result = DocCoverage.check(current, baseline)
+        result.summary shouldBe "doc coverage: 1/3 documented (33.3%)"
+        result.summary should not include ","
+      }
+      Locale.setDefault(Locale.ENGLISH)
+      DocCoverage.check(current, baseline).summary shouldBe "doc coverage: 1/3 documented (33.3%)"
+      Locale.setDefault(previous)
+      DocCoverage.check(current, baseline).summary shouldBe "doc coverage: 1/3 documented (33.3%)"
+    } finally {
+      Locale.setDefault(previous)
+    }
+  }
+
   "the ratchet" should "reject new undocumented members" in {
     val baseline = Map("f.scala" -> FileReport(2, 2))
     val current = Map("f.scala" -> FileReport(2, 3))
@@ -204,6 +225,17 @@ class DocCoverageSpec extends AnyFlatSpec with Matchers {
     result.ok shouldBe false
   }
 
+  it should "ignore stale baseline entries for removed files" in {
+    val baseline = Map(
+      "stale.scala" -> FileReport(0, 0),
+      "kept.scala" -> FileReport(2, 3)
+    )
+    val current = Map("kept.scala" -> FileReport(2, 3))
+    DocCoverage.check(current, baseline).ok shouldBe true
+    DocCoverage.check(current + ("new.scala" -> FileReport(0, 1)), baseline).ok shouldBe false
+    DocCoverage.check(current.updated("kept.scala", FileReport(1, 3)), baseline).ok shouldBe false
+  }
+
   "the snapshot" should "round-trip" in {
     val reports = Map(
       "a.scala" -> FileReport(3, 5),
@@ -212,5 +244,23 @@ class DocCoverageSpec extends AnyFlatSpec with Matchers {
     val path = Files.createTempFile("snapshot", ".json")
     DocCoverage.writeSnapshot(path, reports)
     DocCoverage.readSnapshot(path) shouldBe reports
+  }
+
+  "analyze" should "walk nested directories and ignore non-Scala files" in {
+    val root = Files.createTempDirectory(tempDir, "walk")
+    val nested = Files.createDirectories(root.resolve("a/b"))
+    val source = nested.resolve("Nested.scala")
+    Files.writeString(source, "def undocumentedMember: Int = 1\n")
+    val ignored = nested.resolve("notes.txt")
+    Files.writeString(ignored, "not scala\n")
+
+    DocCoverage.analyze(root, Seq(root)) match {
+      case Right(analysis) =>
+        val key = root.relativize(source).toString
+        analysis.reports shouldBe Map(key -> FileReport(0, 1))
+        analysis.violations.keySet shouldBe Set(key)
+        analysis.reports.contains(root.relativize(ignored).toString) shouldBe false
+      case Left(message) => fail(message)
+    }
   }
 }
