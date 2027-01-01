@@ -18,12 +18,22 @@ object ComponentRegistry {
   def from(operations: Vector[OperationSchema]): ComponentRegistry = {
     val collected = scala.collection.mutable.Map[String, TypeSchema]()
 
+    def register(name: String, schema: TypeSchema): Unit =
+      collected.get(name) match {
+        case Some(existing) =>
+          require(
+            existing == schema,
+            s"Component name '$name' collides with a different schema; same-named schemas must be uniquely named"
+          )
+        case None => collected.put(name, schema): Unit
+      }
+
     def collect(schema: TypeSchema): Unit = schema match {
       case obj: TypeSchema.ObjectSchema =>
-        collected.put(obj.name, obj)
+        register(obj.name, obj)
         obj.fields.foreach(f => collect(f.schema))
       case oneOf: TypeSchema.OneOfSchema =>
-        if oneOf.name.nonEmpty then collected.put(oneOf.name, oneOf): Unit
+        if oneOf.name.nonEmpty then register(oneOf.name, oneOf)
         oneOf.variants.foreach(collect)
       case TypeSchema.ArraySchema(items) => collect(items)
       case TypeSchema.OptionalSchema(inner) => collect(inner)
@@ -34,6 +44,7 @@ object ComponentRegistry {
       op.parameters.foreach(p => collect(p.schema))
       op.requestBody.foreach(collect)
       op.responseBody.foreach(collect)
+      op.responseHeaders.foreach(h => collect(h.schema))
     }
 
     ComponentRegistry(collected.toMap)

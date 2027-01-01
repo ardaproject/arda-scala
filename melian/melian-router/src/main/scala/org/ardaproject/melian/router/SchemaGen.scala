@@ -34,12 +34,25 @@ object SchemaGen {
 
         fullName match {
           case "scala.Predef$.String" | "java.lang.String" => '{ TypeSchema.StringSchema }
-          case "scala.Int" => '{ TypeSchema.IntSchema }
+          case "scala.Int" | "scala.Byte" | "scala.Short" => '{ TypeSchema.IntSchema }
           case "scala.Long" => '{ TypeSchema.LongSchema }
-          case "scala.Double" => '{ TypeSchema.DoubleSchema }
+          case "scala.Double" | "scala.Float" => '{ TypeSchema.DoubleSchema }
           case "scala.Boolean" => '{ TypeSchema.BooleanSchema }
+          case "scala.Char" => '{ TypeSchema.StringSchema }
           case "java.util.UUID" => '{ TypeSchema.UuidSchema }
           case "scala.Unit" | "scala.Nothing" => '{ TypeSchema.UnitSchema }
+          case "scala.math.BigDecimal" | "java.math.BigDecimal" | "scala.math.BigInt" | "java.math.BigInteger" =>
+            '{ TypeSchema.DoubleSchema }
+          case "java.time.Instant" | "java.time.LocalDate" | "java.time.LocalDateTime" | "java.time.OffsetDateTime" |
+              "java.time.ZonedDateTime" =>
+            '{ TypeSchema.StringSchema }
+          case "scala.collection.immutable.Map" | "scala.collection.Map" | "scala.collection.mutable.Map" |
+              "java.util.Map" =>
+            '{ TypeSchema.UnitSchema }
+          case name if name == "org.ardaproject.eru.http.Body" || name.startsWith("org.ardaproject.eru.http.Body.") =>
+            // M17 placeholder: M23's first-class streaming response/trailer wrapper and streaming
+            // request-body marker will replace this placeholder with typed schemas when M23 lands.
+            '{ TypeSchema.UnitSchema }
           case _ if visited.contains(fullName) =>
             val name = Expr(other.typeSymbol.name)
             '{ TypeSchema.Ref($name) }
@@ -53,6 +66,14 @@ object SchemaGen {
                   if base.typeSymbol.fullName == "scala.collection.immutable.List"
                     || base.typeSymbol.fullName == "scala.collection.immutable.Vector"
                     || base.typeSymbol.fullName == "scala.collection.immutable.Seq" =>
+                val itemSchema = schemaFor(inner, visited)
+                '{ TypeSchema.ArraySchema($itemSchema) }
+
+              case AppliedType(base, List(inner))
+                  if base.typeSymbol.fullName == "scala.collection.immutable.Set"
+                    || base.typeSymbol.fullName == "scala.collection.Set"
+                    || base.typeSymbol.fullName == "scala.collection.mutable.Set"
+                    || base.typeSymbol.fullName == "scala.Array" =>
                 val itemSchema = schemaFor(inner, visited)
                 '{ TypeSchema.ArraySchema($itemSchema) }
 
@@ -75,8 +96,7 @@ object SchemaGen {
                 emitAdtOneOf(other, visited)
 
               case _ =>
-                val name = Expr(other.typeSymbol.name)
-                '{ TypeSchema.Ref($name) }
+                '{ TypeSchema.UnitSchema }
             }
         }
     }

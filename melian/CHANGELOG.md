@@ -44,6 +44,12 @@ All notable changes to this project are documented here. The format follows [Kee
   `FieldError` components to the unified extraction and body error entries, derives
   punctuation-distinct `operationId` values (`-` as `X2D`, `_` as `X5F`), and rejects duplicate
   resolved `operationId` values with `IllegalArgumentException`.
+- OpenAPI schema generation maps unsupported and builtin types (`Instant`, `BigDecimal`, `Map`,
+  `Set`, `Byte`, `Float`, and others) to concrete or inline open schemas with no dangling `$ref`s,
+  renders `Body` and `Ok[Body]` as an inline open schema until M23 adds typed request-streaming
+  and response-streaming wrapper schemas, rejects duplicate component names with different shapes
+  and user components named `FieldError` or `ProblemDetails` with `IllegalArgumentException`, and
+  renders nested component fields as `$ref`s against the assembled component registry.
 - Static file serving rejects every symlink under the resolved base directory with 400, answers lexical escapes with 400, and passes missing files and directories through to the inner handler. Only regular files within `StaticFiles.Config.maxFileSize` (default 64 MiB) are served; larger files answer 413.
 - Static file conditional requests evaluate `If-None-Match` before `If-Modified-Since`, use weak ETag comparison, truncate `Last-Modified` comparisons to seconds, and include `ETag` (when enabled), `Cache-Control`, and `Last-Modified` on 304 responses.
 - `Header[BearerToken]` parse failures omit `actual` (`None`) and keep only the fixed `Bearer <token>` format hint and `Authorization` field, so the client Authorization value and its first 20 characters never appear in error data under either sanitizer mode.
