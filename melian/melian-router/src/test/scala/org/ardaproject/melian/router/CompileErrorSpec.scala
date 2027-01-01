@@ -42,6 +42,99 @@ class CompileErrorSpec extends FunSuite {
     assert(errors.contains("requires a request body"), s"Should mention body required: $errors")
   }
 
+  test("HEAD with Json body does not compile") {
+    val errors = compileErrors("""
+      import org.ardaproject.eru.Eru
+      import org.ardaproject.eru.http.*
+      import org.ardaproject.melian.*
+      import org.ardaproject.valar.Validator
+      import org.ardaproject.sarati.ast.json.JsonValue
+      import org.ardaproject.sarati.codec.{Decoder, Encoder}
+
+      case class Payload(x: Int)
+      given Decoder[JsonValue, Payload] = ???
+      given Encoder[String, JsonValue] = ???
+      given Validator[Payload] = ???
+      import SaratiBridge.given
+
+      Router.builder.head("/items", (p: Json[Payload]) => Eru.succeed(Ok("ok")))
+    """)
+    assert(errors.contains("HEAD"), s"Should mention HEAD: $errors")
+    assert(errors.contains("does not allow a request body"), s"Should mention body constraint: $errors")
+  }
+
+  test("DELETE with Json body does not compile") {
+    val errors = compileErrors("""
+      import org.ardaproject.eru.Eru
+      import org.ardaproject.eru.http.*
+      import org.ardaproject.melian.*
+      import org.ardaproject.valar.Validator
+      import org.ardaproject.sarati.ast.json.JsonValue
+      import org.ardaproject.sarati.codec.{Decoder, Encoder}
+
+      case class Payload(x: Int)
+      given Decoder[JsonValue, Payload] = ???
+      given Encoder[String, JsonValue] = ???
+      given Validator[Payload] = ???
+      import SaratiBridge.given
+
+      Router.builder.delete("/items", (p: Json[Payload]) => Eru.succeed(Ok("ok")))
+    """)
+    assert(errors.contains("DELETE"), s"Should mention DELETE: $errors")
+    assert(errors.contains("does not allow a request body"), s"Should mention body constraint: $errors")
+  }
+
+  test("PUT without body does not compile") {
+    val errors = compileErrors("""
+      import org.ardaproject.eru.Eru
+      import org.ardaproject.eru.http.*
+      import org.ardaproject.melian.*
+      import org.ardaproject.sarati.ast.json.JsonValue
+      import org.ardaproject.sarati.codec.Encoder
+
+      given Encoder[String, JsonValue] = ???
+      import SaratiBridge.given
+
+      Router.builder.put("/items", () => Eru.succeed(Ok("ok")))
+    """)
+    assert(errors.contains("PUT"), s"Should mention PUT: $errors")
+    assert(errors.contains("requires a request body"), s"Should mention body required: $errors")
+  }
+
+  test("PATCH without body does not compile") {
+    val errors = compileErrors("""
+      import org.ardaproject.eru.Eru
+      import org.ardaproject.eru.http.*
+      import org.ardaproject.melian.*
+      import org.ardaproject.sarati.ast.json.JsonValue
+      import org.ardaproject.sarati.codec.Encoder
+
+      given Encoder[String, JsonValue] = ???
+      import SaratiBridge.given
+
+      Router.builder.patch("/items", () => Eru.succeed(Ok("ok")))
+    """)
+    assert(errors.contains("PATCH"), s"Should mention PATCH: $errors")
+    assert(errors.contains("requires a request body"), s"Should mention body required: $errors")
+  }
+
+  test("QUERY without body does not compile") {
+    val errors = compileErrors("""
+      import org.ardaproject.eru.Eru
+      import org.ardaproject.eru.http.*
+      import org.ardaproject.melian.*
+      import org.ardaproject.sarati.ast.json.JsonValue
+      import org.ardaproject.sarati.codec.Encoder
+
+      given Encoder[String, JsonValue] = ???
+      import SaratiBridge.given
+
+      Router.builder.query("/items", () => Eru.succeed(Ok("ok")))
+    """)
+    assert(errors.contains("QUERY"), s"Should mention QUERY: $errors")
+    assert(errors.contains("requires a request body"), s"Should mention body required: $errors")
+  }
+
   test("mismatched path param count does not compile") {
     val errors = compileErrors("""
       import org.ardaproject.eru.Eru

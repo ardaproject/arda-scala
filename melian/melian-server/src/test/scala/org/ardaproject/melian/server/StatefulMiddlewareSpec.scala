@@ -5,7 +5,7 @@ import munit.FunSuite
 import java.io.{ByteArrayOutputStream, EOFException, InputStream}
 import java.net.Socket
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 import scala.util.Try
@@ -56,6 +56,12 @@ class StatefulMiddlewareSpec extends FunSuite {
 
   private val okHandler: Request[Body] => Eru[HttpError, Response[Body]] = { _ =>
     Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.text("ok")))
+  }
+
+  private val drainBaseHandler: Request[Body] => Eru[HttpError, Response[Body]] = { request =>
+    Eru.succeed(
+      Response(StatusCode.Ok, Headers.empty, Body.text(s"base:${request.method.value}:${request.uri.path}"))
+    )
   }
 
   // --- CSRF ---
@@ -214,16 +220,24 @@ class StatefulMiddlewareSpec extends FunSuite {
   }
 
   test("RateLimit: the window resets after it elapses") {
-    val store = new RateLimit.InMemoryRateLimitStore
+    // M21: melian-audit-findings-v2-2026-12-30.md; deterministic injected clock replaces
+    // the timing-sensitive sleep-based version.
+    val now = new AtomicLong(0L)
+    val store = new RateLimit.InMemoryRateLimitStore(nanoTime = () => now.get())
     val handler = RateLimit.middleware(
       RateLimit.Config(limit = 1, window = 50.millis, store = store, keyExtractor = (r: Request[Body]) => r.uri.path)
     )(okHandler)
 
     assertEquals(run(handler, get("/w")).status, StatusCode.Ok)
-    assertEquals(run(handler, get("/w")).status.value, 429)
+    val limited = run(handler, get("/w"))
+    assertEquals(limited.status.value, 429)
+    assert(
+      header(limited, "Retry-After").exists(_.forall(_.isDigit)),
+      s"Retry-After must be delta-seconds: ${header(limited, "Retry-After")}"
+    )
 
-    // Sleep past the 50ms window; the next request starts a new one.
-    Thread.sleep(80)
+    // Advance past the 50ms window; the next request starts a new one.
+    now.set(51.millis.toNanos)
     assertEquals(run(handler, get("/w")).status, StatusCode.Ok)
   }
 
@@ -232,8 +246,11 @@ class StatefulMiddlewareSpec extends FunSuite {
   test("RunningServer.stop flips the drain state and stops the server") {
     given org.ardaproject.eru.EruRuntime = org.ardaproject.eru.EruRuntime.shared
 
-    val router =
-      org.ardaproject.melian.router.Router.builder.get("/", okHandlerMelian).build.getOrElse(fail("build failed"))
+    val router = org.ardaproject.melian.router.Router.builder
+      .get("/", okHandlerMelian)
+      .get("/health", okHandlerMelian)
+      .build
+      .getOrElse(fail("build failed"))
     val config = HttpServerConfig.localhost.withPort(0)
     val running = MelianServer.start(config, router, ShutdownConfig(gracePeriod = 1.second)).unsafeRunSync()
 
@@ -241,33 +258,76 @@ class StatefulMiddlewareSpec extends FunSuite {
     assert(!running.isDraining, "A fresh server must not be draining")
     assert(running.address.port > 0, s"An ephemeral port must resolve to the bound port: ${running.address}")
 
-    running.stop.unsafeRunSync()
+    try {
+      val health = sendAndRead(running.address, "GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+      assertEquals(health.status, 200)
+      assertEquals(health.body, "ok")
+    } finally running.stop.unsafeRunSync()
 
     assert(!running.isRunning, "The server must be stopped after stop")
     assert(running.isDraining, "Draining must be flagged once stop has begun")
   }
 
-  test("drain-aware health answers 503 on the health path while draining") {
-    // Exercises the drain health wrapper directly (no socket): the same logic MelianServer.start
-    // installs in front of the router.
-    val draining = new java.util.concurrent.atomic.AtomicBoolean(true)
-    val inner: Request[Body] => Eru[HttpError, Response[Body]] = { _ =>
-      Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.text("app")))
-    }
-    val handler: Request[Body] => Eru[HttpError, Response[Body]] = { (request: Request[Body]) =>
-      if draining.get() && request.method.value == "GET" && request.uri.path == "/health" then
-        Eru.succeed(MelianServer.drainHealthResponse())
-      else inner(request)
-    }
+  test("drainAwareHandler passes health and non-health requests through while healthy") {
+    // M21: melian-audit-findings-v2-2026-12-30.md; exercise the production wrapper directly.
+    val handler = MelianServer.drainAwareHandler(drainBaseHandler, new AtomicBoolean(false), ShutdownConfig())
+
+    val health = run(handler, get("/health"))
+    assertEquals(health.status, StatusCode.Ok)
+    assertEquals(bodyText(health), "base:GET:/health")
+
+    val app = run(handler, get("/app"))
+    assertEquals(app.status, StatusCode.Ok)
+    assertEquals(bodyText(app), "base:GET:/app")
+  }
+
+  test("drainAwareHandler answers 503 on GET health only while draining") {
+    // M21: melian-audit-findings-v2-2026-12-30.md; exercise the production wrapper directly.
+    val draining = new AtomicBoolean(true)
+    val handler = MelianServer.drainAwareHandler(drainBaseHandler, draining, ShutdownConfig())
 
     val health = run(handler, get("/health"))
     assertEquals(health.status, StatusCode.ServiceUnavailable)
     assertEquals(header(health, "Content-Type"), Some("text/plain; charset=utf-8"))
     assertEquals(bodyText(health), "draining")
 
-    draining.set(false)
-    assertEquals(run(handler, get("/health")).status, StatusCode.Ok)
-    assertEquals(run(handler, get("/app")).status, StatusCode.Ok)
+    val app = run(handler, get("/app"))
+    assertEquals(app.status, StatusCode.Ok)
+    assertEquals(bodyText(app), "base:GET:/app")
+
+    val postHealth = run(handler, post("/health", "data"))
+    assertEquals(postHealth.status, StatusCode.Ok)
+    assertEquals(bodyText(postHealth), "base:POST:/health")
+  }
+
+  test("drainAwareHandler leaves health to the application when healthDuringDrain is true") {
+    // M21: melian-audit-findings-v2-2026-12-30.md; exercise the production wrapper directly.
+    val handler = MelianServer.drainAwareHandler(
+      drainBaseHandler,
+      new AtomicBoolean(true),
+      ShutdownConfig(healthDuringDrain = true)
+    )
+
+    val health = run(handler, get("/health"))
+    assertEquals(health.status, StatusCode.Ok)
+    assertEquals(bodyText(health), "base:GET:/health")
+  }
+
+  test("drainAwareHandler respects a custom healthPath") {
+    // M21: melian-audit-findings-v2-2026-12-30.md; exercise the production wrapper directly.
+    val handler = MelianServer.drainAwareHandler(
+      drainBaseHandler,
+      new AtomicBoolean(true),
+      ShutdownConfig(healthPath = "/readyz")
+    )
+
+    val readyz = run(handler, get("/readyz"))
+    assertEquals(readyz.status, StatusCode.ServiceUnavailable)
+    assertEquals(bodyText(readyz), "draining")
+
+    val health = run(handler, get("/health"))
+    assertEquals(health.status, StatusCode.Ok)
+    assertEquals(bodyText(health), "base:GET:/health")
   }
 
   private def okHandlerMelian: () => Eru[Nothing, org.ardaproject.melian.Ok[String]] =
