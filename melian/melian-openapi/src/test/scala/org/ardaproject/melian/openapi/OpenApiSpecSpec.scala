@@ -10,6 +10,71 @@ class OpenApiSpecSpec extends FunSuite {
 
   private def json(spec: JsonValue): String = formatJson(spec, compactFormat)
 
+  private def field(value: JsonValue, key: String): JsonValue = value match {
+    case JsonValue.Object(fields) => fields.getOrElse(key, fail(s"Missing key '$key' in $value"))
+    case other => fail(s"Expected object, got: $other")
+  }
+
+  private def stringField(value: JsonValue, key: String): String = field(value, key) match {
+    case JsonValue.Str(s) => s
+    case other => fail(s"Expected string at '$key', got: $other")
+  }
+
+  private def arrayField(value: JsonValue, key: String): List[JsonValue] = field(value, key) match {
+    case JsonValue.Array(items) => items
+    case other => fail(s"Expected array at '$key', got: $other")
+  }
+
+  private def keys(value: JsonValue): Set[String] = value match {
+    case JsonValue.Object(fields) => fields.keySet
+    case other => fail(s"Expected object, got: $other")
+  }
+
+  private def stringValues(value: JsonValue): List[String] = value match {
+    case JsonValue.Array(items) =>
+      items.map {
+        case JsonValue.Str(s) => s
+        case other => fail(s"Expected string item, got: $other")
+      }
+    case other => fail(s"Expected array, got: $other")
+  }
+
+  private def stringListField(value: JsonValue, key: String): List[String] =
+    stringValues(field(value, key))
+
+  private def operationAt(spec: JsonValue, path: String, methodField: String): JsonValue =
+    field(field(field(spec, "paths"), path), methodField)
+
+  private def responsesOf(spec: JsonValue, path: String, methodField: String): JsonValue =
+    field(operationAt(spec, path, methodField), "responses")
+
+  private def problemRef(response: JsonValue): String =
+    stringField(
+      field(field(field(response, "content"), "application/problem+json"), "schema"),
+      "$ref"
+    )
+
+  private def simpleOperation(
+    path: String,
+    method: String = "GET",
+    requestBody: Option[TypeSchema] = None,
+    responseMediaTypes: Vector[String] = Vector.empty,
+    isWebSocket: Boolean = false,
+    operationId: Option[String] = None
+  ): OperationSchema =
+    OperationSchema(
+      pathTemplate = path,
+      method = method,
+      parameters = Vector.empty,
+      requestBody = requestBody,
+      responseStatus = if isWebSocket then 101 else 200,
+      responseBody = None,
+      isEventStream = false,
+      isWebSocket = isWebSocket,
+      operationId = operationId,
+      responseMediaTypes = responseMediaTypes
+    )
+
   private val getRoute = OperationSchema(
     pathTemplate = "/users/:id",
     method = "GET",
@@ -345,23 +410,54 @@ class OpenApiSpecSpec extends FunSuite {
   }
 
   test("ProblemDetails errors reference the FieldError component") {
+    // M16 decision (melian-closeout-decisions-2026-12-30.md, Confirmed items, M16) and audit v2
+    // (melian-audit-findings-v2-2026-12-30.md, M16) align the components with M24's unified
+    // extraction/body entries. The old path/detail/code FieldError shape and the status/instance
+    // ProblemDetails properties are replaced.
     val spec = OpenApiSpec.generate(info, Vector(getRoute))
-    val output = json(spec)
+    val schemas = field(field(spec, "components"), "schemas")
 
-    assert(output.contains("\"FieldError\":{"), s"Missing FieldError component: $output")
-    assert(
-      output.contains(
-        "\"errors\":{\"type\":\"array\",\"items\":{\"$ref\":\"#/components/schemas/FieldError\"}}"
-      ),
-      s"errors items must be a FieldError ref: $output"
+    val problem = field(schemas, "ProblemDetails")
+    val problemProps = field(problem, "properties")
+    assertEquals(keys(problemProps), Set("type", "title", "detail", "errors"))
+    assertEquals(stringListField(problem, "required"), List("type", "title", "detail"))
+    assertEquals(stringField(field(problemProps, "type"), "format"), "uri-reference")
+    val errorsProp = field(problemProps, "errors")
+    assertEquals(stringField(errorsProp, "type"), "array")
+    assertEquals(
+      stringField(field(errorsProp, "items"), "$ref"),
+      "#/components/schemas/FieldError"
     )
-    // Field-level error contract: path and detail required, code optional.
-    assert(
-      output.contains(
-        "\"FieldError\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"detail\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"}},\"required\":[\"path\",\"detail\"]}"
-      ),
-      s"FieldError shape mismatch: $output"
+
+    val fieldError = field(schemas, "FieldError")
+    val branches = arrayField(fieldError, "oneOf")
+    assertEquals(branches.size, 2)
+
+    val extraction = branches.head
+    val extractionProps = field(extraction, "properties")
+    assertEquals(keys(extractionProps), Set("in", "field", "detail", "expected", "actual"))
+    val extractionIn = field(extractionProps, "in")
+    assertEquals(stringField(extractionIn, "type"), "string")
+    assertEquals(stringListField(extractionIn, "enum"), List("path", "query", "header"))
+    List("field", "detail", "expected", "actual").foreach { key =>
+      assertEquals(stringField(field(extractionProps, key), "type"), "string")
+    }
+    assertEquals(stringListField(extraction, "required"), List("in", "field", "detail"))
+
+    val body = branches(1)
+    val bodyProps = field(body, "properties")
+    assertEquals(keys(bodyProps), Set("in", "stage", "path", "detail", "code"))
+    val bodyIn = field(bodyProps, "in")
+    assertEquals(stringField(bodyIn, "type"), "string")
+    assertEquals(stringField(bodyIn, "const"), "body")
+    assertEquals(
+      stringListField(field(bodyProps, "stage"), "enum"),
+      List("parse", "decode", "validation", "body_missing", "unsupported_media_type", "not_acceptable")
     )
+    List("path", "detail", "code").foreach { key =>
+      assertEquals(stringField(field(bodyProps, key), "type"), "string")
+    }
+    assertEquals(stringListField(body, "required"), List("in", "stage", "detail"))
   }
 
   test("request body renders multiple media types for Coded bodies") {
@@ -745,5 +841,110 @@ class OpenApiSpecSpec extends FunSuite {
     val output = json(spec)
     assert(output.contains("\"401\""), s"Missing 401: $output")
     assert(output.contains("\"WWW-Authenticate\""), s"Missing WWW-Authenticate: $output")
+  }
+
+  test("path conversion preserves literal colons and converts parameter segments") {
+    val spec = OpenApiSpec.generate(
+      info,
+      Vector(
+        simpleOperation("/time/12:30"),
+        simpleOperation("/users/:id"),
+        simpleOperation("/clock/:zone/at/12:30")
+      )
+    )
+    assertEquals(
+      keys(field(spec, "paths")),
+      Set("/time/12:30", "/users/{id}", "/clock/{zone}/at/12:30")
+    )
+  }
+
+  test("QUERY operations use the x-query path-item extension field") {
+    val spec = OpenApiSpec.generate(info, Vector(simpleOperation("/search/:term", method = "QUERY")))
+    val pathItem = field(field(spec, "paths"), "/search/{term}")
+    assertEquals(keys(pathItem), Set("x-query"))
+    val op = field(pathItem, "x-query")
+    assertEquals(stringField(op, "operationId"), "querySearchByTerm")
+  }
+
+  test("plain GET documents only the base standard error responses") {
+    val responses = responsesOf(OpenApiSpec.generate(info, Vector(getRoute)), "/users/{id}", "get")
+    assertEquals(keys(responses), Set("200", "400", "404", "405", "422", "500"))
+  }
+
+  test("body routes document 415 with ProblemDetails") {
+    val responses = responsesOf(OpenApiSpec.generate(info, Vector(postRoute)), "/users", "post")
+    val responseKeys = keys(responses)
+    assert(responseKeys.contains("415"), s"Missing 415: $responses")
+    assert(!responseKeys.contains("406") && !responseKeys.contains("426"), s"Unexpected 406/426: $responses")
+    val response = field(responses, "415")
+    assertEquals(stringField(response, "description"), "Unsupported Media Type")
+    assertEquals(problemRef(response), "#/components/schemas/ProblemDetails")
+  }
+
+  test("negotiating routes document 406 with ProblemDetails") {
+    val negotiating = getRoute.copy(responseMediaTypes = Vector("application/json", "application/xml"))
+    val responses = responsesOf(OpenApiSpec.generate(info, Vector(negotiating)), "/users/{id}", "get")
+    val responseKeys = keys(responses)
+    assert(responseKeys.contains("406"), s"Missing 406: $responses")
+    assert(!responseKeys.contains("415") && !responseKeys.contains("426"), s"Unexpected 415/426: $responses")
+    val response = field(responses, "406")
+    assertEquals(stringField(response, "description"), "Not Acceptable")
+    assertEquals(problemRef(response), "#/components/schemas/ProblemDetails")
+  }
+
+  test("WebSocket routes document 426 with Upgrade header and text body") {
+    val wsOp = simpleOperation("/ws/:id", isWebSocket = true)
+    val responses = responsesOf(OpenApiSpec.generate(info, Vector(wsOp)), "/ws/{id}", "get")
+    val responseKeys = keys(responses)
+    assert(responseKeys.contains("426"), s"Missing 426: $responses")
+    assert(!responseKeys.contains("406") && !responseKeys.contains("415"), s"Unexpected 406/415: $responses")
+    val response = field(responses, "426")
+    assertEquals(stringField(response, "description"), "Upgrade Required")
+    val upgrade = field(field(response, "headers"), "Upgrade")
+    assertEquals(field(upgrade, "required"), JsonValue.Bool(true))
+    assertEquals(stringField(field(upgrade, "schema"), "type"), "string")
+    val textSchema = field(field(field(response, "content"), "text/plain"), "schema")
+    assertEquals(stringField(textSchema, "type"), "string")
+  }
+
+  test("derived operationIds encode punctuation distinctly") {
+    val spec = OpenApiSpec.generate(
+      info,
+      Vector(
+        simpleOperation("/a-b"),
+        simpleOperation("/ab"),
+        simpleOperation("/p/:a-b"),
+        simpleOperation("/q/:a_b")
+      )
+    )
+    assertEquals(stringField(operationAt(spec, "/a-b", "get"), "operationId"), "getAX2DB")
+    assertEquals(stringField(operationAt(spec, "/ab", "get"), "operationId"), "getAb")
+    assertEquals(stringField(operationAt(spec, "/p/{a-b}", "get"), "operationId"), "getPByAX2DB")
+    assertEquals(stringField(operationAt(spec, "/q/{a_b}", "get"), "operationId"), "getQByAX5FB")
+  }
+
+  test("duplicate resolved operationIds are rejected") {
+    val first = simpleOperation("/x", method = "GET", operationId = Some("dupOp"))
+    val second = simpleOperation("/y", method = "POST", operationId = Some("dupOp"))
+    val explicit = intercept[IllegalArgumentException] {
+      OpenApiSpec.generate(info, Vector(first, second))
+    }
+    assert(explicit.getMessage.contains("dupOp"), s"Message must name duplicate ID: ${explicit.getMessage}")
+    assert(explicit.getMessage.contains("GET /x"), s"Message must name first operation: ${explicit.getMessage}")
+    assert(explicit.getMessage.contains("POST /y"), s"Message must name second operation: ${explicit.getMessage}")
+
+    val explicitVsDerived = simpleOperation("/foo", method = "GET", operationId = Some("getUsersById"))
+    val collision = intercept[IllegalArgumentException] {
+      OpenApiSpec.generate(info, Vector(explicitVsDerived, getRoute))
+    }
+    assert(
+      collision.getMessage.contains("getUsersById"),
+      s"Message must name duplicate ID: ${collision.getMessage}"
+    )
+    assert(collision.getMessage.contains("GET /foo"), s"Message must name explicit operation: ${collision.getMessage}")
+    assert(
+      collision.getMessage.contains("GET /users/:id"),
+      s"Message must name derived operation: ${collision.getMessage}"
+    )
   }
 }

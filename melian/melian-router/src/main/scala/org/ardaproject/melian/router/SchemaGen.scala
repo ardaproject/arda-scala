@@ -247,9 +247,8 @@ object SchemaGen {
             Some('{ ParameterSchema($name, ParameterLocation.Query, $schema, $requiredExpr) })
 
           case HandlerIntrospection.ParamKind.HeaderParam =>
-            val schema = schemaFor(innerType, Set.empty)
-            val name = Expr(innerType.typeSymbol.name)
-            Some('{ ParameterSchema($name, ParameterLocation.Header, $schema, required = true) })
+            val name = headerNameOf(innerType)
+            Some('{ ParameterSchema($name, ParameterLocation.Header, TypeSchema.StringSchema, required = true) })
 
           case _ => None
         }
@@ -323,6 +322,26 @@ object SchemaGen {
         description = $descriptionExpr,
         tags = $tagsExpr
       )
+    }
+  }
+
+  /** Resolves the HTTP header name expression for a `Header[A]` parameter from its compile-time
+    * [[org.ardaproject.melian.extraction.FromHeader]] instance. Header values arrive as strings,
+    * and the `FromHeader` instance performs the typed parsing.
+    */
+  private def headerNameOf(using q: Quotes)(innerType: q.reflect.TypeRepr): Expr[String] = {
+    import q.reflect.*
+    import org.ardaproject.melian.extraction.FromHeader
+    innerType.asType match {
+      case '[a] =>
+        Expr.summon[FromHeader[a]] match {
+          case Some(instance) => '{ $instance.headerName }
+          case None =>
+            report.errorAndAbort(
+              s"No FromHeader instance found for header parameter type: ${innerType.show}. " +
+                "Define a given FromHeader[...] for this type so SchemaGen can document its header name."
+            )
+        }
     }
   }
 

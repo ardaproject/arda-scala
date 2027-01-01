@@ -18,6 +18,7 @@ object OpenApiSpec {
   )
 
   def generate(info: Info, operations: Vector[OperationSchema]): JsonValue = {
+    validateUniqueOperationIds(operations)
     val components = ComponentRegistry.from(operations)
     val paths = buildPaths(operations, components)
 
@@ -47,19 +48,46 @@ object OpenApiSpec {
   private def buildPaths(operations: Vector[OperationSchema], components: ComponentRegistry): JsonValue = {
     val grouped = operations.groupBy(_.pathTemplate)
     JsonValue.Object(grouped.map { case (path, ops) =>
-      val openapiPath = path.replaceAll(":([^/]+)", "{$1}")
-      openapiPath -> JsonValue.Object(ops.map { op =>
-        op.method.toLowerCase -> buildOperation(op, components)
+      openApiPath(path) -> JsonValue.Object(ops.map { op =>
+        pathItemField(op.method) -> buildOperation(op, components)
       }.toMap)
     })
   }
 
+  /** Converts `:name` path template segments to `{name}` and leaves every other segment literal, so
+    * colons inside a literal segment (for example `/time/12:30`) stay intact.
+    */
+  private def openApiPath(pathTemplate: String): String =
+    pathTemplate
+      .split("/", -1)
+      .map { segment =>
+        if segment.startsWith(":") && segment.length > 1 then s"{${segment.drop(1)}}" else segment
+      }
+      .mkString("/")
+
+  /** OpenAPI path-item operation field: lowercase for standard methods, and the `x-query` extension
+    * for `QUERY` because `query` is not a Path Item field.
+    */
+  private def pathItemField(method: String): String =
+    if method.equalsIgnoreCase("QUERY") then "x-query" else method.toLowerCase
+
+  private def validateUniqueOperationIds(operations: Vector[OperationSchema]): Unit = {
+    val resolved = operations.map(op => (resolveOperationId(op), op))
+    resolved.groupBy(_._1).foreach { case (id, entries) =>
+      if entries.size > 1 then {
+        val locations = entries.map { case (_, op) => s"${op.method} ${op.pathTemplate}" }.mkString(", ")
+        require(entries.size == 1, s"Duplicate operationId '$id' for operations: $locations")
+      }
+    }
+  }
+
+  private def resolveOperationId(op: OperationSchema): String =
+    op.operationId.getOrElse(deriveOperationId(op.method, op.pathTemplate))
+
   private def buildOperation(op: OperationSchema, components: ComponentRegistry): JsonValue = {
     val fields = scala.collection.mutable.Map[String, JsonValue]()
 
-    fields("operationId") = JsonValue.Str(
-      op.operationId.getOrElse(deriveOperationId(op.method, op.pathTemplate))
-    )
+    fields("operationId") = JsonValue.Str(resolveOperationId(op))
     if op.isWebSocket then fields("x-websocket") = JsonValue.Bool(true)
     op.summary.foreach(s => fields("summary") = JsonValue.Str(s))
     op.description.foreach(d => fields("description") = JsonValue.Str(d))
@@ -80,24 +108,33 @@ object OpenApiSpec {
 
   /** Derives a stable `operationId` from the method and path template when none was given
     * explicitly: `GET /workspaces/:workspaceId` becomes `getWorkspacesByWorkspaceId`. Literal
-    * segments PascalCase; parameter segments contribute `By<Name>`. Non-alphanumeric characters are
-    * dropped, so the result is always a valid identifier and stable across builds.
+    * segments are PascalCased; parameter segments contribute `By<Name>`. Non-alphanumeric
+    * characters are encoded as `X` followed by their uppercase hexadecimal code point, so
+    * punctuation remains distinct (`/a-b` becomes `getAX2DB`, while `/ab` becomes `getAb`).
     */
   private def deriveOperationId(method: String, pathTemplate: String): String = {
-    def pascal(s: String): String = {
-      val clean = s.filter(_.isLetterOrDigit)
-      if clean.isEmpty then "" else clean.head.toUpper.toString + clean.tail
-    }
     val pathPart = pathTemplate
       .split("/")
       .filter(_.nonEmpty)
       .map {
-        case s if s.startsWith(":") => "By" + pascal(s.drop(1))
-        case s => pascal(s)
+        case s if s.startsWith(":") => "By" + pascalSegment(s.drop(1))
+        case s => pascalSegment(s)
       }
       .mkString
     method.toLowerCase + pathPart
   }
+
+  /** PascalCases each alphanumeric run inside a path segment and encodes every punctuation
+    * character as `X` followed by its uppercase hexadecimal code point, so `/a-b` becomes `AX2DB`
+    * and stays distinct from `Ab` for `/ab`.
+    */
+  private def pascalSegment(segment: String): String =
+    segment
+      .foldLeft(("", true)) { case ((acc, capitalizeNext), c) =>
+        if c.isLetterOrDigit then (acc + (if capitalizeNext then c.toUpper else c), false)
+        else (acc + "X" + Integer.toHexString(c.toInt).toUpperCase, true)
+      }
+      ._1
 
   private def buildParameter(param: ParameterSchema): JsonValue = {
     JsonValue.Object(
@@ -131,7 +168,7 @@ object OpenApiSpec {
   private def buildResponses(op: OperationSchema, components: ComponentRegistry): JsonValue = {
     val statusStr = op.responseStatus.toString
     val success = buildSuccessResponse(op, components)
-    JsonValue.Object(Map(statusStr -> success) ++ standardErrorResponses())
+    JsonValue.Object(Map(statusStr -> success) ++ standardErrorResponses(op))
   }
 
   private def buildSuccessResponse(op: OperationSchema, components: ComponentRegistry): JsonValue = {
@@ -197,15 +234,17 @@ object OpenApiSpec {
 
   /** Every Melian operation can fail at the router/transport level with these responses. 400, 404,
     * 405, and 500 come from the router itself; 422 is the RFC 9457 validation error rendered from
-    * the Girdle pipeline. 400/422 carry the problem+json schema; the others are empty.
+    * the Girdle pipeline. 400/422 carry the problem+json schema; the others are empty. Negotiating
+    * routes add 406, body routes add 415, and WebSocket routes add 426 with the `Upgrade` header
+    * and plain-text body that [[org.ardaproject.melian.router.WebSocketRoutes]] emits.
     */
-  private def standardErrorResponses(): Map[String, JsonValue] = {
+  private def standardErrorResponses(op: OperationSchema): Map[String, JsonValue] = {
     val problemJson = JsonValue.Object(
       Map(
         "schema" -> JsonValue.Object(Map("$ref" -> JsonValue.Str("#/components/schemas/ProblemDetails")))
       )
     )
-    Map(
+    val base = Map(
       "400" -> JsonValue.Object(
         Map(
           "description" -> JsonValue.Str("Bad Request"),
@@ -222,6 +261,56 @@ object OpenApiSpec {
       ),
       "500" -> JsonValue.Object(Map("description" -> JsonValue.Str("Internal Server Error")))
     )
+    val notAcceptable =
+      if op.responseMediaTypes.nonEmpty then
+        Map(
+          "406" -> JsonValue.Object(
+            Map(
+              "description" -> JsonValue.Str("Not Acceptable"),
+              "content" -> JsonValue.Object(Map("application/problem+json" -> problemJson))
+            )
+          )
+        )
+      else Map.empty[String, JsonValue]
+    val unsupportedMediaType =
+      if op.requestBody.nonEmpty then
+        Map(
+          "415" -> JsonValue.Object(
+            Map(
+              "description" -> JsonValue.Str("Unsupported Media Type"),
+              "content" -> JsonValue.Object(Map("application/problem+json" -> problemJson))
+            )
+          )
+        )
+      else Map.empty[String, JsonValue]
+    val upgradeRequired =
+      if op.isWebSocket then
+        Map(
+          "426" -> JsonValue.Object(
+            Map(
+              "description" -> JsonValue.Str("Upgrade Required"),
+              "headers" -> JsonValue.Object(
+                Map(
+                  "Upgrade" -> JsonValue.Object(
+                    Map(
+                      "required" -> JsonValue.Bool(true),
+                      "schema" -> schemaToJson(TypeSchema.StringSchema)
+                    )
+                  )
+                )
+              ),
+              "content" -> JsonValue.Object(
+                Map(
+                  "text/plain" -> JsonValue.Object(
+                    Map("schema" -> schemaToJson(TypeSchema.StringSchema))
+                  )
+                )
+              )
+            )
+          )
+        )
+      else Map.empty[String, JsonValue]
+    base ++ notAcceptable ++ unsupportedMediaType ++ upgradeRequired
   }
 
   private def buildComponents(components: ComponentRegistry): JsonValue = {
@@ -236,28 +325,82 @@ object OpenApiSpec {
     )
   }
 
+  private def stringSchema: JsonValue =
+    JsonValue.Object(Map("type" -> JsonValue.Str("string")))
+
+  private def stringEnumSchema(values: List[String]): JsonValue =
+    JsonValue.Object(
+      Map(
+        "type" -> JsonValue.Str("string"),
+        "enum" -> JsonValue.Array(values.map(JsonValue.Str(_)))
+      )
+    )
+
   /** Melian's per-field error shape as rendered by
-    * [[org.ardaproject.melian.router.ProblemDetails]]. The wire key for the message is `detail`
-    * (the Scala field is `message`), and `code` is present only when the validator supplied one.
+    * [[org.ardaproject.melian.router.ProblemDetails]]. One `oneOf` branch covers extraction entries
+    * (`in` is `path`, `query`, or `header`; `field` and `detail` are required; `expected` and
+    * `actual` are optional). The other covers body entries (`in` is the constant `body`; `stage`
+    * names the pipeline stage; `path`, `detail`, and `code` carry validation details).
     */
   private def fieldErrorSchema: JsonValue =
     JsonValue.Object(
       Map(
-        "type" -> JsonValue.Str("object"),
-        "properties" -> JsonValue.Object(
-          Map(
-            "path" -> JsonValue.Object(Map("type" -> JsonValue.Str("string"))),
-            "detail" -> JsonValue.Object(Map("type" -> JsonValue.Str("string"))),
-            "code" -> JsonValue.Object(Map("type" -> JsonValue.Str("string")))
+        "oneOf" -> JsonValue.Array(
+          List(
+            JsonValue.Object(
+              Map(
+                "type" -> JsonValue.Str("object"),
+                "properties" -> JsonValue.Object(
+                  Map(
+                    "in" -> stringEnumSchema(List("path", "query", "header")),
+                    "field" -> stringSchema,
+                    "detail" -> stringSchema,
+                    "expected" -> stringSchema,
+                    "actual" -> stringSchema
+                  )
+                ),
+                "required" -> JsonValue.Array(
+                  List(JsonValue.Str("in"), JsonValue.Str("field"), JsonValue.Str("detail"))
+                )
+              )
+            ),
+            JsonValue.Object(
+              Map(
+                "type" -> JsonValue.Str("object"),
+                "properties" -> JsonValue.Object(
+                  Map(
+                    "in" -> JsonValue.Object(
+                      Map("type" -> JsonValue.Str("string"), "const" -> JsonValue.Str("body"))
+                    ),
+                    "stage" -> stringEnumSchema(
+                      List(
+                        "parse",
+                        "decode",
+                        "validation",
+                        "body_missing",
+                        "unsupported_media_type",
+                        "not_acceptable"
+                      )
+                    ),
+                    "path" -> stringSchema,
+                    "detail" -> stringSchema,
+                    "code" -> stringSchema
+                  )
+                ),
+                "required" -> JsonValue.Array(
+                  List(JsonValue.Str("in"), JsonValue.Str("stage"), JsonValue.Str("detail"))
+                )
+              )
+            )
           )
-        ),
-        "required" -> JsonValue.Array(List(JsonValue.Str("path"), JsonValue.Str("detail")))
+        )
       )
     )
 
   /** RFC 9457 problem-details shape as emitted by [[org.ardaproject.melian.router.ProblemDetails]].
-    * The `errors` array carries Melian's structured per-field/per-source detail, referenced through
-    * the [[fieldErrorSchema]] component.
+    * `type`, `title`, and `detail` are always present; `status` and `instance` are never emitted.
+    * The optional `errors` array carries Melian's structured extraction and body entries,
+    * referenced through the [[fieldErrorSchema]] component.
     */
   private def problemDetailsSchema: JsonValue =
     JsonValue.Object(
@@ -268,12 +411,8 @@ object OpenApiSpec {
             "type" -> JsonValue.Object(
               Map("type" -> JsonValue.Str("string"), "format" -> JsonValue.Str("uri-reference"))
             ),
-            "title" -> JsonValue.Object(Map("type" -> JsonValue.Str("string"))),
-            "status" -> JsonValue.Object(Map("type" -> JsonValue.Str("integer"))),
-            "detail" -> JsonValue.Object(Map("type" -> JsonValue.Str("string"))),
-            "instance" -> JsonValue.Object(
-              Map("type" -> JsonValue.Str("string"), "format" -> JsonValue.Str("uri-reference"))
-            ),
+            "title" -> stringSchema,
+            "detail" -> stringSchema,
             "errors" -> JsonValue.Object(
               Map(
                 "type" -> JsonValue.Str("array"),
@@ -283,7 +422,8 @@ object OpenApiSpec {
               )
             )
           )
-        )
+        ),
+        "required" -> JsonValue.Array(List(JsonValue.Str("type"), JsonValue.Str("title"), JsonValue.Str("detail")))
       )
     )
 
