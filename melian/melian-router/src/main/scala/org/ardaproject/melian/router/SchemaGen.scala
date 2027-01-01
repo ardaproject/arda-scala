@@ -49,9 +49,13 @@ object SchemaGen {
           case "scala.collection.immutable.Map" | "scala.collection.Map" | "scala.collection.mutable.Map" |
               "java.util.Map" =>
             '{ TypeSchema.UnitSchema }
+          case "org.ardaproject.melian.StreamResponse" =>
+            // M23: StreamResponse is the first-class byte-stream/trailer wrapper; document it as an
+            // open schema without traversing Eru, ChunkStream, MediaType, or trailer effects.
+            '{ TypeSchema.UnitSchema }
           case name if name == "org.ardaproject.eru.http.Body" || name.startsWith("org.ardaproject.eru.http.Body.") =>
-            // M17 placeholder: M23's first-class streaming response/trailer wrapper and streaming
-            // request-body marker will replace this placeholder with typed schemas when M23 lands.
+            // M17 placeholder: raw Body and Ok[Body] remain the open-schema escape hatch for source
+            // compatibility; StreamResponse is the first-class streaming/trailer wrapper.
             '{ TypeSchema.UnitSchema }
           case _ if visited.contains(fullName) =>
             val name = Expr(other.typeSymbol.name)
@@ -320,6 +324,7 @@ object SchemaGen {
 
     val responseBodyExpr: Expr[Option[TypeSchema]] =
       if isEventStream then '{ None }
+      else if info.response.wrapperName == "StreamResponse" then '{ Some(TypeSchema.UnitSchema) }
       else {
         responseBodyType.dealias match {
           case tpe if tpe.typeSymbol.fullName == "scala.Nothing" => '{ None }
@@ -418,6 +423,7 @@ object SchemaGen {
       case "SeeOther" => 303
       case "NotModified" => 304
       case "EventStream" => 200
+      case "StreamResponse" => 200
       case "Unauthorized" => 401
       case "TooManyRequests" => 429
       case "Status" =>
@@ -449,7 +455,7 @@ object SchemaGen {
       case other =>
         report.errorAndAbort(
           s"Unknown response wrapper type: $other. Handlers must return Ok[A], Created[A], Accepted[A], NoContent, " +
-            "SeeOther, NotModified, EventStream[A], Unauthorized[A], TooManyRequests[A], or Status[Code, A]."
+            "SeeOther, NotModified, EventStream[A], StreamResponse, Unauthorized[A], TooManyRequests[A], or Status[Code, A]."
         )
     }
   }

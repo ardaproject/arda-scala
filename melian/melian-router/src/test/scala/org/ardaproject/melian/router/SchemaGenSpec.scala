@@ -3,11 +3,11 @@ package org.ardaproject.melian.router
 import munit.FunSuite
 
 import org.ardaproject.eru.Eru
-import org.ardaproject.eru.http.Body
+import org.ardaproject.eru.http.{Body, ChunkStream}
 import org.ardaproject.melian.extraction.FromHeader.{Accept, BearerToken, ContentType}
 import org.ardaproject.melian.schema.*
 import org.ardaproject.melian.schema.{description, discriminator}
-import org.ardaproject.melian.{Header, Ok}
+import org.ardaproject.melian.{Header, Ok, StreamResponse}
 import org.ardaproject.sarati.ast.json.JsonValue
 import org.ardaproject.sarati.codec.Encoder
 
@@ -229,13 +229,28 @@ class SchemaGenSpec extends FunSuite {
     }
   }
 
-  test("current Body and Ok[Body] schema is an inline open schema until M23") {
-    // M17 (melian-audit-findings-v2-2026-12-30.md; melian-closeout-decisions-2026-12-30.md):
-    // Body maps to UnitSchema here; M23 adds typed request-streaming and response-streaming wrappers.
+  test("raw Body and Ok[Body] remain the inline open schema escape hatch") {
+    // M17 (melian-audit-findings-v2-2026-12-30.md; melian-closeout-decisions-2026-12-30.md) and
+    // M23: raw Body/Ok[Body] stay an inline open schema for source compatibility; StreamResponse
+    // is the first-class streaming/trailer wrapper and has its own metadata below.
     assertEquals(SchemaOf[Body], TypeSchema.UnitSchema)
     val handler: () => Eru[Nothing, Ok[Body]] = () => Eru.succeed(Ok(Body.text("hi")))
     val builder = Router.builder.get("/raw", handler)
     assertEquals(builder.operationSchemas.head.responseBody, Some(TypeSchema.UnitSchema))
+  }
+
+  test("StreamResponse schema is an inline open schema and route metadata documents wildcard media type (M23)") {
+    // M23: melian-closeout-goal.md objective 4; melian-closeout-decisions-2026-12-30.md;
+    // melian-audit-findings-v2-2026-12-30.md M23.
+    assertEquals(SchemaOf[StreamResponse], TypeSchema.UnitSchema)
+    val handler: () => Eru[Nothing, StreamResponse] = () => Eru.succeed(StreamResponse(Eru.succeed(ChunkStream.empty)))
+    val builder = Router.builder.get("/stream", handler)
+    val schema = builder.operationSchemas.head
+
+    assertEquals(schema.responseStatus, 200)
+    assertEquals(schema.responseBody, Some(TypeSchema.UnitSchema))
+    assertEquals(schema.responseMediaTypes, Vector("*/*"))
+    assert(schema.responseHeaders.isEmpty, s"Expected no documented response headers, got: ${schema.responseHeaders}")
   }
 
   test("BodyStream operation schema has an inline open request body and wildcard media type (M23)") {

@@ -69,6 +69,7 @@ object RouteMacros {
     }
 
     val isEventStream = info.response.wrapperName == "EventStream"
+    val isStreamResponse = info.response.wrapperName == "StreamResponse"
 
     // Body-less response wrappers (NoContent, SeeOther, NotModified) carry no body type, so the
     // macro must not summon a BodyEncoder for them: there is nothing to encode.
@@ -77,7 +78,7 @@ object RouteMacros {
     // Response-side content negotiation engages when the handler declares Header[Accept] and the
     // wrapper carries a body. The media types offered are exactly those with an encoder.
     val negotiatesContent =
-      !isEventStream && hasResponseBody && info.params.exists { p =>
+      !isEventStream && !isStreamResponse && hasResponseBody && info.params.exists { p =>
         p.kind == HandlerIntrospection.ParamKind.HeaderParam &&
         HandlerIntrospection.innerTypeOf(paramTypes(p.index)) =:=
           TypeRepr.of[org.ardaproject.melian.extraction.FromHeader.Accept]
@@ -90,7 +91,7 @@ object RouteMacros {
     (errorTypeRepr.asType, responseTypeRepr.asType, bodyTypeRepr.asType) match {
       case ('[e], '[r], '[b]) =>
         val bodyEncoderExpr: Option[Expr[org.ardaproject.eru.http.BodyEncoder[b]]] =
-          if isEventStream || !hasResponseBody || negotiatesContent then None
+          if isEventStream || isStreamResponse || !hasResponseBody || negotiatesContent then None
           else
             Some(
               summonOrAbort[org.ardaproject.eru.http.BodyEncoder[b]](
@@ -121,7 +122,8 @@ object RouteMacros {
         // Negotiation needs the Sarati encoders directly: JSON is the baseline, XML and YAML are
         // opt-in via their encoders' presence.
         val negotiatedMediaTypes: Vector[String] =
-          if !negotiatesContent then Vector("application/json")
+          if isStreamResponse then Vector("*/*")
+          else if !negotiatesContent then Vector("application/json")
           else {
             val base = Vector("application/json")
             val withXml =
@@ -1279,6 +1281,27 @@ object RouteMacros {
           }
       case _: org.ardaproject.melian.NotModified.type =>
         Eru.succeed(Response(StatusCode.NotModified, Headers.empty, Body.Empty))
+      case stream: org.ardaproject.melian.StreamResponse =>
+        stream.trailers match {
+          case None =>
+            val body = Body.Stream(stream.chunks, stream.contentLength, stream.mediaType)
+            withContentType(Response(StatusCode.Ok, Headers.empty, body), body)
+          case Some(trailers) =>
+            stream.contentLength match {
+              case Some(_) =>
+                Eru.fail(
+                  HttpError.InvalidResponse(
+                    InvalidResponse(
+                      "StreamResponse trailers require contentLength = None",
+                      "RFC 9112 Section 7.1.2"
+                    )
+                  ): ErrType
+                )
+              case None =>
+                val body = Body.StreamWithTrailers(stream.chunks, None, stream.mediaType, trailers)
+                withContentType(Response(StatusCode.Ok, Headers.empty, body), body)
+            }
+        }
       case _ =>
         Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.text(response.toString)))
     }
