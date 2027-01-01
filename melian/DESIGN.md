@@ -1009,7 +1009,7 @@ val app = Session.middleware(Session.Config(
   secure = true,
   httpOnly = true,
   sameSite = SameSite.Lax,
-  store = Session.InMemorySessionStore(),  // or a custom SessionStore (Redis, JDBC, ...)
+  store = Session.InMemorySessionStore(maxEntries = 10_000),  // or a custom SessionStore (Redis, JDBC, ...)
 ))(router.toHandler)
 ```
 
@@ -1034,6 +1034,20 @@ handle is scoped to the request's virtual thread (`Session.current`) rather than
 `RequestContext`: the context is built inside the generated route closure, which runs after the
 middleware has resolved the session, and each request executes on its own virtual thread, so the
 scoping is per-request by construction.
+
+The in-memory store is bounded: `Session.InMemorySessionStore(maxEntries = 10_000)` accepts
+`maxEntries` (default `10_000`) and an optional `nanoTime` clock hook used for expiry checks.
+Expired entries are removed lazily on `load`. A `save` for an existing id replaces the entry in
+place and succeeds at the cap. A `save` for a new id at the cap first sweeps expired entries; when
+no expired entry can be evicted, the save fails the request with `HttpError.NetworkError` naming
+the capacity and live entries are retained. `maxEntries` must be positive, and
+`Session.Config.maxAge` must be positive and finite; construction rejects invalid values with
+`IllegalArgumentException`.
+
+The middleware resets `Session.current` to `None` on every request outcome: success, typed
+failure, a synchronous throw while constructing the handler, and a defect escaping the handler
+effect. Persistence and cookie updates run after `Session.current` is cleared, so store operations
+do not observe the handle.
 
 ### 14.8 Rate Limiting
 

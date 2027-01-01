@@ -62,6 +62,11 @@ All notable changes to this project are documented here. The format follows [Kee
   `Retry-After` for new keys when no expired window can be evicted while existing tracked windows
   keep their counts, and `RateLimit.Config` and `InMemoryRateLimitStore` reject non-positive
   `maxTrackedKeys`, `limit`, and `window` and non-finite `window` values.
+- `Session.InMemorySessionStore` enforces a `maxEntries` cap (default 10,000), sweeps expired
+  entries before rejecting a new save at capacity, and validates `maxEntries` and
+  `Session.Config.maxAge`. `Session.current` cleanup is guaranteed on success, failure, defect, and
+  handler construction throw. A save at capacity with no evictable expired entry fails the request
+  with `HttpError.NetworkError`.
 
 ## [1.0.0-alpha] - 2026-09
 
