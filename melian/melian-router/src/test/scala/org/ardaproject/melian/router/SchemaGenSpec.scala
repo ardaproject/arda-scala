@@ -3,6 +3,7 @@ package org.ardaproject.melian.router
 import munit.FunSuite
 
 import org.ardaproject.eru.Eru
+import org.ardaproject.eru.http.Body
 import org.ardaproject.melian.extraction.FromHeader.{Accept, BearerToken, ContentType}
 import org.ardaproject.melian.schema.*
 import org.ardaproject.melian.schema.{description, discriminator}
@@ -35,7 +36,33 @@ enum GenTree {
   case Leaf
 }
 
+object CollisionA {
+  case class Foo(a: String)
+}
+
+object CollisionB {
+  case class Foo(b: Int, c: Boolean)
+}
+
+case class BuiltinFields(
+  instant: java.time.Instant,
+  amount: BigDecimal,
+  attributes: Map[String, Int],
+  tags: Set[Int],
+  count: Byte,
+  ratio: Float
+)
+
 class SchemaGenSpec extends FunSuite {
+
+  private def containsRef(schema: TypeSchema): Boolean = schema match {
+    case _: TypeSchema.Ref => true
+    case TypeSchema.ArraySchema(items) => containsRef(items)
+    case TypeSchema.OptionalSchema(inner) => containsRef(inner)
+    case obj: TypeSchema.ObjectSchema => obj.fields.exists(f => containsRef(f.schema))
+    case oneOf: TypeSchema.OneOfSchema => oneOf.variants.exists(containsRef)
+    case _ => false
+  }
 
   test("parameterless enum produces a string EnumSchema") {
     assertEquals(
@@ -162,6 +189,69 @@ class SchemaGenSpec extends FunSuite {
     params.foreach { param =>
       assertEquals(param.schema, TypeSchema.StringSchema)
       assert(param.required, s"Header parameter ${param.name} must be required")
+    }
+  }
+
+  test("builtin and unsupported types map to concrete or open schemas with no Refs") {
+    assertEquals(SchemaOf[Byte], TypeSchema.IntSchema)
+    assertEquals(SchemaOf[Short], TypeSchema.IntSchema)
+    assertEquals(SchemaOf[Char], TypeSchema.StringSchema)
+    assertEquals(SchemaOf[Float], TypeSchema.DoubleSchema)
+    assertEquals(SchemaOf[java.time.Instant], TypeSchema.StringSchema)
+    assertEquals(SchemaOf[java.time.LocalDate], TypeSchema.StringSchema)
+    assertEquals(SchemaOf[BigDecimal], TypeSchema.DoubleSchema)
+    assertEquals(SchemaOf[java.math.BigDecimal], TypeSchema.DoubleSchema)
+    assertEquals(SchemaOf[BigInt], TypeSchema.DoubleSchema)
+    assertEquals(SchemaOf[java.math.BigInteger], TypeSchema.DoubleSchema)
+    assertEquals(SchemaOf[Map[String, Int]], TypeSchema.UnitSchema)
+    assertEquals(SchemaOf[Set[Int]], TypeSchema.ArraySchema(TypeSchema.IntSchema))
+    assertEquals(SchemaOf[Array[String]], TypeSchema.ArraySchema(TypeSchema.StringSchema))
+  }
+
+  test("case class with builtin fields has no field Ref") {
+    val schema = SchemaOf[BuiltinFields]
+    schema match {
+      case obj: TypeSchema.ObjectSchema =>
+        assertEquals(obj.fields.map(_.name), Vector("instant", "amount", "attributes", "tags", "count", "ratio"))
+        assertEquals(
+          obj.fields.map(_.schema),
+          Vector(
+            TypeSchema.StringSchema,
+            TypeSchema.DoubleSchema,
+            TypeSchema.UnitSchema,
+            TypeSchema.ArraySchema(TypeSchema.IntSchema),
+            TypeSchema.IntSchema,
+            TypeSchema.DoubleSchema
+          )
+        )
+        assert(!containsRef(schema), s"Builtin field schema must not contain a Ref: $schema")
+      case other => fail(s"Expected ObjectSchema, got $other")
+    }
+  }
+
+  test("current Body and Ok[Body] schema is an inline open schema until M23") {
+    // M17 (melian-audit-findings-v2-2026-12-30.md; melian-closeout-decisions-2026-12-30.md):
+    // Body maps to UnitSchema here; M23 adds typed request-streaming and response-streaming wrappers.
+    assertEquals(SchemaOf[Body], TypeSchema.UnitSchema)
+    val handler: () => Eru[Nothing, Ok[Body]] = () => Eru.succeed(Ok(Body.text("hi")))
+    val builder = Router.builder.get("/raw", handler)
+    assertEquals(builder.operationSchemas.head.responseBody, Some(TypeSchema.UnitSchema))
+  }
+
+  test("distinct namespaces with the same simple name keep their own fields") {
+    val first = SchemaOf[CollisionA.Foo]
+    first match {
+      case obj: TypeSchema.ObjectSchema =>
+        assertEquals(obj.name, "Foo")
+        assertEquals(obj.fields.map(_.name), Vector("a"))
+      case other => fail(s"Expected CollisionA.Foo ObjectSchema, got $other")
+    }
+    val second = SchemaOf[CollisionB.Foo]
+    second match {
+      case obj: TypeSchema.ObjectSchema =>
+        assertEquals(obj.name, "Foo")
+        assertEquals(obj.fields.map(_.name), Vector("b", "c"))
+      case other => fail(s"Expected CollisionB.Foo ObjectSchema, got $other")
     }
   }
 }

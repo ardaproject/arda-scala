@@ -94,7 +94,7 @@ object OpenApiSpec {
     if op.tags.nonEmpty then fields("tags") = JsonValue.Array(op.tags.toList.map(JsonValue.Str(_)))
 
     if op.parameters.nonEmpty then {
-      fields("parameters") = JsonValue.Array(op.parameters.toList.map(buildParameter))
+      fields("parameters") = JsonValue.Array(op.parameters.toList.map(buildParameter(_, components)))
     }
 
     op.requestBody.foreach { schema =>
@@ -136,13 +136,13 @@ object OpenApiSpec {
       }
       ._1
 
-  private def buildParameter(param: ParameterSchema): JsonValue = {
+  private def buildParameter(param: ParameterSchema, components: ComponentRegistry): JsonValue = {
     JsonValue.Object(
       Map(
         "name" -> JsonValue.Str(param.name),
         "in" -> JsonValue.Str(locationString(param.in)),
         "required" -> JsonValue.Bool(param.required),
-        "schema" -> schemaToJson(param.schema)
+        "schema" -> schemaToJson(param.schema, components)
       )
     )
   }
@@ -208,7 +208,7 @@ object OpenApiSpec {
         JsonValue.Object(Map("description" -> JsonValue.Str("Success")))
     }
 
-    buildResponseHeaders(op.responseHeaders) match {
+    buildResponseHeaders(op.responseHeaders, components) match {
       case Some(headers) =>
         responseObj match {
           case JsonValue.Object(fields) => JsonValue.Object(fields + ("headers" -> headers))
@@ -218,13 +218,16 @@ object OpenApiSpec {
     }
   }
 
-  private def buildResponseHeaders(headers: Vector[ResponseHeaderSchema]): Option[JsonValue] =
+  private def buildResponseHeaders(
+    headers: Vector[ResponseHeaderSchema],
+    components: ComponentRegistry
+  ): Option[JsonValue] =
     if headers.isEmpty then None
     else
       Some(
         JsonValue.Object(
           headers.map { h =>
-            val fields = Map("schema" -> schemaToJson(h.schema))
+            val fields = Map("schema" -> schemaToJson(h.schema, components))
               ++ h.description.map(d => "description" -> JsonValue.Str(d))
               ++ (if h.required then Map("required" -> JsonValue.Bool(true)) else Map.empty)
             h.name -> JsonValue.Object(fields)
@@ -314,16 +317,29 @@ object OpenApiSpec {
   }
 
   private def buildComponents(components: ComponentRegistry): JsonValue = {
+    List("FieldError", "ProblemDetails").foreach { name =>
+      require(
+        !components.schemas.contains(name),
+        s"Component name '$name' is reserved for the built-in schema"
+      )
+    }
     JsonValue.Object(
       Map(
         "schemas" -> JsonValue.Object(
           components.schemas.map { case (name, schema) =>
-            name -> schemaToJson(schema)
+            name -> componentDefinitionToJson(schema, components)
           } + ("FieldError" -> fieldErrorSchema) + ("ProblemDetails" -> problemDetailsSchema)
         )
       )
     )
   }
+
+  private def componentDefinitionToJson(schema: TypeSchema, components: ComponentRegistry): JsonValue =
+    schema match {
+      case obj: TypeSchema.ObjectSchema => inlineObjectSchema(obj, components)
+      case oneOf: TypeSchema.OneOfSchema if oneOf.name.nonEmpty => renderOneOf(oneOf, components)
+      case other => schemaToJson(other, components)
+    }
 
   private def stringSchema: JsonValue =
     JsonValue.Object(Map("type" -> JsonValue.Str("string")))
@@ -469,30 +485,7 @@ object OpenApiSpec {
         // variant it encounters, so the references resolve.
         if oneOf.name.nonEmpty && components.schemas.contains(oneOf.name) then
           JsonValue.Object(Map("$ref" -> JsonValue.Str(s"#/components/schemas/${oneOf.name}")))
-        else {
-          val variantRefs = oneOf.variants.map {
-            case obj: TypeSchema.ObjectSchema =>
-              JsonValue.Object(Map("$ref" -> JsonValue.Str(s"#/components/schemas/${obj.name}")))
-            case other => schemaToJson(other, components)
-          }
-          val fields = scala.collection.mutable.Map[String, JsonValue](
-            "oneOf" -> JsonValue.Array(variantRefs.toList)
-          )
-          oneOf.discriminatorProperty.foreach { prop =>
-            val discFields = scala.collection.mutable.Map[String, JsonValue](
-              "propertyName" -> JsonValue.Str(prop)
-            )
-            if oneOf.mapping.nonEmpty then
-              discFields("mapping") = JsonValue.Object(
-                oneOf.mapping.map { case (value, target) =>
-                  value -> JsonValue.Str(s"#/components/schemas/$target")
-                }
-              )
-            fields("discriminator") = JsonValue.Object(discFields.toMap)
-          }
-          oneOf.description.foreach(d => fields("description") = JsonValue.Str(d))
-          JsonValue.Object(fields.toMap)
-        }
+        else renderOneOf(oneOf, components)
 
       case TypeSchema.Ref(name) =>
         JsonValue.Object(Map("$ref" -> JsonValue.Str(s"#/components/schemas/$name")))
@@ -500,6 +493,31 @@ object OpenApiSpec {
       case TypeSchema.EventStreamSchema =>
         JsonValue.Object(Map("type" -> JsonValue.Str("string"), "format" -> JsonValue.Str("event-stream")))
     }
+  }
+
+  private def renderOneOf(oneOf: TypeSchema.OneOfSchema, components: ComponentRegistry): JsonValue = {
+    val variantRefs = oneOf.variants.map {
+      case obj: TypeSchema.ObjectSchema =>
+        JsonValue.Object(Map("$ref" -> JsonValue.Str(s"#/components/schemas/${obj.name}")))
+      case other => schemaToJson(other, components)
+    }
+    val fields = scala.collection.mutable.Map[String, JsonValue](
+      "oneOf" -> JsonValue.Array(variantRefs.toList)
+    )
+    oneOf.discriminatorProperty.foreach { prop =>
+      val discFields = scala.collection.mutable.Map[String, JsonValue](
+        "propertyName" -> JsonValue.Str(prop)
+      )
+      if oneOf.mapping.nonEmpty then
+        discFields("mapping") = JsonValue.Object(
+          oneOf.mapping.map { case (value, target) =>
+            value -> JsonValue.Str(s"#/components/schemas/$target")
+          }
+        )
+      fields("discriminator") = JsonValue.Object(discFields.toMap)
+    }
+    oneOf.description.foreach(d => fields("description") = JsonValue.Str(d))
+    JsonValue.Object(fields.toMap)
   }
 
   /** Makes a rendered schema admit JSON `null`, matching how sarati actually serializes a `None`

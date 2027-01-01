@@ -42,6 +42,31 @@ class OpenApiSpecSpec extends FunSuite {
   private def stringListField(value: JsonValue, key: String): List[String] =
     stringValues(field(value, key))
 
+  private def refsIn(value: JsonValue): List[String] = value match {
+    case JsonValue.Object(fields) =>
+      val nested = fields.values.toList.flatMap(refsIn)
+      fields.get("$ref") match {
+        case Some(JsonValue.Str(ref)) => ref :: nested
+        case _ => nested
+      }
+    case JsonValue.Array(elements) => elements.flatMap(refsIn)
+    case _ => Nil
+  }
+
+  private def danglingRefs(spec: JsonValue): List[String] = {
+    val names = keys(field(field(spec, "components"), "schemas"))
+    refsIn(spec).collect {
+      case ref
+          if ref.startsWith("#/components/schemas/") && !names.contains(ref.stripPrefix("#/components/schemas/")) =>
+        ref
+    }
+  }
+
+  private def assertNoDanglingRefs(spec: JsonValue): Unit = {
+    val dangling = danglingRefs(spec)
+    assert(dangling.isEmpty, s"Dangling component refs: ${dangling.mkString(", ")}")
+  }
+
   private def operationAt(spec: JsonValue, path: String, methodField: String): JsonValue =
     field(field(field(spec, "paths"), path), methodField)
 
@@ -945,6 +970,220 @@ class OpenApiSpecSpec extends FunSuite {
     assert(
       collision.getMessage.contains("GET /users/:id"),
       s"Message must name derived operation: ${collision.getMessage}"
+    )
+  }
+
+  test("dangling-reference validator detects a missing component") {
+    val dangling = simpleOperation("/dangling").copy(responseBody = Some(TypeSchema.Ref("Missing")))
+    val spec = OpenApiSpec.generate(info, Vector(dangling))
+    assert(
+      danglingRefs(spec).contains("#/components/schemas/Missing"),
+      s"Validator must detect a missing component: $spec"
+    )
+  }
+
+  test("generated specs contain no dangling component refs") {
+    // M17 (melian-audit-findings-v2-2026-12-30.md; melian-closeout-decisions-2026-12-30.md):
+    // builtin types render as concrete/open schemas, Body is an open placeholder until M23, and
+    // recursive, union, and nested object schemas all resolve against components.
+    val builtin = TypeSchema.ObjectSchema(
+      "BuiltinFields",
+      Vector(
+        FieldSchema("instant", TypeSchema.StringSchema, required = true),
+        FieldSchema("amount", TypeSchema.DoubleSchema, required = true),
+        FieldSchema("attributes", TypeSchema.UnitSchema, required = true),
+        FieldSchema("tags", TypeSchema.ArraySchema(TypeSchema.IntSchema), required = true),
+        FieldSchema("count", TypeSchema.IntSchema, required = true),
+        FieldSchema("ratio", TypeSchema.DoubleSchema, required = true)
+      )
+    )
+    val tree = TypeSchema.ObjectSchema(
+      "TreeNode",
+      Vector(
+        FieldSchema("value", TypeSchema.StringSchema, required = true),
+        FieldSchema("children", TypeSchema.ArraySchema(TypeSchema.Ref("TreeNode")), required = true)
+      )
+    )
+    val circle = TypeSchema.ObjectSchema(
+      "Circle",
+      Vector(
+        FieldSchema("_type", TypeSchema.StringSchema, required = true),
+        FieldSchema("radius", TypeSchema.DoubleSchema, required = true)
+      )
+    )
+    val rectangle = TypeSchema.ObjectSchema(
+      "Rectangle",
+      Vector(
+        FieldSchema("_type", TypeSchema.StringSchema, required = true),
+        FieldSchema("width", TypeSchema.DoubleSchema, required = true),
+        FieldSchema("height", TypeSchema.DoubleSchema, required = true)
+      )
+    )
+    val shape = TypeSchema.OneOfSchema(
+      "Shape",
+      Vector(circle, rectangle),
+      Some("_type"),
+      Map("Circle" -> "Circle", "Rectangle" -> "Rectangle")
+    )
+    val treeAdt = TypeSchema.OneOfSchema(
+      "GenTree",
+      Vector(
+        TypeSchema.ObjectSchema(
+          "Node",
+          Vector(
+            FieldSchema("_type", TypeSchema.StringSchema, required = true),
+            FieldSchema("children", TypeSchema.ArraySchema(TypeSchema.Ref("GenTree")), required = true)
+          )
+        ),
+        TypeSchema.ObjectSchema(
+          "Leaf",
+          Vector(FieldSchema("_type", TypeSchema.StringSchema, required = true))
+        )
+      ),
+      Some("_type"),
+      Map("Node" -> "Node", "Leaf" -> "Leaf")
+    )
+    val child = TypeSchema.ObjectSchema("Child", Vector(FieldSchema("name", TypeSchema.StringSchema, required = true)))
+    val parent = TypeSchema.ObjectSchema(
+      "Parent",
+      Vector(
+        FieldSchema("child", child, required = true),
+        FieldSchema("shape", shape, required = true),
+        FieldSchema("children", TypeSchema.ArraySchema(child), required = true)
+      )
+    )
+    val operations = Vector(
+      simpleOperation("/builtins").copy(responseBody = Some(builtin)),
+      simpleOperation("/tree").copy(responseBody = Some(tree)),
+      simpleOperation("/tree-adt").copy(responseBody = Some(treeAdt)),
+      simpleOperation("/shapes").copy(responseBody = Some(shape)),
+      simpleOperation("/parents").copy(responseBody = Some(parent)),
+      simpleOperation("/raw").copy(responseBody = Some(TypeSchema.UnitSchema))
+    )
+    val spec = OpenApiSpec.generate(info, operations)
+    assertNoDanglingRefs(spec)
+  }
+
+  test("same-named components with different shapes are rejected") {
+    val first = TypeSchema.ObjectSchema("Foo", Vector(FieldSchema("a", TypeSchema.StringSchema, required = true)))
+    val second = TypeSchema.ObjectSchema("Foo", Vector(FieldSchema("b", TypeSchema.IntSchema, required = true)))
+    val error = intercept[IllegalArgumentException] {
+      OpenApiSpec.generate(
+        info,
+        Vector(
+          simpleOperation("/first").copy(responseBody = Some(first)),
+          simpleOperation("/second").copy(responseBody = Some(second))
+        )
+      )
+    }
+    assert(error.getMessage.contains("Foo"), s"Message must name colliding component: ${error.getMessage}")
+    assert(error.getMessage.contains("uniquely named"), s"Message must state unique naming: ${error.getMessage}")
+  }
+
+  test("same-named identical components deduplicate without error") {
+    val first = TypeSchema.ObjectSchema("Foo", Vector(FieldSchema("a", TypeSchema.StringSchema, required = true)))
+    val second = TypeSchema.ObjectSchema("Foo", Vector(FieldSchema("a", TypeSchema.StringSchema, required = true)))
+    val spec = OpenApiSpec.generate(
+      info,
+      Vector(
+        simpleOperation("/first").copy(responseBody = Some(first)),
+        simpleOperation("/second").copy(responseBody = Some(second))
+      )
+    )
+    val schemas = field(field(spec, "components"), "schemas")
+    val foo = field(schemas, "Foo")
+    assertEquals(keys(field(foo, "properties")), Set("a"))
+  }
+
+  test("object and union with the same component name are rejected") {
+    val obj = TypeSchema.ObjectSchema("Foo", Vector(FieldSchema("a", TypeSchema.StringSchema, required = true)))
+    val union = TypeSchema.OneOfSchema(
+      "Foo",
+      Vector(TypeSchema.ObjectSchema("Bar", Vector(FieldSchema("_type", TypeSchema.StringSchema, required = true)))),
+      Some("_type"),
+      Map("Bar" -> "Bar")
+    )
+    val error = intercept[IllegalArgumentException] {
+      OpenApiSpec.generate(
+        info,
+        Vector(
+          simpleOperation("/object").copy(responseBody = Some(obj)),
+          simpleOperation("/union").copy(responseBody = Some(union))
+        )
+      )
+    }
+    assert(error.getMessage.contains("Foo"), s"Message must name colliding component: ${error.getMessage}")
+  }
+
+  test("user components cannot use reserved FieldError or ProblemDetails names") {
+    val fieldError = TypeSchema.ObjectSchema(
+      "FieldError",
+      Vector(FieldSchema("detail", TypeSchema.StringSchema, required = true))
+    )
+    val fieldErrorError = intercept[IllegalArgumentException] {
+      OpenApiSpec.generate(info, Vector(simpleOperation("/field-error").copy(responseBody = Some(fieldError))))
+    }
+    assert(
+      fieldErrorError.getMessage.contains("FieldError"),
+      s"Message must name reserved FieldError: ${fieldErrorError.getMessage}"
+    )
+    val problemDetails = TypeSchema.ObjectSchema(
+      "ProblemDetails",
+      Vector(FieldSchema("title", TypeSchema.StringSchema, required = true))
+    )
+    val problemDetailsError = intercept[IllegalArgumentException] {
+      OpenApiSpec.generate(info, Vector(simpleOperation("/problem-details").copy(responseBody = Some(problemDetails))))
+    }
+    assert(
+      problemDetailsError.getMessage.contains("ProblemDetails"),
+      s"Message must name reserved ProblemDetails: ${problemDetailsError.getMessage}"
+    )
+  }
+
+  test("nested component fields render as refs using the assembled registry") {
+    val child = TypeSchema.ObjectSchema("Child", Vector(FieldSchema("name", TypeSchema.StringSchema, required = true)))
+    val parent = TypeSchema.ObjectSchema(
+      "Parent",
+      Vector(
+        FieldSchema("child", child, required = true),
+        FieldSchema("children", TypeSchema.ArraySchema(child), required = true)
+      )
+    )
+    val spec = OpenApiSpec.generate(info, Vector(simpleOperation("/parents").copy(responseBody = Some(parent))))
+    val schemas = field(field(spec, "components"), "schemas")
+    val parentProps = field(field(schemas, "Parent"), "properties")
+    val childRef = JsonValue.Object(Map("$ref" -> JsonValue.Str("#/components/schemas/Child")))
+    assertEquals(field(parentProps, "child"), childRef)
+    assertEquals(field(field(parentProps, "children"), "items"), childRef)
+    val childComponent = field(schemas, "Child")
+    assertEquals(keys(field(childComponent, "properties")), Set("name"))
+  }
+
+  test("named schemas in parameters and response headers render as component refs") {
+    val filter = TypeSchema.ObjectSchema("Filter", Vector(FieldSchema("q", TypeSchema.StringSchema, required = true)))
+    val cursor =
+      TypeSchema.ObjectSchema("Cursor", Vector(FieldSchema("next", TypeSchema.StringSchema, required = true)))
+    val op = OperationSchema(
+      pathTemplate = "/search",
+      method = "GET",
+      parameters = Vector(ParameterSchema("filter", ParameterLocation.Query, filter, required = true)),
+      requestBody = None,
+      responseStatus = 200,
+      responseBody = Some(TypeSchema.StringSchema),
+      responseHeaders = Vector(ResponseHeaderSchema("X-Cursor", schema = cursor)),
+      isEventStream = false
+    )
+    val spec = OpenApiSpec.generate(info, Vector(op))
+    val schemas = field(field(spec, "components"), "schemas")
+    assert(keys(schemas).contains("Filter"), s"Missing Filter component: $spec")
+    assert(keys(schemas).contains("Cursor"), s"Missing Cursor component: $spec")
+    val operation = operationAt(spec, "/search", "get")
+    val param = arrayField(operation, "parameters").head
+    assertEquals(field(param, "schema"), JsonValue.Object(Map("$ref" -> JsonValue.Str("#/components/schemas/Filter"))))
+    val headers = field(field(field(operation, "responses"), "200"), "headers")
+    assertEquals(
+      field(field(headers, "X-Cursor"), "schema"),
+      JsonValue.Object(Map("$ref" -> JsonValue.Str("#/components/schemas/Cursor")))
     )
   }
 }
