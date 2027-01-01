@@ -196,7 +196,7 @@ class RouterBuilderSpec extends FunSuite {
         Method.POST,
         s"/workspaces/$testId",
         body = Body.text("""{"name":"My Workspace"}""", MediaType.applicationJson),
-        headerPairs = List("Authorization" -> "Bearer test-token-123")
+        headerPairs = List("Authorization" -> "Bearer test-token-123", "Content-Type" -> "application/json")
       )
     )
 
@@ -217,7 +217,8 @@ class RouterBuilderSpec extends FunSuite {
       requestWith(
         Method.POST,
         "/workspaces/550e8400-e29b-41d4-a716-446655440000",
-        body = Body.text("""{"name":"test"}""", MediaType.applicationJson)
+        body = Body.text("""{"name":"test"}""", MediaType.applicationJson),
+        headerPairs = List("Content-Type" -> "application/json")
       )
     )
 
@@ -236,7 +237,7 @@ class RouterBuilderSpec extends FunSuite {
         Method.POST,
         "/workspaces/550e8400-e29b-41d4-a716-446655440000",
         body = Body.text("not json", MediaType.applicationJson),
-        headerPairs = List("Authorization" -> "Bearer token")
+        headerPairs = List("Authorization" -> "Bearer token", "Content-Type" -> "application/json")
       )
     )
 
@@ -303,7 +304,12 @@ class RouterBuilderSpec extends FunSuite {
     val router = Router.builder.post("/warn", handler).build.getOrElse(fail("build failed"))
     val response = run(
       router.toHandler,
-      requestWith(Method.POST, "/warn", body = Body.text("""{"name":"x"}""", MediaType.applicationJson))
+      requestWith(
+        Method.POST,
+        "/warn",
+        body = Body.text("""{"name":"x"}""", MediaType.applicationJson),
+        headerPairs = List("Content-Type" -> "application/json")
+      )
     )
 
     assertEquals(response.status, StatusCode.Ok)
@@ -363,7 +369,7 @@ class RouterBuilderSpec extends FunSuite {
         Method.POST,
         "/workspaces/not-a-uuid",
         body = Body.text("""{"name":"test"}""", MediaType.applicationJson),
-        headerPairs = List("Authorization" -> "Bearer token")
+        headerPairs = List("Authorization" -> "Bearer token", "Content-Type" -> "application/json")
       )
     )
 
@@ -386,7 +392,8 @@ class RouterBuilderSpec extends FunSuite {
       requestWith(
         Method.POST,
         "/workspaces/550e8400-e29b-41d4-a716-446655440000",
-        body = Body.text("not json", MediaType.applicationJson)
+        body = Body.text("not json", MediaType.applicationJson),
+        headerPairs = List("Content-Type" -> "application/json")
       )
     )
 
@@ -409,7 +416,8 @@ class RouterBuilderSpec extends FunSuite {
       requestWith(
         Method.POST,
         "/workspaces/550e8400-e29b-41d4-a716-446655440000",
-        body = Body.text("""{"name":"test"}""", MediaType.applicationJson)
+        body = Body.text("""{"name":"test"}""", MediaType.applicationJson),
+        headerPairs = List("Content-Type" -> "application/json")
       )
     )
 
@@ -617,7 +625,7 @@ class RouterBuilderSpec extends FunSuite {
         Method.POST,
         "/commands",
         body = Body.text("""{"name":"deploy","count":3}""", MediaType.applicationJson),
-        headerPairs = List("Authorization" -> "Bearer token")
+        headerPairs = List("Authorization" -> "Bearer token", "Content-Type" -> "application/json")
       )
     )
 
@@ -636,7 +644,7 @@ class RouterBuilderSpec extends FunSuite {
         Method.POST,
         "/commands",
         body = Body.text("""{"name":"","count":-1}""", MediaType.applicationJson),
-        headerPairs = List("Authorization" -> "Bearer token")
+        headerPairs = List("Authorization" -> "Bearer token", "Content-Type" -> "application/json")
       )
     )
 
@@ -658,7 +666,7 @@ class RouterBuilderSpec extends FunSuite {
         Method.POST,
         "/commands",
         body = Body.text("""{"name":"","count":-1}""", MediaType.applicationJson),
-        headerPairs = List("Authorization" -> "Bearer token")
+        headerPairs = List("Authorization" -> "Bearer token", "Content-Type" -> "application/json")
       )
     )
 
@@ -1263,7 +1271,8 @@ class RouterBuilderSpec extends FunSuite {
       requestWith(
         Method.POST,
         "/users/me/settings",
-        body = Body.text("""{"name":"x"}""", MediaType.applicationJson)
+        body = Body.text("""{"name":"x"}""", MediaType.applicationJson),
+        headerPairs = List("Content-Type" -> "application/json")
       )
     )
     assertEquals(literalPost.status, StatusCode.Ok)

@@ -250,7 +250,12 @@ class RouterFeatureSpec extends FunSuite {
     // must reject what the resilient default accepts with a warning.
     val response = run(
       router.toHandler,
-      requestWith(Method.POST, "/strict", body = Body.text("""{"name":"x"}""", MediaType.applicationJson))
+      requestWith(
+        Method.POST,
+        "/strict",
+        body = Body.text("""{"name":"x"}""", MediaType.applicationJson),
+        headerPairs = List("Content-Type" -> "application/json")
+      )
     )
 
     assertEquals(response.status, StatusCode.BadRequest)
@@ -282,7 +287,12 @@ class RouterFeatureSpec extends FunSuite {
     val router = Router.builder.post("/resilient", handler).build.getOrElse(fail("build failed"))
     val response = run(
       router.toHandler,
-      requestWith(Method.POST, "/resilient", body = Body.text("""{"name":"x"}""", MediaType.applicationJson))
+      requestWith(
+        Method.POST,
+        "/resilient",
+        body = Body.text("""{"name":"x"}""", MediaType.applicationJson),
+        headerPairs = List("Content-Type" -> "application/json")
+      )
     )
 
     assertEquals(response.status, StatusCode.Ok)
@@ -595,7 +605,12 @@ class RouterFeatureSpec extends FunSuite {
     val router = Router.builder.post("/sse-warn", handler).build.getOrElse(fail("build failed"))
     val response = run(
       router.toHandler,
-      requestWith(Method.POST, "/sse-warn", body = Body.text("""{"name":"x"}""", MediaType.applicationJson))
+      requestWith(
+        Method.POST,
+        "/sse-warn",
+        body = Body.text("""{"name":"x"}""", MediaType.applicationJson),
+        headerPairs = List("Content-Type" -> "application/json")
+      )
     )
 
     assertEquals(response.status, StatusCode.Ok)

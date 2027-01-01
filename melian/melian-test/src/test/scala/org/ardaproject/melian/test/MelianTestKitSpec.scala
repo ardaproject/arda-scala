@@ -23,6 +23,11 @@ class MelianTestKitSpec extends FunSuite {
     def encode(value: String): JsonValue = JsonValue.Str(value)
   }
 
+  given Validator[String] with {
+    def validate(a: String): org.ardaproject.valar.ValidationResult[String] =
+      org.ardaproject.valar.ValidationResult.Valid(a)
+  }
+
   import org.ardaproject.melian.router.SaratiBridge.given
 
   private def bodyText(response: Response[Body]): String = response.body match {
@@ -52,6 +57,58 @@ class MelianTestKitSpec extends FunSuite {
     // The response body is JSON-encoded (quoted); contains verifies the round-trip of the
     // percent-encoded specials (&, =, and the form-space +).
     assert(bodyText(response).contains("a b&c=d:7"), s"Body: ${bodyText(response)}")
+  }
+
+  // --- JSON request helpers ---
+
+  test("post, put, patch, and query send Content-Type application/json and drive a Json route") {
+    val handler: Json[String] => Eru[Nothing, Ok[String]] =
+      (s: Json[String]) => Eru.succeed(Ok(s"got:$s"))
+
+    val router = org.ardaproject.melian.router.Router.builder
+      .post("/json", handler)
+      .put("/json", handler)
+      .patch("/json", handler)
+      .query("/json", handler)
+      .build
+      .getOrElse(fail("build failed"))
+
+    val responses = List(
+      ("post", MelianTestKit.post(router, "/json", "\"post\"")),
+      ("put", MelianTestKit.put(router, "/json", "\"put\"")),
+      ("patch", MelianTestKit.patch(router, "/json", "\"patch\"")),
+      ("query", MelianTestKit.query(router, "/json", "\"query\""))
+    )
+    responses.foreach { case (label, response) =>
+      assertEquals(response.status, StatusCode.Ok, s"$label response body: ${bodyText(response)}")
+      assert(bodyText(response).contains(s"got:$label"), s"$label body: ${bodyText(response)}")
+    }
+  }
+
+  test("JSON helpers keep a caller-supplied Content-Type header without adding a duplicate") {
+    val handler: Json[String] => Eru[Nothing, Ok[String]] =
+      (s: Json[String]) => Eru.succeed(Ok(s"got:$s"))
+
+    val router = org.ardaproject.melian.router.Router.builder
+      .post("/json", handler)
+      .build
+      .getOrElse(fail("build failed"))
+
+    val accepted = MelianTestKit.post(
+      router,
+      "/json",
+      "\"hi\"",
+      headers = List("content-type" -> "application/json")
+    )
+    assertEquals(accepted.status, StatusCode.Ok, s"Body: ${bodyText(accepted)}")
+
+    val rejected = MelianTestKit.post(
+      router,
+      "/json",
+      "\"hi\"",
+      headers = List("content-type" -> "text/plain")
+    )
+    assertEquals(rejected.status, StatusCode.UnsupportedMediaType, s"Body: ${bodyText(rejected)}")
   }
 
   // --- websocket helper ---

@@ -20,6 +20,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Request `Content-Type` validation for `Json[A]`, `Coded[A]`, and `Form[A]` parses the header with `MediaType.parse`, matches the declared media types case-insensitively with parameters ignored, and requires the header on non-empty bodies. Missing or unsupported media types answer 415; malformed syntax answers 400; a missing `Coded[A]` `Content-Type` no longer defaults to JSON.
+- `MelianTestKit.post`, `put`, `patch`, and `query` send `Content-Type: application/json` unless the caller supplies a `Content-Type` header, and `postForm` sends `Content-Type: application/x-www-form-urlencoded`.
 - **License** — moved from GPL-3.0-or-later to LGPL-3.0-or-later across the source tree,
   build metadata, and documentation. LGPL keeps the copyleft protection of the source while
   permitting applications to link and use the framework without license obligations on

@@ -34,24 +34,16 @@ object CodedBody {
   def decode[A](headers: Headers, body: Body, strict: Boolean = false)(using
     coded: CodedDecoder[A],
     validator: Validator[A]
-  ): Eru[RequestError, SaratiBridge.DecodeResult[A]] = {
-    val raw = headers.contentTypeRaw.getOrElse("").toLowerCase
-
+  ): Eru[RequestError, SaratiBridge.DecodeResult[A]] =
     if body.isEmpty then Eru.fail(RequestError.BodyMissing)
-    else if raw.contains("xml") then
-      decodeParsed[A, XmlNode](body, strict)(parseXmlRoot, xmlDepth)(coded.xml, validator)
-    else if raw.contains("yaml") then
-      decodeParsed[A, YamlValue](body, strict)(parseYamlRoot, yamlDepth)(coded.yaml, validator)
-    else if raw.contains("json") || raw.isEmpty then
-      decodeParsed[A, JsonValue](body, strict)(parseJsonText, jsonDepth)(coded.json, validator)
     else
-      Eru.fail(
-        RequestError.UnsupportedMediaType(
-          codedMediaTypes,
-          headers.contentTypeRaw.flatMap(parseMediaType)
-        )
-      )
-  }
+      ContentTypeValidation.require(headers, codedMediaTypes).flatMap { mediaType =>
+        if mediaType.mainType == "application" && mediaType.subType == "xml" then
+          decodeParsed[A, XmlNode](body, strict)(parseXmlRoot, xmlDepth)(coded.xml, validator)
+        else if mediaType.mainType == "application" && mediaType.subType == "yaml" then
+          decodeParsed[A, YamlValue](body, strict)(parseYamlRoot, yamlDepth)(coded.yaml, validator)
+        else decodeParsed[A, JsonValue](body, strict)(parseJsonText, jsonDepth)(coded.json, validator)
+      }
   private def parseJsonText(t: String): RumilResult[ParseError, JsonValue] = parseJson(t)
 
   private def parseXmlRoot(t: String): RumilResult[ParseError, XmlNode] =
@@ -141,12 +133,6 @@ object CodedBody {
     case YamlValue.Mapping(pairs) => if pairs.isEmpty then 1 else 1 + pairs.valuesIterator.map(yamlDepth).max
     case _ => 0
   }
-
-  private def parseMediaType(raw: String): Option[MediaType] =
-    MediaType.parse(raw).attempt.unsafeRunSync() match {
-      case org.ardaproject.eru.Result.Success(mt) => Some(mt)
-      case org.ardaproject.eru.Result.Failure(_) => None
-    }
 
   /** Reads a body's raw text without routing through `BodyDecoder[String]`, so a JSON body is not
     * decoded and re-encoded before the Coded dispatch parses the text. Mirrors the plain-text

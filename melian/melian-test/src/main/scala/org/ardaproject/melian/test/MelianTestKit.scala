@@ -63,21 +63,49 @@ object MelianTestKit {
   def delete(router: Router, path: String, headers: List[(String, String)] = Nil): Response[Body] =
     send(router, Method.DELETE, path, headers = headers)
 
+  private def withContentType(headers: List[(String, String)], value: String): List[(String, String)] =
+    if headers.exists((name, _) => name.equalsIgnoreCase("Content-Type")) then headers
+    else ("Content-Type" -> value) +: headers
+
   /** Convenience for POST requests with a JSON body. */
   def post(router: Router, path: String, jsonBody: String, headers: List[(String, String)] = Nil): Response[Body] =
-    send(router, Method.POST, path, body = Body.text(jsonBody, MediaType.applicationJson), headers = headers)
+    send(
+      router,
+      Method.POST,
+      path,
+      body = Body.text(jsonBody, MediaType.applicationJson),
+      headers = withContentType(headers, "application/json")
+    )
 
   /** Convenience for PUT requests with a JSON body. */
   def put(router: Router, path: String, jsonBody: String, headers: List[(String, String)] = Nil): Response[Body] =
-    send(router, Method.PUT, path, body = Body.text(jsonBody, MediaType.applicationJson), headers = headers)
+    send(
+      router,
+      Method.PUT,
+      path,
+      body = Body.text(jsonBody, MediaType.applicationJson),
+      headers = withContentType(headers, "application/json")
+    )
 
   /** Convenience for PATCH requests with a JSON body. */
   def patch(router: Router, path: String, jsonBody: String, headers: List[(String, String)] = Nil): Response[Body] =
-    send(router, Method.PATCH, path, body = Body.text(jsonBody, MediaType.applicationJson), headers = headers)
+    send(
+      router,
+      Method.PATCH,
+      path,
+      body = Body.text(jsonBody, MediaType.applicationJson),
+      headers = withContentType(headers, "application/json")
+    )
 
   /** Convenience for QUERY requests with a JSON body. */
   def query(router: Router, path: String, jsonBody: String, headers: List[(String, String)] = Nil): Response[Body] =
-    send(router, Method.QUERY, path, body = Body.text(jsonBody, MediaType.applicationJson), headers = headers)
+    send(
+      router,
+      Method.QUERY,
+      path,
+      body = Body.text(jsonBody, MediaType.applicationJson),
+      headers = withContentType(headers, "application/json")
+    )
 
   /** The text body of a response, or `None` if the body is not text. */
   def bodyText(response: Response[Body]): Option[String] = response.body match {
@@ -107,7 +135,8 @@ object MelianTestKit {
       router,
       Method.POST,
       path,
-      body = Body.text(body, MediaType("application", "x-www-form-urlencoded"))
+      body = Body.text(body, MediaType("application", "x-www-form-urlencoded")),
+      headers = List("Content-Type" -> "application/x-www-form-urlencoded")
     )
   }
 
