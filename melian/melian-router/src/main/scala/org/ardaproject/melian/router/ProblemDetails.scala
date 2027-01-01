@@ -10,6 +10,11 @@ import org.ardaproject.sarati.ast.json.{JsonValue, compactFormat, formatJson}
   * Produces `application/problem+json` responses from extraction, parsing, decoding, and validation
   * errors accumulated by the Girdle pipeline. Extraction entries render with `in`, `field`, and
   * `detail`; body entries render with `in: "body"`, a `stage` tag, and stage-specific fields.
+  *
+  * The renderer does not sanitize: [[Router]] applies the configured
+  * [[org.ardaproject.melian.ErrorSanitizer]] first. Production markers render through the ordinary
+  * detail fields (`unknown/unknown` for a redacted media type, `[redacted]` for a redacted Accept
+  * header).
   */
 object ProblemDetails {
 
@@ -19,6 +24,7 @@ object ProblemDetails {
   private val UnprocessableContent: StatusCode = StatusCode.UnprocessableContent
   private val NotAcceptable: StatusCode = StatusCode.NotAcceptable
 
+  /** Renders `error` as an `application/problem+json` response with its variant-specific status. */
   def render(error: RequestError): Response[Body] = {
     val (status, json) = error match {
       case RequestError.ExtractionFailed(errors) =>

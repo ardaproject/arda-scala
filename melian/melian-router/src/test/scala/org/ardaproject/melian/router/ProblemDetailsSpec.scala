@@ -167,7 +167,11 @@ class ProblemDetailsSpec extends FunSuite {
         Eru.succeed(Ok(cmd.name))
       }
 
-    val router = Router.builder.post("/workspaces/:workspaceId", handler).build.getOrElse(fail("build failed"))
+    // M11: this test asserts development-only parser details.
+    val router = Router.builder
+      .post("/workspaces/:workspaceId", handler)
+      .build(using ErrorSanitizer.development)
+      .getOrElse(fail("build failed"))
     val response = run(
       router.toHandler,
       requestWith(
@@ -633,12 +637,12 @@ class ProblemDetailsSpec extends FunSuite {
     )
   }
 
-  test("default sanitizer leaves Composite details unchanged") {
+  test("explicit development sanitizer leaves Composite details unchanged") {
     val error = RequestError.Composite(
       Vector(ExtractionError(ExtractionSource.Query, "page", "raw query detail")),
       Vector(RequestError.ParseFailed(List("raw parse detail")))
     )
-    val sanitized = summon[ErrorSanitizer].sanitize(error)
+    val sanitized = ErrorSanitizer.development.sanitize(error)
     assertEquals(sanitized, error)
   }
 }

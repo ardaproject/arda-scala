@@ -118,8 +118,13 @@ final class RouterBuilder private[router] (
       RouteMacros.addWebSocketRoute[H]('this, 'path, 'handler, 'wsConfig, 'operationId, 'summary, 'description, 'tags)
     }
 
+  /** Builds the router, using `ErrorSanitizer.production` when no sanitizer is supplied.
+    *
+    * Pass `ErrorSanitizer.development` explicitly to opt into detailed error responses:
+    * `build(using ErrorSanitizer.development)`.
+    */
   def build(using
-    sanitizer: org.ardaproject.melian.ErrorSanitizer = org.ardaproject.melian.ErrorSanitizer.development
+    sanitizer: org.ardaproject.melian.ErrorSanitizer = org.ardaproject.melian.ErrorSanitizer.production
   ): Either[String, Router] =
     RouteTrie.build(entries).map(trie => new Router(trie, sanitizer))
 

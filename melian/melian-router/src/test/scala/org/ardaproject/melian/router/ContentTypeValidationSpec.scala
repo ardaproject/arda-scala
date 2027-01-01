@@ -60,7 +60,10 @@ class ContentTypeValidationSpec extends FunSuite {
       s"Expected application/problem+json, got: ${response.body.mediaType}"
     )
 
-  private def jsonRouter(calls: AtomicInteger): Router =
+  private def jsonRouter(
+    calls: AtomicInteger,
+    sanitizer: ErrorSanitizer = ErrorSanitizer.production
+  ): Router =
     Router.builder
       .post(
         "/json",
@@ -69,7 +72,7 @@ class ContentTypeValidationSpec extends FunSuite {
           Eru.succeed(Ok(s"json:$s")): Eru[Nothing, Ok[String]]
         }
       )
-      .build
+      .build(using sanitizer)
       .getOrElse(fail("build failed"))
 
   // --- Json ---
@@ -119,7 +122,8 @@ class ContentTypeValidationSpec extends FunSuite {
 
   test("Json[A] rejects malformed Content-Type with 400 DecodeFailed naming Content-Type") {
     val calls = new AtomicInteger(0)
-    val router = jsonRouter(calls)
+    // M11: this test asserts development-only error details.
+    val router = jsonRouter(calls, ErrorSanitizer.development)
     List("not-a-media-type", "application/").foreach { contentType =>
       val response = run(
         router.toHandler,
@@ -154,7 +158,10 @@ class ContentTypeValidationSpec extends FunSuite {
 
   // --- Coded ---
 
-  private def codedRouter(calls: AtomicInteger): Router =
+  private def codedRouter(
+    calls: AtomicInteger,
+    sanitizer: ErrorSanitizer = ErrorSanitizer.production
+  ): Router =
     Router.builder
       .post(
         "/coded",
@@ -163,7 +170,7 @@ class ContentTypeValidationSpec extends FunSuite {
           Eru.succeed(Ok(s"coded:$s")): Eru[Nothing, Ok[String]]
         }
       )
-      .build
+      .build(using sanitizer)
       .getOrElse(fail("build failed"))
 
   test("Coded[A] accepts case variants and parameters for JSON, XML, and YAML") {
@@ -220,7 +227,8 @@ class ContentTypeValidationSpec extends FunSuite {
 
   test("Coded[A] rejects malformed Content-Type with 400 DecodeFailed naming Content-Type") {
     val calls = new AtomicInteger(0)
-    val router = codedRouter(calls)
+    // M11: this test asserts development-only error details.
+    val router = codedRouter(calls, ErrorSanitizer.development)
     List("not-a-media-type", "application/").foreach { contentType =>
       val response = run(
         router.toHandler,
@@ -246,7 +254,10 @@ class ContentTypeValidationSpec extends FunSuite {
     def validate(a: LoginForm): ValidationResult[LoginForm] = ValidationResult.Valid(a)
   }
 
-  private def formRouter(calls: AtomicInteger): Router =
+  private def formRouter(
+    calls: AtomicInteger,
+    sanitizer: ErrorSanitizer = ErrorSanitizer.production
+  ): Router =
     Router.builder
       .post(
         "/form",
@@ -255,7 +266,7 @@ class ContentTypeValidationSpec extends FunSuite {
           Eru.succeed(Ok(s"form:${f.username}")): Eru[Nothing, Ok[String]]
         }
       )
-      .build
+      .build(using sanitizer)
       .getOrElse(fail("build failed"))
 
   test("Form[A] accepts case variants and parameters in Content-Type") {
@@ -305,7 +316,8 @@ class ContentTypeValidationSpec extends FunSuite {
 
   test("Form[A] rejects malformed Content-Type with 400 DecodeFailed naming Content-Type") {
     val calls = new AtomicInteger(0)
-    val router = formRouter(calls)
+    // M11: this test asserts development-only error details.
+    val router = formRouter(calls, ErrorSanitizer.development)
     val response = run(
       router.toHandler,
       requestWith(Method.POST, "/form", Body.text("username=alice"), Some("not-a-media-type"))

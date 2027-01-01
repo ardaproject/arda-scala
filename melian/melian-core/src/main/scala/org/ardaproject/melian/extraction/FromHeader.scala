@@ -17,9 +17,6 @@ object FromHeader {
 
   def apply[A](using ev: FromHeader[A]): FromHeader[A] = ev
 
-  private def headerError(header: String, message: String, expected: String, actual: String): ExtractionError =
-    ExtractionError(ExtractionSource.Header, header, message, Some(expected), Some(actual))
-
   final case class Authorization(value: String) derives CanEqual
 
   given FromHeader[Authorization] with {
@@ -28,6 +25,12 @@ object FromHeader {
       Eru.succeed(Authorization(value))
   }
 
+  /** A parsed bearer token from the `Authorization` header.
+    *
+    * A value that is not prefixed with `Bearer ` fails with the fixed format hint
+    * `expected = Some("Bearer <token>")` and `actual = None`; the client-supplied Authorization
+    * value never appears in the error, under either sanitizer mode.
+    */
   final case class BearerToken(token: String) derives CanEqual
 
   given FromHeader[BearerToken] with {
@@ -35,7 +38,16 @@ object FromHeader {
     def parse(value: String): Eru[ExtractionError, BearerToken] =
       value match {
         case s"Bearer $token" => Eru.succeed(BearerToken(token))
-        case _ => Eru.fail(headerError("Authorization", "expected Bearer token", "Bearer <token>", value.take(20)))
+        case _ =>
+          Eru.fail(
+            ExtractionError(
+              ExtractionSource.Header,
+              "Authorization",
+              "expected Bearer token",
+              Some("Bearer <token>"),
+              None
+            )
+          )
       }
   }
 

@@ -1,22 +1,30 @@
 package org.ardaproject.melian
 
+import org.ardaproject.eru.http.MediaType
+
 /** Controls how much detail error responses expose to clients.
   *
-  * In development, full error details (type names, field paths, parser state) aid debugging. In
-  * production, these details can leak internal architecture to attackers.
+  * Production is the default for routers and server entry points. It hides client-supplied values
+  * and internal parser or decoder details. Development passes error details through unchanged and
+  * is an explicit opt-in value, not an implicit given.
   */
 trait ErrorSanitizer {
+
+  /** Transforms `error` before it is rendered to the client. */
   def sanitize(error: RequestError): RequestError
 }
 
 object ErrorSanitizer {
 
-  /** Development mode: pass all error details through unchanged. */
-  given development: ErrorSanitizer with {
-    def sanitize(error: RequestError): RequestError = error
-  }
-
-  /** Production mode: strip internal type names and parser state from errors. */
+  /** Production mode: strips internal type names, parser state, and client-supplied values from
+    * errors while preserving source, field, validation path and message, and server-side expected
+    * media types.
+    *
+    * Redaction markers: an unsupported media type replaces the client media type with
+    * `MediaType("unknown", "unknown")` while keeping `actual = None` unchanged; an unacceptable
+    * `Accept` header is replaced with `"[redacted]"`. `Composite` body errors are sanitized
+    * recursively.
+    */
   val production: ErrorSanitizer = new ErrorSanitizer {
     def sanitize(error: RequestError): RequestError = error match {
       case RequestError.ExtractionFailed(errors) =>
@@ -27,10 +35,18 @@ object ErrorSanitizer {
         RequestError.DecodeFailed(List("Invalid request body structure"))
       case RequestError.ValidationFailed(errors) =>
         RequestError.ValidationFailed(errors.map(e => e.copy(code = None)))
+      case RequestError.BodyMissing =>
+        RequestError.BodyMissing
+      case RequestError.UnsupportedMediaType(expected, actual) =>
+        RequestError.UnsupportedMediaType(expected, actual.map(_ => redactedMediaType))
+      case RequestError.NotAcceptable(supported, _) =>
+        RequestError.NotAcceptable(supported, redactedAcceptHeader)
       case RequestError.Composite(extraction, body) =>
         RequestError.Composite(sanitizeExtraction(extraction), body.map(sanitize))
-      case other => other
     }
+
+    private val redactedMediaType: MediaType = MediaType("unknown", "unknown")
+    private val redactedAcceptHeader: String = "[redacted]"
 
     private def sanitizeExtraction(errors: Vector[ExtractionError]): Vector[ExtractionError] =
       errors.map(e =>
@@ -46,5 +62,16 @@ object ErrorSanitizer {
       case ExtractionSource.Query => "Invalid query parameter"
       case ExtractionSource.Header => "Invalid header value"
     }
+  }
+
+  /** Development mode: explicit opt-in that passes all error details through unchanged.
+    *
+    * `Header[BearerToken]` parse errors still omit the client Authorization value because the
+    * extractor does not put it in the error. Pass `ErrorSanitizer.development` explicitly:
+    * `Router.builder...build(using ErrorSanitizer.development)` or
+    * `Router.fromRoutes(routes)(using ErrorSanitizer.development)`.
+    */
+  val development: ErrorSanitizer = new ErrorSanitizer {
+    def sanitize(error: RequestError): RequestError = error
   }
 }

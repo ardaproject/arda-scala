@@ -418,7 +418,11 @@ Errors from all pipeline stages coexist in a single response. Path, query, and h
 }
 ```
 
-A validation entry carries `{"in": "body", "stage": "validation", "path": "email", "detail": "must not be empty"}` and an optional `code`. The status is 400 when any extraction, parse, decode, or body-missing error exists. It is 422 only when the body parsed and decoded and every failure is a validation error. Unsupported media types answer 415 and unacceptable `Accept` headers answer 406. The OpenAPI `ProblemDetails` schema alignment for these entry variants follows in M16, and the remaining production sanitizer rules follow in M11.
+A validation entry carries `{"in": "body", "stage": "validation", "path": "email", "detail": "must not be empty"}` and an optional `code`. The status is 400 when any extraction, parse, decode, or body-missing error exists. It is 422 only when the body parsed and decoded and every failure is a validation error. Unsupported media types answer 415 and unacceptable `Accept` headers answer 406. The OpenAPI `ProblemDetails` schema alignment for these entry variants follows in M16.
+
+Routers and server entry points render `RequestError` through `ErrorSanitizer.production` by default: `Router.builder...build` and `Router.fromRoutes` default to it, and `MelianServer` entry points serve `router.toHandler` without replacing the router's sanitizer. `ErrorSanitizer.development` is an explicit opt-in value, not an implicit given: pass `build(using ErrorSanitizer.development)` or `fromRoutes(routes)(using ErrorSanitizer.development)`.
+
+Production sanitization replaces each extraction message with its generic source message (`Invalid path parameter`, `Invalid query parameter`, `Invalid header value`) and clears `expected` and `actual` while keeping `source` and `field`; replaces parse and decode details with `Malformed request body` and `Invalid request body structure`; strips validation `code` while keeping `path` and `message`; leaves `BodyMissing` and `UnsupportedMediaType(expected, None)` unchanged; replaces a client media type in `UnsupportedMediaType(expected, Some(_))` with `MediaType("unknown", "unknown")` while keeping `expected`; replaces the `Accept` header in `NotAcceptable` with `[redacted]` while keeping `supported`; and recurses into every `Composite` body error. `Header[BearerToken]` parse errors carry `actual = None` and the fixed `Bearer <token>` format hint in both sanitizer modes, so the client Authorization value does not appear in error data.
 
 ## 6. The Reverse Girdle: Outbound Response Pipeline
 
@@ -493,6 +497,8 @@ The default `ProblemDetailsRenderer` produces RFC 9457 JSON:
   "detail": "Workspace abc-123 does not exist"
 }
 ```
+
+`Router` renders `RequestError` through `ProblemDetails.render` after applying the router's `ErrorSanitizer`: `ErrorSanitizer.production` by default, with `ErrorSanitizer.development` an explicit opt-in for detailed diagnostics. `ProblemDetails.render` itself does not sanitize; the production redaction markers (`unknown/unknown` and `[redacted]`) render through the ordinary detail fields.
 
 ## 7. Execution Model
 

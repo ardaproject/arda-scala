@@ -21,6 +21,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Error sanitization is production-safe by default for `Router.builder...build`, `Router.fromRoutes`, and server entry points: production replaces extraction `expected`/`actual` with generic source messages, replaces parse and decode details, strips validation `code`, redacts client media types as `unknown/unknown` in 415 responses, redacts the `Accept` header as `[redacted]` in 406 responses, and recurses into `Composite` body errors. `ErrorSanitizer.development` is an explicit opt-in value rather than an implicit given; pass `build(using ErrorSanitizer.development)` or `fromRoutes(routes)(using ErrorSanitizer.development)` for detailed diagnostics.
 - Request `Content-Type` validation for `Json[A]`, `Coded[A]`, and `Form[A]` parses the header with `MediaType.parse`, matches the declared media types case-insensitively with parameters ignored, and requires the header on non-empty bodies. Missing or unsupported media types answer 415; malformed syntax answers 400; a missing `Coded[A]` `Content-Type` no longer defaults to JSON.
 - `MelianTestKit.post`, `put`, `patch`, and `query` send `Content-Type: application/json` unless the caller supplies a `Content-Type` header, and `postForm` sends `Content-Type: application/x-www-form-urlencoded`.
 - **License** — moved from GPL-3.0-or-later to LGPL-3.0-or-later across the source tree,
@@ -30,6 +31,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- `Header[BearerToken]` parse failures omit `actual` (`None`) and keep only the fixed `Bearer <token>` format hint and `Authorization` field, so the client Authorization value and its first 20 characters never appear in error data under either sanitizer mode.
 - Direct responses now set `Content-Type` from the body media type when no header is already present: RFC 9457 problem documents, router 404, WebSocket 426, health liveness and readiness, CSRF 403, rate-limit 429, drain 503, OpenAPI spec and Swagger UI, and StaticFiles bad requests. Responses that already set a negotiated, static-file, error-page, or SSE `Content-Type`, and empty-body responses such as 405, are unchanged.
 - Explicit `Created(body, Some(uri))` responses preserve the supplied URI in the `Location` header,
   including scheme, authority, path, query, and fragment, instead of keeping only the path.
