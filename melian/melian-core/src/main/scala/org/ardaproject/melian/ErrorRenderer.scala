@@ -5,8 +5,11 @@ import org.ardaproject.eru.http.{Body, Response}
 
 /** Typeclass for rendering domain errors into HTTP responses.
   *
-  * Resolved as a single global given. A handler whose error type is `Nothing` cannot fail, so it is
-  * covered by the no-op [[ErrorRenderer.Nothing]] instance.
+  * Route macros resolve renderers in three tiers: an `ErrorRenderer[E]` given in scope at the route
+  * registration site (endpoint tier), the builder-level renderer active at registration
+  * (`RouterBuilder.errorRenderer`, group/global tier), and the built-in problem-details 500
+  * fallback. A handler whose error type is `Nothing` cannot fail, so it is covered by the no-op
+  * [[ErrorRenderer.Nothing]] instance.
   */
 trait ErrorRenderer[E] {
   def render(error: E): Eru[Nothing, Response[Body]]

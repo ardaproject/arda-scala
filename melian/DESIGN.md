@@ -26,18 +26,20 @@ eru-http's `Method` is an opaque type with semantic extension methods:
 
 ```scala
 // These are properties of the HTTP method itself, not configuration
-method.isSafe            // GET, HEAD, OPTIONS, TRACE
-method.isIdempotent      // GET, HEAD, PUT, DELETE, OPTIONS, TRACE
-method.allowsRequestBody // false for GET, HEAD, DELETE, TRACE
-method.requiresRequestBody // true for POST, PUT, PATCH
-method.expectsResponseBody // false for HEAD
-method.isCacheable       // GET, HEAD, POST (with explicit headers)
+method.isSafe            // GET, HEAD, OPTIONS, TRACE, QUERY
+method.isIdempotent      // GET, HEAD, PUT, DELETE, OPTIONS, TRACE, QUERY
+method.allowsRequestBody // false for GET, HEAD, DELETE, TRACE; true for POST, PUT, PATCH, QUERY, OPTIONS
+method.isCacheable       // GET, HEAD, QUERY (POST needs explicit freshness information)
 ```
 
-Melian uses these at compile time:
-- `POST /workspaces` with `requiresRequestBody = true` -> a `Json[A]` parameter is required
-- `GET /workspaces/:id` with `allowsRequestBody = false` -> a `Json[A]` parameter is a compile error
-- `HEAD /workspaces/:id` with `expectsResponseBody = false` -> the return type must not carry a body
+`eru-http` exposes no body-required or HEAD response-body predicate. Melian applies
+the method constraints in `RouteMacros.verifyMethodConstraints`, which hardcodes allows-body
+false for `GET`, `HEAD`, `DELETE`, and `TRACE`, and requires-body true for `POST`, `PUT`,
+`PATCH`, and `QUERY`:
+- `POST /workspaces` requires a request-body marker (`Json[A]`, `Coded[A]`, `Form[A]`, or `BodyStream`)
+- `GET /workspaces/:id` rejects every request-body marker at compile time
+- a handler declares at most one request-body marker among `Json[A]`, `Coded[A]`, `Form[A]`, and `BodyStream` (M26)
+- `HEAD` responses are derived from `GET`, and `Router.toHandler` strips the response body at runtime while preserving `Content-Length` (RFC 9110 Section 9.3.2); there is no compile-time response-body predicate for `HEAD`
 
 ### StatusCode Semantics
 
@@ -236,12 +238,14 @@ error: Cannot bind POST /workspaces/:workspaceId to createWorkspace:
 
 ### Phase 2: Method Constraint Verification
 
-The macro knows the HTTP method from the router method (`.post(...)` -> `POST`). It verifies:
+The macro knows the HTTP method from the router method (`.post(...)` -> `POST`).
+`RouteMacros.verifyMethodConstraints` hardcodes `allowsBody = false` for `GET`, `HEAD`,
+`DELETE`, and `TRACE` and `requiresBody = true` for `POST`, `PUT`, `PATCH`, and `QUERY`:
 
-- If `method.requiresRequestBody`: at least one body marker (`Json[A]`, `Coded[A]`, `Form[A]`, or `BodyStream`) must be present
-- If `!method.allowsRequestBody`: no body markers may be present
-- If `!method.expectsResponseBody`: the return type must not carry a body (`NoContent`, `SeeOther`, etc.)
+- A disallowed body marker (for example `Json[A]`, `Coded[A]`, `Form[A]`, or `BodyStream` on `GET`) is a compile error
+- A required body marker missing from `POST`, `PUT`, `PATCH`, or `QUERY` is a compile error
 - A handler declares at most one request-body marker among `Json[A]`, `Coded[A]`, `Form[A]`, and `BodyStream`; more than one is a compile error that lists the markers and suggests moving other values to path, query, or header parameters (M26)
+- `HEAD` response bodies are stripped at runtime by `Router.toHandler` with `Content-Length` preserved, not rejected by a compile-time response-body predicate
 
 The M23 increments add request streaming through `BodyStream`, the first-class response
 streaming/trailer wrapper `StreamResponse`, middleware-aware `start` and `withAcme` overloads, and
@@ -319,7 +323,7 @@ The same macro invocation that generates extractors also generates OpenAPI metad
 4. Response schema from the response type's body parameter via `Mirror`
 5. Error response schemas from the endpoint's error type (`E` in `Endpoint[E, A]`)
 
-This metadata is accumulated into a compile-time registry and materialized as an OpenAPI 3.1 specification. Because the schema is extracted from the same types the compiler enforces, the specification cannot drift from the implementation.
+This metadata is accumulated into a compile-time registry and materialized as an OpenAPI 3.1 specification. The schema is generated from the same types the compiler enforces, with known open and lossy mappings: `Map` and unsupported or unknown types emit an inline open `{}` schema; `BigInt` and `BigDecimal` emit `DoubleSchema` (`number`) without precision modeling; raw `Body` and `Ok[Body]` emit an open `{}` schema; `StreamResponse` and `BodyStream` emit open `*/*` content with a `{}` schema. Components reject duplicate names and the reserved names `FieldError` and `ProblemDetails`, and nested component fields reference the assembled component registry. M16 and M17 tests validate the emitted specification; the generated spec does not claim exact mappings for those open or lossy cases.
 
 Schemas can be enriched with descriptions, examples, and constraints via Scala 3 annotations:
 
@@ -351,7 +355,7 @@ The compile-time-generated extractor pulls path segments, query parameters, and 
 For `Json[A]` / `Coded[A]` parameters, the request `Content-Type` is validated first (see Section 10.2), then the request body string is parsed via Rumil:
 
 ```
-String -> Result[ParseError, JsonValue]   (or XmlNode, TomlDocument, YamlDocument)
+String -> Result[ParseError, JsonValue]   (or XmlNode, YamlDocument)
 ```
 
 Rumil produces Sarati's AST types directly (they share types -- e.g., `org.ardaproject.sarati.ast.json.JsonValue`). Parse errors carry line, column, and offset information via Rumil's `Location` type. After parsing, JSON, XML, and YAML request bodies are checked iteratively against a shared maximum nesting depth of 64; deeper payloads fail with a typed `DecodeFailed` (HTTP 400 `application/problem+json`) without a `StackOverflowError`.
@@ -390,7 +394,7 @@ The `JsonValue` AST is decoded into the target case class via Sarati's macro-der
 JsonValue -> Result[DecodeError, T]
 ```
 
-Sarati reports missing fields, type mismatches, and invalid values with field paths. The `AstStruct[JsonValue]` typeclass bridges the JSON AST to Sarati's format-agnostic decoding logic, meaning the same decoder derivation works for TOML, YAML, and XML ASTs.
+Sarati reports missing fields, type mismatches, and invalid values with field paths. The `AstStruct[JsonValue]` typeclass bridges the JSON AST to Sarati's format-agnostic decoding logic, meaning the same decoder derivation works for YAML and XML ASTs. TOML exists as an upstream Rumil parser and Sarati AST capability, not as a Melian request-body pipeline format: Melian's `Coded[A]` dispatch supports JSON, XML, and YAML only.
 
 ### Stage 6: Valar (Domain)
 
@@ -434,7 +438,7 @@ Errors from all pipeline stages coexist in a single response. Path, query, and h
 }
 ```
 
-A validation entry carries `{"in": "body", "stage": "validation", "path": "email", "detail": "must not be empty"}` and an optional `code`. The status is 400 when any extraction, parse, decode, or body-missing error exists. It is 422 only when the body parsed and decoded and every failure is a validation error. Unsupported media types answer 415 and unacceptable `Accept` headers answer 406. The OpenAPI `ProblemDetails` schema alignment for these entry variants follows in M16.
+A validation entry carries `{"in": "body", "stage": "validation", "path": "email", "detail": "must not be empty"}` and an optional `code`. The status is 400 when any extraction, parse, decode, or body-missing error exists. It is 422 only when the body parsed and decoded and every failure is a validation error. Unsupported media types answer 415 and unacceptable `Accept` headers answer 406. OpenAPI `ProblemDetails` and `FieldError` schemas align with these entry variants (M16).
 
 Routers and server entry points render `RequestError` through `ErrorSanitizer.production` by default: `Router.builder...build` and `Router.fromRoutes` default to it, and `MelianServer` entry points serve `router.toHandler` without replacing the router's sanitizer. `ErrorSanitizer.development` is an explicit opt-in value, not an implicit given: pass `build(using ErrorSanitizer.development)` or `fromRoutes(routes)(using ErrorSanitizer.development)`.
 
@@ -515,6 +519,8 @@ The default `ProblemDetailsRenderer` produces RFC 9457 JSON:
 ```
 
 `Router` renders `RequestError` through `ProblemDetails.render` after applying the router's `ErrorSanitizer`: `ErrorSanitizer.production` by default, with `ErrorSanitizer.development` an explicit opt-in for detailed diagnostics. `ProblemDetails.render` itself does not sanitize; the production redaction markers (`unknown/unknown` and `[redacted]`) render through the ordinary detail fields.
+
+Handler-propagated `HttpError` values follow the domain-error path: the endpoint `ErrorRenderer[E]` given, the builder renderer when defined for the value, or the built-in 500 problem+json fallback. Without an explicit `ErrorRenderer[HttpError]` given, a handler-propagated `HttpError.PayloadTooLarge` therefore renders as the built-in 500 response; a caller that wants a specific status supplies a renderer (the M23 live cap test uses a test-local `ErrorRenderer[HttpError]` for 413). Server-level parser and `eru-http` errors, such as HTTP/2 `RST_STREAM` handling or server-level `PayloadTooLarge` mapping, are documented in `eru-http`.
 
 ## 7. Execution Model
 
@@ -726,7 +732,7 @@ Rumil's resilient parser and lossless syntax trees (GreenNode/RedTree) compose n
 
 **Decision: Automatic derivation from the matched template, with explicit override.**
 
-Automatic `Created` Location derivation uses the matched path template and the decoded request path parameter values. Each template parameter is replaced by its request value, percent-encoded as an RFC 3986 path segment; literal template segments are copied unchanged. A template with no path parameters, such as `POST /workspaces`, derives `/workspaces`. No response-body identifier extraction or `HasId` typeclass exists: the macro does not read the `Created[A]` body to build the `Location` header.
+Automatic `Created` Location derivation uses the matched path template and the decoded request path parameter values. Each template parameter is replaced by its request value, percent-encoded as an RFC 3986 path segment; literal template segments are copied unchanged. A template with no path parameters, such as `POST /workspaces`, derives `/workspaces`. No response-body identifier extraction exists: the macro does not read the `Created[A]` body to build the `Location` header.
 
 For a resource URI that differs from the creation path, or when the response should carry scheme, authority, query, or fragment, the handler passes an explicit `Uri`:
 
@@ -996,22 +1002,18 @@ Produces eru-http middleware that handles preflight `OPTIONS` requests and sets 
 
 ### 14.3 Health and Readiness Endpoints
 
-Implemented as the `Health` object in `melian-server`: `Health.livenessHandler` and `Health.readinessHandler`, composed with `Health.middleware`.
+Implemented as the `Health` object in `melian-server`: `Health.livenessHandler`, `Health.readinessHandler`, and `Health.middleware`.
 
 Standard health check endpoints for orchestrators (Kubernetes, Docker, load balancers):
 
 ```scala
-val app = Router.builder
-  .health("/health", () => Eru.succeed(HealthStatus.healthy))
-  .ready("/ready", () => for {
-    db <- checkDatabase()
-    cache <- checkRedis()
-  } yield ReadinessStatus(db, cache))
-  .post("/api/users", createUser)
-  .build
+val app = Health.middleware(
+  Health.Config(livenessPath = "/health", readinessPath = "/ready"),
+  isReady = () => Eru.succeed(true)
+)(router.toHandler)
 ```
 
-Health returns 200/503. Readiness returns 200 with component status or 503 with details. Both produce `Response[Body]` via eru-http's factories.
+`livenessHandler` answers 200 with plain text `ok` at the liveness path for `GET`; `readinessHandler` answers 200 with plain text `ok` when the readiness check returns `true` and 503 with plain text `not ready` when it returns `false`. `Health.middleware` runs liveness and readiness ahead of the router handler and passes unmatched requests through. The responses are plain `eru-http` handlers and set `Content-Type` from `Body.mediaType`.
 
 ### 14.4 Structured Request Logging
 
@@ -1082,6 +1084,10 @@ Forbidden. The comparison is constant-time.
 JavaScript read the CSRF cookie directly (readable-cookie mode); this removes the `HttpOnly` XSS
 mitigation for the token.
 
+`Csrf.Config` does not validate `tokenResponseHeader` at construction. An invalid header name or
+value fails when the middleware sets the response header with `HttpError.InvalidResponse` on a safe
+request.
+
 ### 14.7 Session Management
 
 Implemented as `Session` in `melian-server`:
@@ -1133,6 +1139,12 @@ failure, a synchronous throw while constructing the handler, and a defect escapi
 effect. Persistence and cookie updates run after `Session.current` is cleared, so store operations
 do not observe the handle.
 
+`Session.Config.maxAge` is validated at construction, but direct calls to
+`InMemorySessionStore.save` with a non-positive or non-finite `ttl` are not validated by the store;
+the middleware path supplies the validated `maxAge`. The store's hard entry cap and cleanup
+guarantee are derived from the implementation (atomic slot reservation and the request finalizer),
+not from a concurrency stress measurement.
+
 ### 14.8 Rate Limiting
 
 Implemented as `RateLimit` in `melian-server` (fixed window per key):
@@ -1155,9 +1167,10 @@ as a hard cap on tracked keys. When a new key arrives at the cap, the store firs
 whose last hit is at least one full window old. If no expired window can be evicted, the request
 answers 429 `Limited` with `Retry-After` set to the seconds until the earliest tracked window can be
 evicted, and the new key is not inserted. Existing tracked windows keep their counts across cap
-rejections and unrelated evictions. `maxTrackedKeys`, `limit`, and `window` must be positive, and
-`window` must be finite; construction rejects other values with `IllegalArgumentException`. The
-rejection-versus-eviction policy may become configurable later.
+rejections and unrelated evictions. `maxTrackedKeys` on `InMemoryRateLimitStore` must be positive,
+`limit` must be positive, and `window` must be positive and finite; construction rejects other
+values with `IllegalArgumentException`. The rejection-versus-eviction policy may become
+configurable later.
 
 ### 14.9 Graceful Shutdown
 
@@ -1216,7 +1229,7 @@ Melian is the backend, Rem is the frontend. They share the Arda ecosystem but ha
 - Melian generates OpenAPI 3.1 from endpoint types at compile time
 - A Dart code generator reads the OpenAPI spec and produces typed client functions
 - Rem components consume the typed data directly
-- The API contract cannot drift from the implementation: both sides derived from the same types
+- Both sides derive from the same endpoint types, so the OpenAPI contract tracks the implementation; the known open and lossy schema mappings listed in Section 4, Phase 6 remain
 
 ```
 Melian endpoint types  ──compile──>  OpenAPI 3.1 spec
@@ -1226,7 +1239,7 @@ Melian endpoint types  ──compile──>  OpenAPI 3.1 spec
                                      Dart client    ──>  Rem components
 ```
 
-The integration point is the OpenAPI spec, a standard format that any tool can consume. The Arda-specific optimization is that both ends use Rumil parsers and Sarati codecs, so the type mappings are exact. But a React frontend reading the same OpenAPI spec works equally well.
+The integration point is the OpenAPI spec, a standard format that any tool can consume. The Arda-specific optimization is that both ends use Rumil parsers and Sarati codecs, so most type mappings align directly; OpenAPI generation still applies the open and lossy mappings listed in Section 4, Phase 6. But a React frontend reading the same OpenAPI spec works equally well.
 
 ### Melian + eru-http
 
@@ -1252,13 +1265,11 @@ Both ecosystems use Rumil parsers for the same formats:
 | XML | `parseXml` | `parseXml` |
 | Markdown | none | `parseMarkdown` (652/652 CommonMark) |
 
-The parsers produce typed ASTs (`JsonValue`, `YamlDocument`, `MdDocument`, etc.) that both ecosystems consume directly. Sarati decodes these ASTs into application types on both sides.
+The parsers produce typed ASTs (`JsonValue`, `YamlDocument`, `MdDocument`, etc.) that both ecosystems consume directly. Sarati decodes these ASTs into application types on both sides. TOML appears here as an upstream Rumil parser and Sarati AST capability; Melian's `Coded[A]` request-body dispatch supports JSON, XML, and YAML only and has no TOML body marker.
 
 ## 16. Additional Design Decisions (Resolved via Codebase Analysis)
 
 ### 16.1 Format-Agnostic Body Decoding
-
-> Implementation note: both `Json[A]` (JSON-only) and `Coded[A]` (Content-Type dispatch across JSON, XML, YAML) exist. `Coded[A]` requires all three decoders, bundled as `CodedDecoder[A]` (derive with `CodedDecoder.derived`), rather than a JSON-only baseline.
 
 **Discovery: Sarati's `Decoder` is format-agnostic by design.**
 
@@ -1278,9 +1289,11 @@ Rumil has parsers producing each of these AST types:
 
 And both ecosystems have formatters for the reverse direction (`formatJson`, `formatXml`, `formatTomlValue`).
 
-**Decision: Replace `Json[A]` with a unified `Coded[A]` marker.**
+**Decision: keep `Json[A]` as a JSON-only marker and `Coded[A]` as Content-Type dispatch.**
 
-`Coded[A]` tells the framework: "decode this body using the Rumil -> Sarati -> Valar pipeline, dispatching on Content-Type." At runtime:
+`Json[A]` remains a separate JSON-only marker and requires `application/json`; it is not an alias for
+`Coded[A]`. `Coded[A]` tells the framework to decode the body through the Rumil -> Sarati -> Valar
+pipeline, dispatching on `Content-Type`. At runtime:
 
 ```
 Content-Type: application/json -> parseJson -> Decoder[JsonValue, A]
@@ -1288,24 +1301,34 @@ Content-Type: application/xml  -> parseXml  -> Decoder[XmlNode, A]
 Content-Type: application/yaml -> parseYaml -> Decoder[YamlValue, A]
 ```
 
-The header is parsed and matched case-insensitively on type and subtype with parameters ignored. A missing header or an unsupported media type answers 415; malformed syntax answers 400. A missing `Content-Type` does not default to JSON.
+The header is parsed with `MediaType.parse` and matched case-insensitively on type and subtype with
+parameters ignored. A missing header or an unsupported media type answers 415
+`UnsupportedMediaType`; malformed syntax answers 400 `DecodeFailed`. A missing `Coded[A]`
+`Content-Type` does not default to JSON.
 
-At compile time, the macro verifies that `Decoder[JsonValue, A]` exists (JSON is always required as the baseline). If the user also provides `Decoder[XmlNode, A]`, `Decoder[YamlValue, A]`, etc., those formats are automatically supported. Since `Decoder.derived` uses the same macro for all formats, the user can derive multiple decoders with minimal boilerplate:
+At compile time, `Coded[A]` requires all three decoders (JSON, XML, and YAML). They can be bundled
+as `CodedDecoder[A]` (derive with `CodedDecoder.derived`, or wrap explicit decoders with
+`CodedDecoder.fromDecoders`), or supplied as the three individual `Decoder` instances, which the
+macro bundles as a fallback. Because `Decoder.derived` uses the same macro for all formats,
+`CodedDecoder.derived` derives all three from one case class:
 
 ```scala
 case class CreateWorkspaceCommand(name: String, description: Option[String])
 
-// One derivation per format -- same macro, different AST type
-given Decoder[JsonValue, CreateWorkspaceCommand] = Decoder.derived
-given Decoder[XmlNode, CreateWorkspaceCommand] = Decoder.derived   // opt-in XML support
-given Decoder[YamlValue, CreateWorkspaceCommand] = Decoder.derived  // opt-in YAML support
+given CodedDecoder[CreateWorkspaceCommand] = CodedDecoder.derived
 ```
 
-The `Json[A]` marker is a separate JSON-only marker that requires `application/json`; it is not an alias for `Coded[A]`. `Form[A]` requires `application/x-www-form-urlencoded`, answering 415 when the header is missing or names another media type and 400 when the syntax is malformed.
+`Form[A]` requires `application/x-www-form-urlencoded`, answering 415 when the header is missing or
+names another media type and 400 when the syntax is malformed. Melian's `Coded` request-body
+pipeline supports JSON, XML, and YAML only. TOML appears in the Sarati `AstStruct` and Rumil parser
+lists as an upstream parser capability; Melian has no TOML body marker or `Coded` dispatch.
 
-For response encoding, the same principle applies: `Encoder[A, JsonValue]` is the baseline. If `Encoder[A, XmlNode]` exists and the client sends `Accept: application/xml`, the framework dispatches accordingly. Rumil's `formatJson`/`formatXml` handle serialization to strings.
+For response encoding, the same principle applies: `Encoder[A, JsonValue]` is the baseline. If
+`Encoder[A, XmlNode]` exists and the client sends `Accept: application/xml`, the framework
+dispatches accordingly. Rumil's `formatJson`/`formatXml` handle serialization to strings.
 
-Sarati's `FieldTransformer` (SnakeCase, KebabCase, ScreamingSnakeCase) is also available for field name mapping when the wire format uses a different convention than Scala camelCase.
+Sarati's `FieldTransformer` (SnakeCase, KebabCase, ScreamingSnakeCase) is also available for field
+name mapping when the wire format uses a different convention than Scala camelCase.
 
 ### 16.2 Router Data Structure
 
@@ -1363,31 +1386,23 @@ The framework surfaces partial results as follows:
 - The decoded value is passed to business logic normally
 - Non-fatal errors are attached to the `RequestContext` as warnings
 - A response header (`X-Melian-Warnings: 2 decode warnings`) signals the client
-- The warnings are included in OpenAPI documentation as possible response metadata
+- OpenAPI currently documents response headers only for `Created`, `SeeOther`, `Unauthorized`, and `TooManyRequests`; `X-Melian-Warnings` is attached at runtime and is not yet documented in generated OpenAPI response headers (tracked for M20/closeout)
 
 This enables lenient APIs (e.g., ignoring unknown fields, coercing types) while still giving developers visibility into data quality issues. For strict APIs, developers can check `ctx.warnings` and reject explicitly.
 
 ### 16.5 Rate Limiting
 
-**Decision: Delegate to eru-http middleware.**
+**Decision: ship `RateLimit` in `melian-server` with a pluggable store.**
 
-Rate limiting is a cross-cutting infrastructure concern, not a per-endpoint type-level concern. eru-http's `Middleware.when` and `Middleware.forPath` already support conditional middleware application:
+Rate limiting is a cross-cutting infrastructure concern, not a per-endpoint type-level concern.
+`melian-server` provides `RateLimit.middleware` and the `RateLimitStore` trait; the default
+`InMemoryRateLimitStore` enforces `maxTrackedKeys` as a hard cap and fails closed with 429
+`Retry-After` for new keys when no expired window can be evicted, while existing tracked windows
+keep their counts (Section 14.8). `RateLimit.Config` validates positive `limit` and positive,
+finite `window`; `InMemoryRateLimitStore` validates positive `maxTrackedKeys`. The default key is
+the resolved client address, and a custom `RateLimitStore` can adapt a shared backend such as Redis.
 
-```scala
-val rateLimiter: Middleware = req => handler => {
-  checkRateLimit(req).flatMap {
-    case Allowed => handler(req)
-    case Limited(retryAfter) =>
-      Eru.succeed(Response.tooManyRequests(retryAfter.toString, Body.text("Rate limited")))
-  }
-}
-
-val app = rateLimiter
-  .andThen(Middleware.corsPermissive)
-  .apply(melianRouter.toHandler)
-```
-
-This uses eru-http's `Response.tooManyRequests(retryAfter, body)` which already sets the `Retry-After` header correctly. No Melian-specific abstraction needed.
+`eru-http`'s `Middleware` remains usable for custom composition, and `Response.tooManyRequests(retryAfter, body)` sets the `Retry-After` header.
 
 ## 17. Resolved: Upstream Changes (formerly Open Questions)
 
