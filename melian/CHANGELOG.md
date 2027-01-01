@@ -54,6 +54,10 @@ All notable changes to this project are documented here. The format follows [Kee
   has no handler for the requested method, while a matching literal route keeps priority.
 - A 405 response lists the combined allowed methods across every branch that matches the request
   path.
+- `InMemoryRateLimitStore` enforces `maxTrackedKeys` as a hard cap, fails closed with 429
+  `Retry-After` for new keys when no expired window can be evicted while existing tracked windows
+  keep their counts, and `RateLimit.Config` and `InMemoryRateLimitStore` reject non-positive
+  `maxTrackedKeys`, `limit`, and `window` and non-finite `window` values.
 
 ## [1.0.0-alpha] - 2026-09
 

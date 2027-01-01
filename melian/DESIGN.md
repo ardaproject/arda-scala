@@ -1043,9 +1043,14 @@ Over-limit requests answer 429 Too Many Requests via eru-http's `Response.tooMan
 `Retry-After` header carrying the seconds left in the window. The key is whatever the `keyExtractor`
 derives; the default keys on the resolved client address that eru-http exposes as
 `Request.clientAddress` (TCP peer, PROXY-protocol-derived, or trusted-XFF-derived), falling back to a
-global key for requests without one. The in-memory store bounds its key
-tracking (`maxTrackedKeys`, default 65536) and opportunistically evicts windows untouched for a full
-window, so high-cardinality keys cannot grow the map without bound.
+global key for requests without one. The in-memory store enforces `maxTrackedKeys` (default 65536)
+as a hard cap on tracked keys. When a new key arrives at the cap, the store first evicts windows
+whose last hit is at least one full window old. If no expired window can be evicted, the request
+answers 429 `Limited` with `Retry-After` set to the seconds until the earliest tracked window can be
+evicted, and the new key is not inserted. Existing tracked windows keep their counts across cap
+rejections and unrelated evictions. `maxTrackedKeys`, `limit`, and `window` must be positive, and
+`window` must be finite; construction rejects other values with `IllegalArgumentException`. The
+rejection-versus-eviction policy may become configurable later.
 
 ### 14.9 Graceful Shutdown
 
