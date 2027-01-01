@@ -70,9 +70,11 @@ class StatefulMiddlewareSpec extends FunSuite {
 
     val noToken = run(handler, post("/submit", "data"))
     assertEquals(noToken.status, StatusCode.Forbidden)
+    assertEquals(header(noToken, "Content-Type"), Some("text/plain; charset=utf-8"))
 
     val mismatch = run(handler, post("/submit", "data", headerPairs = List("X-CSRF-Token" -> "abc")))
     assertEquals(mismatch.status, StatusCode.Forbidden)
+    assertEquals(header(mismatch, "Content-Type"), Some("text/plain; charset=utf-8"))
   }
 
   test("CSRF: a state-changing request with matching cookie and header passes") {
@@ -192,6 +194,7 @@ class StatefulMiddlewareSpec extends FunSuite {
       header(third, "Retry-After").exists(_.forall(_.isDigit)),
       s"Retry-After must be delta-seconds: ${header(third, "Retry-After")}"
     )
+    assertEquals(header(third, "Content-Type"), Some("text/plain; charset=utf-8"))
   }
 
   test("RateLimit: keys are independent") {
@@ -247,12 +250,14 @@ class StatefulMiddlewareSpec extends FunSuite {
     }
     val handler: Request[Body] => Eru[HttpError, Response[Body]] = { (request: Request[Body]) =>
       if draining.get() && request.method.value == "GET" && request.uri.path == "/health" then
-        Eru.succeed(Response(StatusCode.ServiceUnavailable, Headers.empty, Body.text("draining")))
+        Eru.succeed(MelianServer.drainHealthResponse())
       else inner(request)
     }
 
     val health = run(handler, get("/health"))
     assertEquals(health.status, StatusCode.ServiceUnavailable)
+    assertEquals(header(health, "Content-Type"), Some("text/plain; charset=utf-8"))
+    assertEquals(bodyText(health), "draining")
 
     draining.set(false)
     assertEquals(run(handler, get("/health")).status, StatusCode.Ok)

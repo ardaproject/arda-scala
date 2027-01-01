@@ -2,7 +2,7 @@ package org.ardaproject.melian.router
 
 import org.ardaproject.eru.Eru
 import org.ardaproject.eru.http.{Body, MediaType, Response, StatusCode}
-import org.ardaproject.melian.{ExtractionError, ExtractionSource, FieldError, RequestError}
+import org.ardaproject.melian.{ExtractionError, ExtractionSource, FieldError, RequestError, ResponseContentType}
 import org.ardaproject.sarati.ast.json.{JsonValue, compactFormat, formatJson}
 
 /** RFC 9457 Problem Details renderer for Melian's RequestError types.
@@ -100,10 +100,12 @@ object ProblemDetails {
           )
         else (StatusCode.BadRequest, problem("Bad Request", s"${entries.size} error(s)", entries))
     }
-    Response(
-      status,
-      org.ardaproject.eru.http.Headers.empty,
-      Body.text(formatJson(json, compactFormat), problemJsonMediaType)
+    ResponseContentType.ensureSync(
+      Response(
+        status,
+        org.ardaproject.eru.http.Headers.empty,
+        Body.text(formatJson(json, compactFormat), problemJsonMediaType)
+      )
     )
   }
 
@@ -114,12 +116,14 @@ object ProblemDetails {
   def renderDomainFallback(error: Any): Eru[Nothing, Response[Body]] = {
     val _ = error
     Eru.succeed(
-      Response(
-        StatusCode.InternalServerError,
-        org.ardaproject.eru.http.Headers.empty,
-        Body.text(
-          formatJson(simple("Internal Server Error", "The server failed to process the request"), compactFormat),
-          problemJsonMediaType
+      ResponseContentType.ensureSync(
+        Response(
+          StatusCode.InternalServerError,
+          org.ardaproject.eru.http.Headers.empty,
+          Body.text(
+            formatJson(simple("Internal Server Error", "The server failed to process the request"), compactFormat),
+            problemJsonMediaType
+          )
         )
       )
     )

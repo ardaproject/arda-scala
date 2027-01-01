@@ -2,6 +2,7 @@ package org.ardaproject.melian.openapi
 
 import org.ardaproject.eru.Eru
 import org.ardaproject.eru.http.*
+import org.ardaproject.melian.ResponseContentType
 import org.ardaproject.sarati.ast.json.{JsonValue, compactFormat, formatJson, prettyFormat}
 
 /** Provides HTTP handlers for serving the OpenAPI spec and a Swagger UI page.
@@ -20,7 +21,9 @@ object OpenApiRoutes {
     if request.method.value == "GET" && request.uri.path == path then {
       val format = if pretty then prettyFormat else compactFormat
       val json = formatJson(spec, format)
-      Eru.succeed(Some(Response(StatusCode.Ok, Headers.empty, Body.text(json, MediaType.applicationJson))))
+      ResponseContentType
+        .ensure(Response(StatusCode.Ok, Headers.empty, Body.text(json, MediaType.applicationJson)))
+        .map(Some(_))
     } else {
       Eru.succeed(None)
     }
@@ -33,7 +36,9 @@ object OpenApiRoutes {
   ): Request[Body] => Eru[HttpError, Option[Response[Body]]] = { (request: Request[Body]) =>
     if request.method.value == "GET" && request.uri.path == uiPath then {
       val html = swaggerHtml(specPath)
-      Eru.succeed(Some(Response(StatusCode.Ok, Headers.empty, Body.text(html, MediaType.textHtml))))
+      ResponseContentType
+        .ensure(Response(StatusCode.Ok, Headers.empty, Body.text(html, MediaType.textHtml)))
+        .map(Some(_))
     } else {
       Eru.succeed(None)
     }

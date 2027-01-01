@@ -19,11 +19,16 @@ class HealthSpec extends FunSuite {
     case _ => ""
   }
 
+  private def contentType(response: Response[Body]): Option[String] =
+    response.headers.getFirst("Content-Type").map(_.value)
+
   test("liveness returns 200 at /health") {
     val handler = Health.livenessHandler()
     val response = handler(get("/health")).unsafeRunSync()
 
-    assertEquals(response, Some(Response(StatusCode.Ok, Headers.empty, Body.text("ok"))))
+    // M2 (closeout decision and audit v2): the body media type is emitted as a Content-Type header.
+    val expectedHeaders = Headers.empty.set(HeaderNames.ContentType, "text/plain; charset=utf-8").unsafeRunSync()
+    assertEquals(response, Some(Response(StatusCode.Ok, expectedHeaders, Body.text("ok"))))
   }
 
   test("liveness passes through for other paths") {
@@ -38,6 +43,7 @@ class HealthSpec extends FunSuite {
     val response = handler(get("/ready")).unsafeRunSync()
 
     assertEquals(response.map(_.status), Some(StatusCode.ServiceUnavailable))
+    assertEquals(response.flatMap(contentType), Some("text/plain; charset=utf-8"))
   }
 
   test("readiness returns 200 when the check passes") {
@@ -45,6 +51,7 @@ class HealthSpec extends FunSuite {
     val response = handler(get("/ready")).unsafeRunSync()
 
     assertEquals(response.map(_.status), Some(StatusCode.Ok))
+    assertEquals(response.flatMap(contentType), Some("text/plain; charset=utf-8"))
   }
 
   test("middleware serves liveness and readiness and falls through") {

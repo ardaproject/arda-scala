@@ -454,6 +454,7 @@ class RouterFeatureSpec extends FunSuite {
     )
 
     assertEquals(response.status.value, 406)
+    assertEquals(header(response, "Content-Type"), Some("application/problem+json"))
     assert(bodyText(response).contains("Not Acceptable"), s"Body: ${bodyText(response)}")
   }
 

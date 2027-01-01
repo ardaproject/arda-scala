@@ -10,6 +10,7 @@ import org.ardaproject.eru.EruRuntime
 import org.ardaproject.eru.http.*
 import org.ardaproject.eru.http.acme.{AcmeConfig, AcmeHttp01, AcmeProvisioner}
 import org.ardaproject.eru.http.server.{HttpServer, HttpServerConfig, Middleware, RequestHandler, ServerAddress}
+import org.ardaproject.melian.ResponseContentType
 import org.ardaproject.melian.router.Router
 
 /** Draining behaviour for [[MelianServer.start]]. */
@@ -196,6 +197,12 @@ object MelianServer {
       }
   }
 
+  /** Renders the 503 response served at the drain health path. Extracted so tests exercise the
+    * production response construction rather than a duplicated literal.
+    */
+  private[server] def drainHealthResponse(): Response[Body] =
+    ResponseContentType.ensureSync(Response(StatusCode.ServiceUnavailable, Headers.empty, Body.text("draining")))
+
   /** Starts a server with connection draining on process termination.
     *
     * Stops accepting new connections on [[RunningServer.stop]] or JVM shutdown, lets in-flight
@@ -214,7 +221,7 @@ object MelianServer {
       else
         (request: Request[Body]) =>
           if draining.get() && request.method == Method.GET && request.uri.path == shutdown.healthPath then
-            Eru.succeed(Response(StatusCode.ServiceUnavailable, Headers.empty, Body.text("draining")))
+            Eru.succeed(drainHealthResponse())
           else baseHandler(request)
 
     val effectiveConfig = config.copy(gracefulShutdownTimeout = shutdown.gracePeriod)

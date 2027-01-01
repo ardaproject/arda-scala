@@ -131,12 +131,18 @@ class ProblemDetailsSpec extends FunSuite {
       .unsafeRunSync()
   }
 
-  private def assertProblemJson(response: Response[Body]): Unit =
+  private def assertProblemJson(response: Response[Body]): Unit = {
+    assertEquals(
+      response.headers.getFirst("Content-Type").map(_.value),
+      Some("application/problem+json"),
+      s"Expected application/problem+json Content-Type header, got: ${response.headers.getFirst("Content-Type")}"
+    )
     assertEquals(
       response.body.mediaType.map(_.value),
       Some("application/problem+json"),
       s"Expected application/problem+json, got: ${response.body.mediaType}"
     )
+  }
 
   private def assertBefore(body: String, first: String, second: String): Unit = {
     val firstIndex = body.indexOf(first)
@@ -569,6 +575,36 @@ class ProblemDetailsSpec extends FunSuite {
     val notAcceptableBody = bodyText(notAcceptableResponse)
     assert(notAcceptableBody.contains("\"title\":\"Not Acceptable\""), s"406 title: $notAcceptableBody")
     assert(!notAcceptableBody.contains("\"errors\""), s"406 stays a simple problem response: $notAcceptableBody")
+  }
+
+  test("ProblemDetails responses set Content-Type application/problem+json for every status and domain fallback") {
+    val errors: List[RequestError] = List(
+      RequestError.ExtractionFailed(Vector(ExtractionError(ExtractionSource.Path, "id", "bad id"))),
+      RequestError.ParseFailed(List("bad xml")),
+      RequestError.DecodeFailed(List("bad body")),
+      RequestError.BodyMissing,
+      RequestError.UnsupportedMediaType(List(MediaType.applicationJson), None),
+      RequestError.NotAcceptable(List(MediaType.applicationJson), "text/csv"),
+      RequestError.ValidationFailed(Vector(FieldError("name", "must not be empty", None))),
+      RequestError.Composite(
+        Vector(ExtractionError(ExtractionSource.Path, "id", "bad id")),
+        Vector(RequestError.ValidationFailed(Vector(FieldError("name", "must not be empty", None))))
+      )
+    )
+
+    errors.foreach { error =>
+      val response = ProblemDetails.render(error)
+      assertEquals(
+        response.headers.getFirst("Content-Type").map(_.value),
+        Some("application/problem+json"),
+        s"Status ${response.status.value}"
+      )
+      assertEquals(response.body.mediaType.map(_.value), Some("application/problem+json"))
+    }
+
+    val fallback = ProblemDetails.renderDomainFallback(new RuntimeException("boom")).unsafeRunSync()
+    assertEquals(fallback.status, StatusCode.InternalServerError)
+    assertEquals(fallback.headers.getFirst("Content-Type").map(_.value), Some("application/problem+json"))
   }
 
   test("production sanitizer recurses into Composite extraction and body errors") {

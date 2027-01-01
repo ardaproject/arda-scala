@@ -6,6 +6,7 @@ import scala.concurrent.duration.*
 
 import org.ardaproject.eru.Eru
 import org.ardaproject.eru.http.*
+import org.ardaproject.melian.ResponseContentType
 
 /** Request rate limiting over a fixed window per key.
   *
@@ -102,6 +103,7 @@ object RateLimit {
           .mapError { case err: (HeaderName.InvalidHeaderName | HeaderValue.InvalidHeaderValue) =>
             HttpError.InvalidResponse(InvalidResponse(err.toString, "Retry-After header"))
           }
+          .flatMap(ResponseContentType.ensure)
     }
   }
 }

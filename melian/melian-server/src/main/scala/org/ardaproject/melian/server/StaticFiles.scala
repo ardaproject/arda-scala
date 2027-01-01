@@ -7,6 +7,7 @@ import java.util.HexFormat
 
 import org.ardaproject.eru.Eru
 import org.ardaproject.eru.http.*
+import org.ardaproject.melian.ResponseContentType
 
 /** Middleware that serves static files from a directory on disk.
   *
@@ -73,10 +74,11 @@ object StaticFiles {
       relativePathOpt match {
         case None => inner(request)
         case Some(rel) if rel.contains("..") =>
-          Eru.succeed(Response.badRequest(Body.text("Bad Request")))
+          ResponseContentType.ensure(Response.badRequest(Body.text("Bad Request")))
         case Some(rel) =>
           val file = config.baseDir.resolve(rel).normalize()
-          if !file.startsWith(config.baseDir) then Eru.succeed(Response.badRequest(Body.text("Bad Request")))
+          if !file.startsWith(config.baseDir) then
+            ResponseContentType.ensure(Response.badRequest(Body.text("Bad Request")))
           else {
             serveFile(file, config.cacheControl, config.etag, request).flatMap {
               case Some(response) => Eru.succeed(response)
