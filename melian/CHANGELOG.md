@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Composite error accumulation: path, query, and header extraction errors and body pipeline errors render together in one RFC 9457 problem-details response through `RequestError.Composite`. Extraction entries come first with `in`, `field`, and `detail`; body entries carry `in: "body"` and a `stage` (`parse`, `decode`, `validation`, `body_missing`, `unsupported_media_type`). Responses answer 400 when any extraction, parse, decode, or body-missing error exists, and 422 only when the body parsed and decoded and every failure is a validation error.
 - Router path parameters are percent-decoded as UTF-8 per RFC 3986 before
   `FromPathSegment[T]` extraction, and `+` stays a literal plus. Malformed escapes, invalid UTF-8,
   and encoded path separators (`%2F`, `%5C`) answer 400 path extraction errors. Automatic `Created`

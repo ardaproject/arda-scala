@@ -406,17 +406,13 @@ object RouteMacros {
         '{
           val errors = $errorList.collect { case org.ardaproject.eru.Result.Failure(e) => e }
           if errors.nonEmpty then {
-            val extractionErrors = errors.collect { case org.ardaproject.melian.RequestError.ExtractionFailed(errs) =>
-              errs
-            }.flatten.toVector
-            val otherErrors = errors.filter {
-              case _: org.ardaproject.melian.RequestError.ExtractionFailed => false
-              case _ => true
-            }
-            if otherErrors.nonEmpty then org.ardaproject.eru.Eru.fail(otherErrors.head: ErrType)
+            val requestErrors = errors.collect { case e: org.ardaproject.melian.RequestError => e }
+            val httpErrors = errors.collect { case e: org.ardaproject.eru.http.HttpError => e }
+            if httpErrors.nonEmpty then org.ardaproject.eru.Eru.fail(httpErrors.head: ErrType)
             else
-              org.ardaproject.eru.Eru
-                .fail(org.ardaproject.melian.RequestError.ExtractionFailed(extractionErrors): ErrType)
+              org.ardaproject.eru.Eru.fail(
+                org.ardaproject.melian.RequestError.combine(requestErrors.toVector): ErrType
+              )
           } else {
             ${ base(q, typedArgs, warningsExpr) }
           }
