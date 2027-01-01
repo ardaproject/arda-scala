@@ -20,8 +20,9 @@ type Header[A] = A
 /** Body decoded via Rumil JSON parse -> Sarati decode -> Valar validate. JSON only.
   *
   * Parsing is resilient by default: a syntax error recovered at a structural boundary surfaces as a
-  * warning (`RequestContext.warnings`, `X-Melan-Warnings`) rather than a rejection. Wrap the marker
-  * in [[Strict]] to opt out: `Strict[Json[A]]` rejects the request on the first error instead.
+  * warning (`RequestContext.warnings`, `X-Melian-Warnings`) rather than a rejection. Wrap the
+  * marker in [[Strict]] to opt out: `Strict[Json[A]]` rejects the request on the first error
+  * instead.
   */
 type Json[A] = A
 

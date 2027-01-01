@@ -4,9 +4,15 @@ import org.ardaproject.eru.http.MediaType
 
 /** Controls how much detail error responses expose to clients.
   *
-  * Production is the default for routers and server entry points. It hides client-supplied values
-  * and internal parser or decoder details. Development passes error details through unchanged and
-  * is an explicit opt-in value, not an implicit given.
+  * Production is the default for routers and server entry points. It replaces extraction messages
+  * with generic source messages and clears extraction `expected` and `actual` while keeping
+  * `source` and `field`; replaces parse and decode details; strips validation `code` while keeping
+  * `path` and `message`; replaces a present client media type in 415 responses with
+  * `MediaType("unknown", "unknown")` while keeping `expected`; replaces the `Accept` header in 406
+  * responses with `"[redacted]"` while keeping `supported`; and recurses into `Composite` body
+  * errors. Development passes error details through unchanged and is an explicit opt-in value, not
+  * an implicit given. `BearerToken` parse errors omit the client credential in both modes because
+  * the extractor never puts it in the error.
   */
 trait ErrorSanitizer {
 
@@ -20,10 +26,10 @@ object ErrorSanitizer {
     * errors while preserving source, field, validation path and message, and server-side expected
     * media types.
     *
-    * Redaction markers: an unsupported media type replaces the client media type with
-    * `MediaType("unknown", "unknown")` while keeping `actual = None` unchanged; an unacceptable
-    * `Accept` header is replaced with `"[redacted]"`. `Composite` body errors are sanitized
-    * recursively.
+    * Redaction markers: an unsupported media type replaces a present client media type with
+    * `MediaType("unknown", "unknown")` while keeping `expected`, and `actual = None` stays `None`;
+    * an unacceptable `Accept` header is replaced with `"[redacted]"` while keeping `supported`.
+    * `Composite` extraction and body errors are sanitized recursively.
     */
   val production: ErrorSanitizer = new ErrorSanitizer {
     def sanitize(error: RequestError): RequestError = error match {

@@ -30,7 +30,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Changed
 
 - `MelianServer.AcmeSettings.keyStorePassword` is required and the `"changeit"` default is removed; empty or whitespace-only values are rejected with `IllegalArgumentException` at construction, and `withAcme` forwards the caller-supplied password to `AcmeConfig`.
-- Error sanitization is production-safe by default for `Router.builder...build`, `Router.fromRoutes`, and server entry points: production replaces extraction `expected`/`actual` with generic source messages, replaces parse and decode details, strips validation `code`, redacts client media types as `unknown/unknown` in 415 responses, redacts the `Accept` header as `[redacted]` in 406 responses, and recurses into `Composite` body errors. `ErrorSanitizer.development` is an explicit opt-in value rather than an implicit given; pass `build(using ErrorSanitizer.development)` or `fromRoutes(routes)(using ErrorSanitizer.development)` for detailed diagnostics.
+- Error sanitization is production-safe by default for `Router.builder...build`, `Router.fromRoutes`, and server entry points: production replaces extraction messages with generic source messages, clears extraction `expected` and `actual` while keeping `source` and `field`, replaces parse and decode details, strips validation `code` while keeping `path` and `message`, replaces a present client media type with `unknown/unknown` in 415 responses while keeping `expected`, replaces the `Accept` header with `[redacted]` in 406 responses while keeping `supported`, and recurses into `Composite` body errors. `ErrorSanitizer.development` is an explicit opt-in value rather than an implicit given; pass `build(using ErrorSanitizer.development)` or `fromRoutes(routes)(using ErrorSanitizer.development)` for detailed diagnostics.
 - Request `Content-Type` validation for `Json[A]`, `Coded[A]`, and `Form[A]` parses the header with `MediaType.parse`, matches the declared media types case-insensitively with parameters ignored, and requires the header on non-empty bodies. Missing or unsupported media types answer 415; malformed syntax answers 400; a missing `Coded[A]` `Content-Type` no longer defaults to JSON.
 - `MelianTestKit.post`, `put`, `patch`, and `query` send `Content-Type: application/json` unless the caller supplies a `Content-Type` header, and `postForm` sends `Content-Type: application/x-www-form-urlencoded`.
 - **License** — moved from GPL-3.0-or-later to LGPL-3.0-or-later across the source tree,
@@ -42,6 +42,21 @@ All notable changes to this project are documented here. The format follows [Kee
   monorepo description. `melianDocTool` tests run with `Test / fork := true`, and
   `docs/MIGRATION.md` distinguishes munit library-module tests from ScalaTest docTool tests,
   both forked (M22).
+- Documentation reconciliation (M18): `DESIGN.md`, `README.md`, `ROADMAP.md`, and this changelog
+  now describe the implemented method constraints (`isSafe`/`isIdempotent`/`isCacheable` include
+  `QUERY`, and no non-existent method predicates are named), `Json[A]`/`Coded[A]`/`Form[A]`/
+  `BodyStream` body rules, M24 composite error shape and status rule, M11 sanitizer scope,
+  M3/M4 `Accept` negotiation, M8 path decoding, M5 `Created` Location behavior, M9/M10
+  `StaticFiles` behavior, M12 rate-limit hard cap, M13/M14 request-time header validation and
+  direct-TTL/concurrency notes, M16/M17 OpenAPI mappings and component rules, M23 protocol and
+  streaming behavior, `Health` plain-text responses, and `RateLimit` ownership. `ROADMAP.md`
+  records the verified `v1.1.0-alpha.2` release: annotated tag `v1.1.0-alpha.2` (tag object
+  `9efd3c00f85097244d3ec2a648abebbdb22a3679`) on commit
+  `16f2af4c33078593e574fa19c933364862765ba0`, release workflow run `52309182561`, 21 published
+  Maven Central artifacts including the five Melian modules, archived `hakimjonas/*`
+  repositories, and no dual publishing. Scaladoc comments in `Markers.scala`,
+  `ErrorRenderer.scala`, and `ErrorSanitizer.scala` were corrected to match code; no executable
+  code or tests changed.
 
 ### Fixed
 
@@ -144,4 +159,4 @@ First public release. Five modules: `melian-core`, `melian-router`, `melian-open
 - `Csrf` and `Session` issue their cookies through `Response.addCookie`, which appends to `Set-Cookie`, so composing both middlewares no longer clobbers one middleware's cookie with the other's (Set-Cookie is multi-valued; RFC 9110 §5.5 exempts it from list combination).
 - WebSocket routes reject body markers (`Json[A]`, `Coded[A]`, `Form[A]`) at compile time: the upgrade request is a GET and can never carry a body.
 - `RunningServer` exposes `address`, the host and port the server actually bound -- a config asking for port 0 now reports the assigned ephemeral port.
-- `RateLimit.InMemoryRateLimitStore` bounds its key tracking (`maxTrackedKeys`, default 65536) and opportunistically evicts windows untouched for a full window, so high-cardinality key extractors cannot grow the map without bound.
+- `RateLimit.InMemoryRateLimitStore` tracks keys with `maxTrackedKeys` (default 65536) and opportunistically evicts windows untouched for a full window. Correction (M12): the `1.0.0-alpha` store did not enforce `maxTrackedKeys` as a hard limit, so key tracking could grow past the cap; the current store enforces it as a hard cap and fails closed with 429 `Retry-After` for new keys when no expired window can be evicted.
