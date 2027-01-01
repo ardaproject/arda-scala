@@ -4,7 +4,9 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import scala.annotation.tailrec
 import scala.concurrent.duration.*
 import scala.concurrent.duration.Duration
 
@@ -35,7 +37,12 @@ object Session {
     httpOnly: Boolean = true,
     sameSite: SameSite = SameSite.Lax,
     store: SessionStore = InMemorySessionStore()
-  )
+  ) {
+    require(
+      maxAge.isFinite && maxAge.toNanos > 0,
+      s"maxAge must be positive and finite, got $maxAge"
+    )
+  }
 
   /** Session payload: a flat map of JSON-encoded values. */
   final case class SessionData(values: Map[String, String] = Map.empty) {
@@ -75,12 +82,24 @@ object Session {
     def remove(id: String): Eru[HttpError, Unit]
   }
 
-  /** Thread-safe in-memory store. Expired entries are evicted lazily on access; a restart loses
-    * sessions by design -- swap in a persistent [[SessionStore]] for production.
+  /** Thread-safe in-memory store with a hard entry cap and lazy expiry.
+    *
+    * `maxEntries` bounds the number of retained sessions (default 10,000) and must be positive.
+    * Expired entries are removed lazily on `load` and swept when a new `save` arrives at the cap.
+    * When the cap is full and no expired entry can be evicted, `save` fails with
+    * `HttpError.NetworkError` naming the capacity and existing live entries are retained.
+    * `nanoTime` supplies the clock for all expiry checks; the default reads `System.nanoTime()`. A
+    * restart loses sessions by design -- swap in a persistent [[SessionStore]] for production.
     */
-  final class InMemorySessionStore extends SessionStore {
+  final class InMemorySessionStore(
+    maxEntries: Int = 10_000,
+    nanoTime: () => Long = () => System.nanoTime()
+  ) extends SessionStore {
+    require(maxEntries > 0, s"maxEntries must be positive, got $maxEntries")
+
     private final case class Entry(data: SessionData, expiresAtNanos: Long)
     private val sessions = new ConcurrentHashMap[String, Entry]()
+    private val trackedSlots = new AtomicInteger(0)
     private val random = new SecureRandom()
 
     private def newId: String = {
@@ -89,21 +108,101 @@ object Session {
       Base64.getUrlEncoder.withoutPadding().encodeToString(bytes)
     }
 
+    /** Number of entries currently retained by the store; exposed for tests. */
+    private[server] def trackedEntries: Int = sessions.size()
+
+    private def releaseSlot(): Unit = {
+      val _ = trackedSlots.decrementAndGet()
+    }
+
+    @tailrec
+    private def tryReserveSlot(): Boolean = {
+      val current = trackedSlots.get()
+      if current >= maxEntries then false
+      else if trackedSlots.compareAndSet(current, current + 1) then true
+      else tryReserveSlot()
+    }
+
+    private def evictExpired(now: Long): Unit = {
+      val entries = sessions.entrySet().iterator()
+      while entries.hasNext do {
+        val entry = entries.next()
+        val value = entry.getValue
+        if now > value.expiresAtNanos then if sessions.remove(entry.getKey, value) then releaseSlot()
+      }
+    }
+
+    // computeIfPresent is atomic per key and never inserts a missing key, so existing-key updates
+    // do not consume a tracked slot.
+    private def updateExisting(id: String, entry: Entry): Boolean = {
+      val updated = new AtomicBoolean(false)
+      val _ = sessions.computeIfPresent(
+        id,
+        (_, _) => {
+          updated.set(true)
+          entry
+        }
+      )
+      updated.get()
+    }
+
+    // The caller holds a reserved slot. If another thread inserted the key first, release the slot
+    // so the caller retries as an existing-key update.
+    private def insertReserved(id: String, entry: Entry): Boolean =
+      Option(sessions.putIfAbsent(id, entry)) match {
+        case None => true
+        case Some(_) =>
+          releaseSlot()
+          false
+      }
+
+    @tailrec
+    private def saveEntry(id: String, entry: Entry, now: Long): Boolean =
+      if updateExisting(id, entry) then true
+      else if tryReserveSlot() then
+        if insertReserved(id, entry) then true
+        else saveEntry(id, entry, now)
+      else {
+        evictExpired(now)
+        if tryReserveSlot() then
+          if insertReserved(id, entry) then true
+          else saveEntry(id, entry, now)
+        else if sessions.containsKey(id) then saveEntry(id, entry, now)
+        else false
+      }
+
     def load(id: String): Eru[HttpError, Option[SessionData]] = Eru.effect {
+      val now = nanoTime()
       Option(sessions.get(id)).flatMap { entry =>
-        if System.nanoTime() > entry.expiresAtNanos then {
-          sessions.remove(id)
+        if now > entry.expiresAtNanos then {
+          if sessions.remove(id, entry) then releaseSlot()
           None
         } else Some(entry.data)
       }
     }.mapError(e => HttpError.NetworkError(s"Session store failure: ${e.getMessage}", Some(e)))
 
-    def save(id: String, data: SessionData, ttl: Duration): Eru[HttpError, Unit] = Eru.effect {
-      val _ = sessions.put(id, Entry(data, System.nanoTime() + ttl.toNanos))
-    }.mapError(e => HttpError.NetworkError(s"Session store failure: ${e.getMessage}", Some(e)))
+    def save(id: String, data: SessionData, ttl: Duration): Eru[HttpError, Unit] = {
+      val stored = Eru.effect {
+        val now = nanoTime()
+        saveEntry(id, Entry(data, now + ttl.toNanos), now)
+      }
+        .mapError(e => HttpError.NetworkError(s"Session store failure: ${e.getMessage}", Some(e)))
+      stored.flatMap { admitted =>
+        if admitted then Eru.succeed(())
+        else
+          Eru.fail(
+            HttpError.NetworkError(
+              s"Session store is full: maxEntries=$maxEntries and no expired entry could be evicted"
+            )
+          )
+      }
+    }
 
     def remove(id: String): Eru[HttpError, Unit] = Eru.effect {
-      val _ = sessions.remove(id)
+      Option(sessions.remove(id)) match {
+        case Some(_) => releaseSlot()
+        case None => ()
+      }
     }.mapError(e => HttpError.NetworkError(s"Session store failure: ${e.getMessage}", Some(e)))
 
     /** A fresh session id; exposed for the middleware so ids share the store's entropy source. */
@@ -201,27 +300,31 @@ object Session {
 
     resolve.flatMap { handle =>
       currentHandle.set(Some(handle))
-      inner(request).attempt.flatMap { result =>
-        currentHandle.remove()
-        result match {
-          case org.ardaproject.eru.Result.Failure(err) => Eru.fail(err)
-          case org.ardaproject.eru.Result.Success(response) =>
-            val persisted =
-              if handle.isInvalidated then
-                store.remove(handle.id).flatMap { _ =>
-                  setCookie(response, "", expired = true)
-                }
-              else if handle.isModified then
-                store.save(handle.id, handle.snapshot, config.maxAge).flatMap { _ =>
-                  setCookie(response, handle.id, expired = false)
-                }
-              else Eru.succeed(response)
-            // Sessions are lazy: the cookie is issued exactly when the session is persisted
-            // (first write, or a write refreshing an existing one) or invalidated. A request that
-            // never touches the session neither stores nor sends anything.
-            persisted
+      Eru
+        .defer[HttpError, Response[Body]](inner(request))
+        .attempt
+        .flatMap { result =>
+          currentHandle.remove()
+          result match {
+            case org.ardaproject.eru.Result.Failure(err) => Eru.fail(err)
+            case org.ardaproject.eru.Result.Success(response) =>
+              val persisted =
+                if handle.isInvalidated then
+                  store.remove(handle.id).flatMap { _ =>
+                    setCookie(response, "", expired = true)
+                  }
+                else if handle.isModified then
+                  store.save(handle.id, handle.snapshot, config.maxAge).flatMap { _ =>
+                    setCookie(response, handle.id, expired = false)
+                  }
+                else Eru.succeed(response)
+              // Sessions are lazy: the cookie is issued exactly when the session is persisted
+              // (first write, or a write refreshing an existing one) or invalidated. A request that
+              // never touches the session neither stores nor sends anything.
+              persisted
+          }
         }
-      }
+        .ensure(Eru.succeed(currentHandle.remove()))
     }
   }
 
