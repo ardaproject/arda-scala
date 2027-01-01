@@ -238,6 +238,18 @@ class SchemaGenSpec extends FunSuite {
     assertEquals(builder.operationSchemas.head.responseBody, Some(TypeSchema.UnitSchema))
   }
 
+  test("BodyStream operation schema has an inline open request body and wildcard media type (M23)") {
+    // M23: melian-closeout-goal.md objective 4; melian-closeout-decisions-2026-12-30.md.
+    import org.ardaproject.melian.BodyStream
+
+    val handler: BodyStream => Eru[Nothing, Ok[String]] = (_: BodyStream) => Eru.succeed(Ok("ok"))
+    val builder = Router.builder.post("/stream", handler)
+    val schema = builder.operationSchemas.head
+
+    assertEquals(schema.requestBody, Some(TypeSchema.UnitSchema))
+    assertEquals(schema.requestMediaTypes, Vector("*/*"))
+  }
+
   test("distinct namespaces with the same simple name keep their own fields") {
     val first = SchemaOf[CollisionA.Foo]
     first match {

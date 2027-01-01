@@ -906,6 +906,25 @@ class OpenApiSpecSpec extends FunSuite {
     assertEquals(problemRef(response), "#/components/schemas/ProblemDetails")
   }
 
+  test("open wildcard streaming body routes omit 415 and document wildcard request content (M23)") {
+    // M23: melian-closeout-goal.md objective 4; melian-closeout-decisions-2026-12-30.md.
+    val openStream = postRoute.copy(
+      requestBody = Some(TypeSchema.UnitSchema),
+      requestMediaTypes = Vector("*/*")
+    )
+    val spec = OpenApiSpec.generate(info, Vector(openStream))
+    val responses = responsesOf(spec, "/users", "post")
+    val responseKeys = keys(responses)
+    assert(!responseKeys.contains("415"), s"Open streaming body must not document 415: $responses")
+    assertEquals(responseKeys, Set("201", "400", "404", "405", "422", "500"))
+
+    val requestBody = field(operationAt(spec, "/users", "post"), "requestBody")
+    val content = field(requestBody, "content")
+    assertEquals(keys(content), Set("*/*"))
+    val schema = field(field(content, "*/*"), "schema")
+    assertEquals(schema, JsonValue.Object(Map.empty))
+  }
+
   test("negotiating routes document 406 with ProblemDetails") {
     val negotiating = getRoute.copy(responseMediaTypes = Vector("application/json", "application/xml"))
     val responses = responsesOf(OpenApiSpec.generate(info, Vector(negotiating)), "/users/{id}", "get")

@@ -123,8 +123,16 @@ type Coded[A]   = A   // Body: Content-Type dispatch across JSON, XML, YAML
 type Form[A]    = A   // Body: form-urlencoded extraction -> Valar validate
 ```
 
+`BodyStream` is a class marker with `chunks: Eru[Nothing, ChunkStream]`,
+`trailers: InboundTrailers`, `mediaType: Option[MediaType]`, and
+`contentLength: Option[Long]`; it is the pull-driven request-body marker described in Section 5,
+Stage 4.
+
 Bodies parse resiliently by default; `Strict[Json[A]]` (or `Strict[Coded[A]]`) opts out -- see
 Section 5, Stage 4.
+
+Each handler declares at most one request-body marker among `Json`, `Coded`, `Form`, and
+`BodyStream`; the macro rejects more than one at compile time (Section 3.4, Phase 2).
 
 At runtime these are zero-cost (erased to `A`). At compile time the macro inspects parameter types via `TypeRepr` to determine the extraction strategy.
 
@@ -228,9 +236,14 @@ error: Cannot bind POST /workspaces/:workspaceId to createWorkspace:
 
 The macro knows the HTTP method from the router method (`.post(...)` -> `POST`). It verifies:
 
-- If `method.requiresRequestBody`: at least one body marker (`Json[A]`, `Form[A]`) must be present
+- If `method.requiresRequestBody`: at least one body marker (`Json[A]`, `Coded[A]`, `Form[A]`, or `BodyStream`) must be present
 - If `!method.allowsRequestBody`: no body markers may be present
 - If `!method.expectsResponseBody`: the return type must not carry a body (`NoContent`, `SeeOther`, etc.)
+- A handler declares at most one request-body marker among `Json[A]`, `Coded[A]`, `Form[A]`, and `BodyStream`; more than one is a compile error that lists the markers and suggests moving other values to path, query, or header parameters (M26)
+
+The first-class response streaming/trailer wrapper and middleware-aware `start` and `withAcme`
+overloads remain follow-up M23 increments; `Ok[Body]` and `RequestContext.rawRequest` remain the
+current response-streaming and escape-hatch paths.
 
 Violations are compile errors:
 ```
@@ -364,7 +377,7 @@ a value-level cast to satisfy a marker conjunct). The wrapping alias costs neith
 
 GreenNode/RedTree is not part of the default Girdle pipeline -- it's an opt-in capability for endpoints that need it.
 
-Note: Rumil parses the complete body string, not a stream. This is the standard model for structured request bodies. For streaming use cases (large file uploads, chunked transfers), developers use `Body.Stream` directly via `RequestContext.rawRequest`.
+Note: Rumil parses the complete body string, not a stream. This is the standard model for structured request bodies. For streaming request bodies (large uploads, chunked transfers), declare a `BodyStream` parameter: the extractor passes a `BodyStream` handle carrying the upstream `Body` and `InboundTrailers`, with `chunks: Eru[Nothing, ChunkStream]`, `mediaType`, and `contentLength`; `RequestContext.rawRequest` remains the escape hatch. `BodyStream` does not buffer the body, validate `Content-Type`, or parse and decode it. `eru-http` enforces `maxRequestSize` and HTTP/2 receive-window flow control. The handler pulls `ChunkStream.pull` to clean `None`, which is required for keep-alive reuse and trailer availability; stopping early discards the connection as eru-http specifies. Request trailers are read through `BodyStream.trailers.read`: `read` is a non-blocking snapshot that reports `Unavailable` until clean `None`, then `Available(fields)` with validated fields in input order (or `Available(Nil)` for fixed-length and bodyless requests), and reports `Failed(error)` after an observed failed pull. Trailer validation uses eru-http `TrailerLimits.default` (64 fields, 8 KiB). Unconsumed or partially consumed streaming bodies remain `Unavailable`.
 
 ### Stage 5: Sarati (Structure)
 
@@ -517,7 +530,7 @@ This model scales to 100K+ concurrent connections via Virtual Threads (~10KB per
 
 For endpoints that produce streaming responses (`EventStream[A]`), backpressure is inherent in the model: the Virtual Thread blocks on socket writes when the client can't keep up. No explicit flow control mechanism is needed.
 
-For endpoints that consume large inputs, the `RequestContext.rawRequest` escape hatch provides access to `Body.Stream` with `ChunkStream.pull` for demand-driven consumption. This is an advanced pattern -- most endpoints use `Json[A]` which reads the complete body.
+For endpoints that consume large inputs, declare a `BodyStream` parameter and pull `ChunkStream.pull` for demand-driven consumption; `RequestContext.rawRequest` remains the escape hatch. `BodyStream` does not buffer the body, and `eru-http` enforces `maxRequestSize` and HTTP/2 flow control; request trailers follow the `Unavailable`/`Available(fields)`/`Failed(error)` semantics in Section 5, Stage 4. Most endpoints use `Json[A]`, which reads the complete body.
 
 ## 8. Typeclasses
 

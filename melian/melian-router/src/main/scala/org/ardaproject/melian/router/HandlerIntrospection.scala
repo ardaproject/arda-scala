@@ -16,6 +16,9 @@ object HandlerIntrospection {
     case JsonBody
     case CodedBody
     case FormBody
+
+    /** Pull-driven request body handled by `org.ardaproject.melian.BodyStream`. */
+    case BodyStream
     case Unknown
   }
 
@@ -46,12 +49,15 @@ object HandlerIntrospection {
   ) {
     def pathParams: List[ParamInfo] = params.filter(_.kind == ParamKind.PathParam)
 
-    def hasBody: Boolean = params.exists { p =>
+    /** Request-body parameters (`Json`, `Coded`, `Form`, `BodyStream`) in declaration order. */
+    def bodyMarkers: List[ParamInfo] = params.filter { p =>
       p.kind match {
-        case ParamKind.JsonBody | ParamKind.CodedBody | ParamKind.FormBody => true
+        case ParamKind.JsonBody | ParamKind.CodedBody | ParamKind.FormBody | ParamKind.BodyStream => true
         case _ => false
       }
     }
+
+    def hasBody: Boolean = bodyMarkers.nonEmpty
   }
 
   private val markerSuffixes: Map[String, ParamKind] = Map(
@@ -128,6 +134,9 @@ object HandlerIntrospection {
           if fullName.startsWith(melianPackage) then markerSuffixes.getOrElse(simpleName, ParamKind.Unknown)
           else ParamKind.Unknown
         ParamInfo(index, kind, markerType, inner, inner.show, jsonStrict = strict)
+      case _ if markerType.dealias =:= TypeRepr.of[org.ardaproject.melian.BodyStream] =>
+        val streamType = TypeRepr.of[org.ardaproject.melian.BodyStream]
+        ParamInfo(index, ParamKind.BodyStream, markerType, streamType, streamType.show, jsonStrict = strict)
       case _ =>
         ParamInfo(index, ParamKind.Unknown, markerType, markerType, markerType.show, jsonStrict = strict)
     }
@@ -140,14 +149,17 @@ object HandlerIntrospection {
     */
   def innerTypeOf(using q: Quotes)(tpe: q.reflect.TypeRepr): q.reflect.TypeRepr = {
     import q.reflect.*
-    tpe match {
-      case AppliedType(base, args) if args.nonEmpty && base.typeSymbol.fullName.startsWith(melianPackage) =>
-        base.typeSymbol.name match {
-          case "Strict" => innerTypeOf(args.head)
-          case _ => args.last
-        }
-      case other => other
-    }
+    val resolved = tpe.dealias
+    if resolved.typeSymbol.fullName == s"$melianPackage.BodyStream" then resolved
+    else
+      tpe match {
+        case AppliedType(base, args) if args.nonEmpty && base.typeSymbol.fullName.startsWith(melianPackage) =>
+          base.typeSymbol.name match {
+            case "Strict" => innerTypeOf(args.head)
+            case _ => args.last
+          }
+        case other => other
+      }
   }
 
   private def classifyResponse(using q: Quotes)(tpe: q.reflect.TypeRepr): ResponseInfo = {

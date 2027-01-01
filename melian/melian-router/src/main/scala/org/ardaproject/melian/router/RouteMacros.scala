@@ -32,6 +32,7 @@ object RouteMacros {
 
     val info = HandlerIntrospection.analyze[H]
     verifyPathParams(method, pathStr, template, info)
+    verifySingleBodyMarker(method, pathStr, info)
     verifyMethodConstraints(method, pathStr, info)
     val templateParamNames = template.paramNames
 
@@ -584,6 +585,7 @@ object RouteMacros {
 
     val info = HandlerIntrospection.analyze[H]
     verifyPathParams("WEBSOCKET", pathStr, template, info)
+    verifySingleBodyMarker("WEBSOCKET", pathStr, info)
     // The upgrade request is a GET: body markers can never be satisfied and would only fail at
     // runtime with BodyMissing, so reject them where everything else is rejected -- compile time.
     if info.hasBody then
@@ -591,7 +593,7 @@ object RouteMacros {
         MacroErrors.formatMethodConstraint(
           "WEBSOCKET",
           pathStr,
-          "WebSocket upgrade requests are GETs and cannot carry a body, but the handler declares a body parameter (Json[A], Coded[A], or Form[A]).",
+          "WebSocket upgrade requests are GETs and cannot carry a body, but the handler declares a body parameter (Json[A], Coded[A], Form[A], or BodyStream).",
           "Extract request data from path, query, and header parameters only."
         )
       )
@@ -860,6 +862,12 @@ object RouteMacros {
           report.errorAndAbort("Query parameter missing name; use Query[\"name\", Type]")
         )
         mkQueryExtraction[A](name, request, pathStr, method)
+      case HandlerIntrospection.ParamKind.BodyStream =>
+        '{
+          val stream: org.ardaproject.melian.BodyStream =
+            new org.ardaproject.melian.BodyStream($request.body, $request.trailers)
+          org.ardaproject.eru.Eru.succeed(stream.asInstanceOf[A]) // scalafix:ok DisableSyntax.asInstanceOf
+        }
       case other =>
         // Body markers never reach here: the route macros dispatch them through
         // mkDecodeBodyExtraction, which carries decode warnings.
@@ -1331,6 +1339,36 @@ object RouteMacros {
       )
   }
 
+  private def verifySingleBodyMarker(using
+    q: Quotes
+  )(
+    method: String,
+    pathStr: String,
+    info: HandlerIntrospection.HandlerInfo
+  ): Unit = {
+    import q.reflect.*
+    if info.bodyMarkers.size > 1 then {
+      val markers = info.bodyMarkers.map { p =>
+        val label = p.kind match {
+          case HandlerIntrospection.ParamKind.JsonBody => s"Json[${p.innerTypeShow}]"
+          case HandlerIntrospection.ParamKind.CodedBody => s"Coded[${p.innerTypeShow}]"
+          case HandlerIntrospection.ParamKind.FormBody => s"Form[${p.innerTypeShow}]"
+          case HandlerIntrospection.ParamKind.BodyStream => "BodyStream"
+          case other => other.toString
+        }
+        s"$label (parameter ${p.index + 1})"
+      }.mkString(", ")
+      report.errorAndAbort(
+        MacroErrors.formatMethodConstraint(
+          method,
+          pathStr,
+          s"more than one request-body marker was declared: $markers. At most one body marker (Json[A], Coded[A], Form[A], or BodyStream) is allowed.",
+          "Keep one body marker and move other values to path, query, or header parameters."
+        )
+      )
+    }
+  }
+
   private def verifyMethodConstraints(using
     q: Quotes
   )(
@@ -1352,7 +1390,7 @@ object RouteMacros {
         MacroErrors.formatMethodConstraint(
           method,
           pathStr,
-          s"$method does not allow a request body, but handler declares a body parameter.",
+          s"$method does not allow a request body, but handler declares a body parameter (Json[A], Coded[A], Form[A], or BodyStream).",
           "Use POST or PUT for endpoints that accept a request body."
         )
       )
@@ -1361,8 +1399,8 @@ object RouteMacros {
         MacroErrors.formatMethodConstraint(
           method,
           pathStr,
-          s"$method requires a request body, but handler declares no body parameter (Json[A], Coded[A], or Form[A]).",
-          "Add a Json[A] parameter for the request body."
+          s"$method requires a request body, but handler declares no body parameter (Json[A], Coded[A], Form[A], or BodyStream).",
+          "Add a Json[A] or BodyStream parameter for the request body."
         )
       )
   }
