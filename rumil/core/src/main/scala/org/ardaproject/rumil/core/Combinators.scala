@@ -1145,7 +1145,8 @@ def cFamilyPrecedence[A](
 
 /** If every operator's symbol is a `char(c)` — detected by the `Parser.Satisfy(_, "'c'")` shape
   * produced by the `char` primitive — build a direct character dispatch table. Otherwise return
-  * null; the Pratt interpreter will fall back to running `getOp` as before.
+  * null; the Pratt interpreter falls back to running `getOp` (the `TrampolineOpt` path evaluates it
+  * on a continuation frame).
   */
 private def compileOpTable[A](ops: List[Operator[A]]): PrattOpTable[A] | Null = {
   def charOf(p: Parser[ParseError, ?]): Option[Char] = p match {

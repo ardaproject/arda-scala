@@ -30,6 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Pratt null-`opTable` `getOp`** — `pratt` grammars whose operator symbols cannot compile into
+  the character `opTable` now evaluate `getOp` on a `TrampolineOpt` continuation frame
+  (`PrattGetOp`) instead of calling `interpretI` synchronously, so deeply wrapped `getOp` parsers
+  parse without `StackOverflowError` under `-Xss1m`. Results, consumed counts, partial/error
+  outcomes, postfix/infix handling, and the compiled `opTable` fast path are unchanged.
 - **Trampoline wrappers and memoization** — `rule`, `memoize`, `trace`, `debug`, `internToken`, and
   `internTree` now run through `TrampolineOpt` continuation frames, so deep nesting parses without
   `StackOverflowError` under `-Xss1m`.
