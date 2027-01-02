@@ -16,16 +16,17 @@ import org.ardaproject.rumil.core.*
   * `stepEval`: sequential `~`/`flatMap`, `map`, `zip`, `SkipLeft`/`SkipRight` (fused skip sequencing,
   * `*>`/`<*`), `Or`/`Choice`, `Defer`, `Capture`, `LookAhead`, `NotFollowedBy`, `Named`, `Expect`,
   * `Optional`, `RecoverWith`, `Attempt`, `Many`/`Many1`/`SkipMany` (general inner parser),
-  * `FirstCharChoice`, `Trace`, `Debug`, `InternedGreen`, `Memo`, and `Pratt` (`nud` nesting and the
-  * compiled `opTable` path). The probe ladder passed 50k-1M depth at `-Xss1m` under `-Xmx2g` with
-  * no stack ceiling on the tested fixed entry points.
+  * `FirstCharChoice`, `Trace`, `Debug`, `InternedGreen`, `Memo`, and `Pratt` (`nud` nesting, the
+  * compiled `opTable` fast path, and the null-`opTable` `getOp` slow path, whose operator lookup
+  * runs on a `PrattGetOp` frame).
   *
-  * Two host-recursion paths remain reachable from [[run]]: leaf terminal parsers (`Succeed`, `Fail`,
-  * `FailWith`, `GetOffset`, `Satisfy`, `StringMatch`, `StringChoice`, `Eof`) are evaluated by
-  * `interpretI` and return without evaluating a child parser; and `Pratt` with a null `opTable`
-  * calls `interpretI(getOp, state)` synchronously in `applyPrattLoop`, so a deeply recursive
-  * `getOp` can overflow the host stack (measured SOE at depth 100 under `-Xss256k` and depth 1,000
-  * under `-Xss1m`). `runRecursive` and `interpret` bypass the trampoline entirely.
+  * The only host-recursion path reachable from [[run]] is the leaf terminal parser set (`Succeed`,
+  * `Fail`, `FailWith`, `GetOffset`, `Satisfy`, `StringMatch`, `StringChoice`, `Eof`), evaluated by
+  * `interpretI`; each returns without evaluating a child parser. The fixed-entry-point probe
+  * ladder passed 50k-1M depth at `-Xss1m` under `-Xmx2g` for the null-`opTable` `getOp`
+  * construction, and three-repetition `-Xss256k`/`-Xss1m` comparisons at 50k, 100k, and 500k
+  * showed no stack-dependent pass depth. `runRecursive` and `interpret` bypass the trampoline
+  * entirely and remain host-recursive (including `interpretPrattI`).
   */
 object TrampolineOpt {
 
@@ -137,6 +138,28 @@ object TrampolineOpt {
       opTable: PrattOpTable[A0] | Null,
       next: ParserCont[E0, Elem0, A0, Out0]
     ) extends ParserCont[E0, Elem0, A0, Out0]
+
+    /** Trampolined null-`opTable` `Pratt` operator lookup.
+      *
+      * Pushed by [[applyPrattLoop]]'s slow path in place of a synchronous `interpretI(getOp,
+      * state)` call. Carries the already-parsed LHS (`lhs`, `lhsConsumed`, and optional
+      * `LazyPartial` error thunk), the pre-`getOp` snapshot, and the Pratt loop parameters. Its
+      * input type is `PrattOp[A0]`, so the operator result flows back through the ordinary
+      * ApplySuccess/Apply machinery; the `applyPrattGetOp*` helpers then apply the same
+      * infix/postfix/weak transitions as the original slow path, restoring the snapshot when the
+      * operator misses or binds weakly.
+      */
+    case PrattGetOp[E0, Elem0, A0, Out0](
+      lhs: A0,
+      lhsConsumed: Int,
+      lhsErrors: Option[() => List[E0]],
+      snapshot: StateSnapshot,
+      minBp: Int,
+      nud: ParserK[E0, Elem0, A0],
+      getOp: ParserK[E0, Elem0, PrattOp[A0]],
+      opTable: PrattOpTable[A0] | Null,
+      next: ParserCont[E0, Elem0, A0, Out0]
+    ) extends ParserCont[E0, Elem0, PrattOp[A0], Out0]
 
     /** First half of a zero-closure Zip handler.
       *
@@ -532,9 +555,9 @@ object TrampolineOpt {
   }
 
   /** Stack-safe interpreter entry point. Dispatches the parser shapes listed on the object through
-    * continuation frames so host stack use is O(1) in the depth axis; leaf terminal parsers and the
-    * null-`opTable` `Pratt` `getOp` slow path still call `interpretI` (see the object doc for the
-    * leaf set and the Pratt depth caveat).
+    * continuation frames so host stack use is O(1) in the depth axis, including the null-`opTable`
+    * `Pratt` `getOp` slow path via `PrattGetOp`. The eight leaf terminal constructors still call
+    * `interpretI`, and each returns without evaluating a child parser (see the object doc).
     */
   def run[E, A](parser: Parser[E, A], state: ParserState): IResult[E, A] = {
     loop(EvalState.Eval(parser, ParserCont.End(), 0), state)
@@ -912,6 +935,9 @@ object TrampolineOpt {
           key.asInstanceOf[MemoKey[E, Mid]] // scalafix:ok DisableSyntax.asInstanceOf
         evalMemo(innerMemo, keyMemo, enableLR, cont, consumed, state)
 
+      // Leaf terminal constructors: the only `interpretI` calls from `run`. Each returns its
+      // result directly without evaluating a child parser, so the call cannot extend the parser
+      // depth axis.
       case Parser.Succeed(_) =>
         EvalState.Apply(interpretI(parser, state), cont, consumed)
 
@@ -987,6 +1013,23 @@ object TrampolineOpt {
           valueConsumed,
           ParserCont.PrattLoop(minBp, nud, getOp, opTable, next),
           consumed
+        )
+
+      case ParserCont.PrattGetOp(lhs, lhsConsumed, lhsErrors, snapshot, minBp, nud, getOp, opTable, next) =>
+        applyPrattGetOpSuccess(
+          value,
+          valueConsumed,
+          lhs,
+          lhsConsumed,
+          lhsErrors,
+          snapshot,
+          minBp,
+          nud,
+          getOp,
+          opTable,
+          next,
+          consumed,
+          state
         )
 
       case ParserCont.OrLeft(_, _, _, next) =>
@@ -1245,6 +1288,23 @@ object TrampolineOpt {
       // --- PrattLoop: TDOP recursive boundary ---
       case ParserCont.PrattLoop(minBp, nud, getOp, opTable, next) =>
         applyPrattLoop(result, minBp, nud, getOp, opTable, next, consumed, state)
+
+      // --- PrattGetOp: null-opTable operator lookup complete; resume the Pratt loop ---
+      case ParserCont.PrattGetOp(lhs, lhsConsumed, lhsErrors, snapshot, minBp, nud, getOp, opTable, next) =>
+        applyPrattGetOpResult(
+          result,
+          lhs,
+          lhsConsumed,
+          lhsErrors,
+          snapshot,
+          minBp,
+          nud,
+          getOp,
+          opTable,
+          next,
+          consumed,
+          state
+        )
 
       // --- PrattCombine: fused combine-and-resume for infix RHS ---
       case ParserCont.PrattCombine(lhs, combine, minBp, nud, getOp, opTable, next) =>
@@ -1515,6 +1575,23 @@ object TrampolineOpt {
         val next2 = composeK(next, second)
         applyPrattLoop(result, minBp, nud, getOp, opTable, next2, consumed, state)
 
+      case ParserCont.PrattGetOp(lhs, lhsConsumed, lhsErrors, snapshot, minBp, nud, getOp, opTable, next) =>
+        val next2 = composeK(next, second)
+        applyPrattGetOpResult(
+          result,
+          lhs,
+          lhsConsumed,
+          lhsErrors,
+          snapshot,
+          minBp,
+          nud,
+          getOp,
+          opTable,
+          next2,
+          consumed,
+          state
+        )
+
       case ParserCont.PrattCombine(lhs, combine, minBp, nud, getOp, opTable, next) =>
         val next2 = composeK(next, second)
         result match {
@@ -1677,16 +1754,261 @@ object TrampolineOpt {
           .Apply(result, ParserCont.ComposeK(first2, ParserCont.ComposeK(second2, second)), consumed)
     }
 
+  /** Apply-phase completion for a successful null-`opTable` `getOp` result. Mirrors the original
+    * synchronous slow path's `Result.Success` arms; the frame's `consumed` accumulator already
+    * includes the lhs consumption, so `totalConsumed` adds the operator consumption.
+    */
+  private def applyPrattGetOpSuccess[E, Elem, A, Out](
+    opAny: Any,
+    opConsumed: Int,
+    lhs: A,
+    lhsConsumed: Int,
+    lhsErrors: Option[() => List[E]],
+    snapshot: StateSnapshot,
+    minBp: Int,
+    nud: ParserK[E, Elem, A],
+    getOp: ParserK[E, Elem, PrattOp[A]],
+    opTable: PrattOpTable[A] | Null,
+    next: ParserCont[E, Elem, A, Out],
+    consumed: Int,
+    state: ParserState
+  ): EvalState[E, Elem, Out] = {
+    // GADT-boundary cast: Scala 3 refines the frame's input `Mid` only to the subtype bound
+    // `Mid <: PrattOp[A0]`, not to `PrattOp[A0]` itself. The frame is only ever fed by the
+    // `getOp: ParserK[E, Elem, PrattOp[A0]]` it carries, and its lhs/nud/getOp/next fields fix
+    // this helper's `A` to that same `A0`, so the runtime object is a `PrattOp[A]`.
+    val op: PrattOp[A] = opAny.asInstanceOf[PrattOp[A]] // scalafix:ok DisableSyntax.asInstanceOf
+    val totalConsumed = consumed + opConsumed
+    op match {
+      case PrattOp.Infix(lbp, rbp, combine) if lbp > minBp =>
+        lhsErrors match {
+          case None =>
+            EvalState.Eval(
+              nud,
+              ParserCont.PrattLoop(
+                rbp,
+                nud,
+                getOp,
+                opTable,
+                ParserCont.PrattCombine(lhs, combine, minBp, nud, getOp, opTable, next)
+              ),
+              totalConsumed
+            )
+          case Some(accMkErrs) =>
+            EvalState.Eval(
+              nud,
+              ParserCont.PrattLoop(
+                rbp,
+                nud,
+                getOp,
+                opTable,
+                ParserCont.PrattCombine(
+                  lhs,
+                  combine,
+                  minBp,
+                  nud,
+                  getOp,
+                  opTable,
+                  ParserCont.PartialStep(accMkErrs, next)
+                )
+              ),
+              totalConsumed
+            )
+        }
+
+      case PrattOp.Postfix(bp, apply) if bp > minBp =>
+        lhsErrors match {
+          case None =>
+            EvalState.Apply(
+              Result.Success(apply(lhs), 0),
+              ParserCont.PrattLoop(minBp, nud, getOp, opTable, next),
+              totalConsumed
+            )
+          case Some(accMkErrs) =>
+            EvalState.Apply(
+              LazyPartial(apply(lhs), accMkErrs, 0),
+              ParserCont.PrattLoop(minBp, nud, getOp, opTable, next),
+              totalConsumed
+            )
+        }
+
+      case _ =>
+        prattGetOpTerminate(lhs, lhsConsumed, lhsErrors, snapshot, next, consumed, state)
+    }
+  }
+
+  /** Apply-phase completion for a `LazyPartial` null-`opTable` `getOp` result. Preserves the
+    * original slow path's error-thunk order and the distinct `PartialStep` placement for a
+    * `LazyPartial` lhs (inside `PrattCombine.next`).
+    */
+  private def applyPrattGetOpPartial[E, Elem, A, Out](
+    opAny: Any,
+    mkErrs: () => List[E],
+    opConsumed: Int,
+    lhs: A,
+    lhsConsumed: Int,
+    lhsErrors: Option[() => List[E]],
+    snapshot: StateSnapshot,
+    minBp: Int,
+    nud: ParserK[E, Elem, A],
+    getOp: ParserK[E, Elem, PrattOp[A]],
+    opTable: PrattOpTable[A] | Null,
+    next: ParserCont[E, Elem, A, Out],
+    consumed: Int,
+    state: ParserState
+  ): EvalState[E, Elem, Out] = {
+    // Same GADT-boundary cast as applyPrattGetOpSuccess: the frame's input bound is
+    // `Mid <: PrattOp[A0]`, and the helper's fields fix `A = A0`, so the operator is PrattOp[A].
+    val op: PrattOp[A] = opAny.asInstanceOf[PrattOp[A]] // scalafix:ok DisableSyntax.asInstanceOf
+    val totalConsumed = consumed + opConsumed
+    op match {
+      case PrattOp.Infix(lbp, rbp, combine) if lbp > minBp =>
+        lhsErrors match {
+          case None =>
+            EvalState.Eval(
+              nud,
+              ParserCont.PrattLoop(
+                rbp,
+                nud,
+                getOp,
+                opTable,
+                ParserCont.PartialStep(
+                  mkErrs,
+                  ParserCont.PrattCombine(lhs, combine, minBp, nud, getOp, opTable, next)
+                )
+              ),
+              totalConsumed
+            )
+          case Some(accMkErrs) =>
+            val combined = () => accMkErrs() ++ mkErrs()
+            EvalState.Eval(
+              nud,
+              ParserCont.PrattLoop(
+                rbp,
+                nud,
+                getOp,
+                opTable,
+                ParserCont.PrattCombine(
+                  lhs,
+                  combine,
+                  minBp,
+                  nud,
+                  getOp,
+                  opTable,
+                  ParserCont.PartialStep(combined, next)
+                )
+              ),
+              totalConsumed
+            )
+        }
+
+      case PrattOp.Postfix(bp, apply) if bp > minBp =>
+        lhsErrors match {
+          case None =>
+            EvalState.Apply(
+              LazyPartial(apply(lhs), mkErrs, 0),
+              ParserCont.PrattLoop(minBp, nud, getOp, opTable, next),
+              totalConsumed
+            )
+          case Some(accMkErrs) =>
+            val combined = () => accMkErrs() ++ mkErrs()
+            EvalState.Apply(
+              LazyPartial(apply(lhs), combined, 0),
+              ParserCont.PrattLoop(minBp, nud, getOp, opTable, next),
+              totalConsumed
+            )
+        }
+
+      case _ =>
+        prattGetOpTerminate(lhs, lhsConsumed, lhsErrors, snapshot, next, consumed, state)
+    }
+  }
+
+  /** General Apply-phase completion for a null-`opTable` `getOp` result, routing Success and
+    * LazyPartial to the matching helpers and restoring the snapshot on failure.
+    */
+  private def applyPrattGetOpResult[E, Elem, A, Out](
+    opResult: IResult[E, Any],
+    lhs: A,
+    lhsConsumed: Int,
+    lhsErrors: Option[() => List[E]],
+    snapshot: StateSnapshot,
+    minBp: Int,
+    nud: ParserK[E, Elem, A],
+    getOp: ParserK[E, Elem, PrattOp[A]],
+    opTable: PrattOpTable[A] | Null,
+    next: ParserCont[E, Elem, A, Out],
+    consumed: Int,
+    state: ParserState
+  ): EvalState[E, Elem, Out] = opResult match {
+    case Result.Success(op, opConsumed) =>
+      applyPrattGetOpSuccess(
+        op,
+        opConsumed,
+        lhs,
+        lhsConsumed,
+        lhsErrors,
+        snapshot,
+        minBp,
+        nud,
+        getOp,
+        opTable,
+        next,
+        consumed,
+        state
+      )
+    case LazyPartial(op, mkErrs, opConsumed) =>
+      applyPrattGetOpPartial(
+        op,
+        mkErrs,
+        opConsumed,
+        lhs,
+        lhsConsumed,
+        lhsErrors,
+        snapshot,
+        minBp,
+        nud,
+        getOp,
+        opTable,
+        next,
+        consumed,
+        state
+      )
+    case LazyFailure(_, _) =>
+      prattGetOpTerminate(lhs, lhsConsumed, lhsErrors, snapshot, next, consumed, state)
+  }
+
+  /** Restore the pre-`getOp` snapshot and hand the LHS result back to `next`, matching the original
+    * slow path's catch-all arm for a weak or failed operator lookup.
+    */
+  private def prattGetOpTerminate[E, Elem, A, Out](
+    lhs: A,
+    lhsConsumed: Int,
+    lhsErrors: Option[() => List[E]],
+    snapshot: StateSnapshot,
+    next: ParserCont[E, Elem, A, Out],
+    consumed: Int,
+    state: ParserState
+  ): EvalState[E, Elem, Out] = {
+    state.restore(snapshot)
+    val baseConsumed = consumed - lhsConsumed
+    lhsErrors match {
+      case None => EvalState.Apply(Result.Success(lhs, lhsConsumed), next, baseConsumed)
+      case Some(mkErrs) => EvalState.Apply(LazyPartial(lhs, mkErrs, lhsConsumed), next, baseConsumed)
+    }
+  }
+
   /** Apply-phase logic for `PrattLoop`.
     *
     * Returns the next `EvalState` the trampoline should step into. Expressed as a pure function so
-    * the enclosing `loop` stays `@tailrec`. Operator parsing is synchronous via `interpretI` —
-    * `getOp` is typically a tight dispatch (StringChoice or short Or-of-chars), so paying the
-    * trampoline cost per operator check would be pure overhead.
+    * the enclosing `loop` stays `@tailrec`. The compiled `opTable` fast path peeks the next char in
+    * a bounded loop with no trampoline round-trip per operator. The null-`opTable` slow path pushes
+    * `getOp` as a normal `EvalState.Eval` under a `PrattGetOp` frame, so deep `getOp` grammars run
+    * on heap continuations instead of recursing through `interpretI`.
     *
     *   - `Success(lhs, c)` + infix with `lbp > minBp`: push a combine-and-recurse chain built as
-    *     `PrattLoop(rbp, ...) ▶ MapStep(rhs => combine(lhs, rhs)) ▶ PrattLoop(minBp, ...) ▶ next`.
-    *     The inner frame parses RHS at `rbp`; MapStep folds it with the captured `lhs`; the outer
+    *     `PrattLoop(rbp, ...) ▶ PrattCombine(lhs, combine) ▶ PrattLoop(minBp, ...) ▶ next`. The
+    *     inner frame parses RHS at `rbp`; PrattCombine folds it with the captured `lhs`; the outer
     *     frame resumes the loop at `minBp`.
     *   - `Success(lhs, c)` + postfix with `bp > minBp`: apply in place and re-enter the same frame.
     *     Constant work per operator.
@@ -1752,56 +2074,25 @@ object TrampolineOpt {
         }
         exit
       } else {
-        // Slow path: no opTable compiled; run the general getOp parser.
+        // Slow path: no opTable compiled. Evaluate getOp on the trampoline under a PrattGetOp
+        // frame that resumes the same state machine when the operator result arrives. Snapshotting
+        // before getOp and restoring on a miss/weak operator happens in the frame's apply step.
         val snapshot = state.save
-        interpretI(getOp, state) match {
-          case Result.Success(PrattOp.Infix(lbp, rbp, combine), oc) if lbp > minBp =>
-            EvalState.Eval(
-              nud,
-              ParserCont.PrattLoop(
-                rbp,
-                nud,
-                getOp,
-                opTable,
-                ParserCont.PrattCombine(lhs, combine, minBp, nud, getOp, opTable, next)
-              ),
-              consumed + c + oc
-            )
-
-          case Result.Success(PrattOp.Postfix(bp, apply), oc) if bp > minBp =>
-            EvalState.Apply(
-              Result.Success(apply(lhs), 0),
-              ParserCont.PrattLoop(minBp, nud, getOp, opTable, next),
-              consumed + c + oc
-            )
-
-          case LazyPartial(PrattOp.Infix(lbp, rbp, combine), mkErrs, oc) if lbp > minBp =>
-            EvalState.Eval(
-              nud,
-              ParserCont.PrattLoop(
-                rbp,
-                nud,
-                getOp,
-                opTable,
-                ParserCont.PartialStep(
-                  mkErrs,
-                  ParserCont.PrattCombine(lhs, combine, minBp, nud, getOp, opTable, next)
-                )
-              ),
-              consumed + c + oc
-            )
-
-          case LazyPartial(PrattOp.Postfix(bp, apply), mkErrs, oc) if bp > minBp =>
-            EvalState.Apply(
-              LazyPartial(apply(lhs), mkErrs, 0),
-              ParserCont.PrattLoop(minBp, nud, getOp, opTable, next),
-              consumed + c + oc
-            )
-
-          case _ =>
-            state.restore(snapshot)
-            EvalState.Apply(Result.Success(lhs, c), next, consumed)
-        }
+        EvalState.Eval(
+          getOp,
+          ParserCont.PrattGetOp(
+            lhs,
+            c,
+            None,
+            snapshot,
+            minBp,
+            nud,
+            getOp,
+            opTable,
+            next
+          ),
+          consumed + c
+        )
       }
 
     case LazyPartial(lhs, accMkErrs, c) =>
@@ -1850,69 +2141,21 @@ object TrampolineOpt {
         exit
       } else {
         val snapshot = state.save
-        interpretI(getOp, state) match {
-          case Result.Success(PrattOp.Infix(lbp, rbp, combine), oc) if lbp > minBp =>
-            EvalState.Eval(
-              nud,
-              ParserCont.PrattLoop(
-                rbp,
-                nud,
-                getOp,
-                opTable,
-                ParserCont.PrattCombine(
-                  lhs,
-                  combine,
-                  minBp,
-                  nud,
-                  getOp,
-                  opTable,
-                  ParserCont.PartialStep(accMkErrs, next)
-                )
-              ),
-              consumed + c + oc
-            )
-
-          case Result.Success(PrattOp.Postfix(bp, apply), oc) if bp > minBp =>
-            EvalState.Apply(
-              LazyPartial(apply(lhs), accMkErrs, 0),
-              ParserCont.PrattLoop(minBp, nud, getOp, opTable, next),
-              consumed + c + oc
-            )
-
-          case LazyPartial(PrattOp.Infix(lbp, rbp, combine), mkErrs, oc) if lbp > minBp =>
-            val combined = () => accMkErrs() ++ mkErrs()
-            EvalState.Eval(
-              nud,
-              ParserCont.PrattLoop(
-                rbp,
-                nud,
-                getOp,
-                opTable,
-                ParserCont.PrattCombine(
-                  lhs,
-                  combine,
-                  minBp,
-                  nud,
-                  getOp,
-                  opTable,
-                  ParserCont.PartialStep(combined, next)
-                )
-              ),
-              consumed + c + oc
-            )
-
-          case LazyPartial(PrattOp.Postfix(bp, apply), mkErrs, oc) if bp > minBp =>
-            val combined = () => accMkErrs() ++ mkErrs()
-            EvalState.Apply(
-              LazyPartial(apply(lhs), combined, 0),
-              ParserCont.PrattLoop(minBp, nud, getOp, opTable, next),
-              consumed + c + oc
-            )
-
-          case _ =>
-            state.restore(snapshot)
-            EvalState.Apply(LazyPartial(lhs, accMkErrs, c), next, consumed)
-        }
+        EvalState.Eval(
+          getOp,
+          ParserCont.PrattGetOp(
+            lhs,
+            c,
+            Some(accMkErrs),
+            snapshot,
+            minBp,
+            nud,
+            getOp,
+            opTable,
+            next
+          ),
+          consumed + c
+        )
       }
 
     case LazyFailure(mkErrs, loc) =>

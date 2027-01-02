@@ -82,14 +82,15 @@ private[runtime] def toResult[E, A](ir: IResult[E, A]): Result[E, A] = ir match 
   * memo/wrapper combinators run on continuation frames, so host stack use is O(1) in the depth axis
   * for the parser shapes listed on [[TrampolineOpt]] (the suite covers a 5,000,000-parser `~`
   * chain, 100,000 `flatMap` chains, 1,000,000 `many` repetitions, 200,000 structural nesting, and
-  * 50,000-deep wrapper/memo/trace/intern nesting under forked `-Xss1m`). `TrampolineOpt` calls
-  * `interpretI` for leaf terminal parsers (`Succeed`, `Fail`, `FailWith`, `GetOffset`, `Satisfy`,
-  * `StringMatch`, `StringChoice`, `Eof`), each of which returns without evaluating a child, and for
-  * the `Pratt` null-`opTable` `getOp` slow path, which is host-recursive on deep `getOp` (measured
-  * `StackOverflowError` at depth 100 under `-Xss256k` and depth 1,000 under `-Xss1m`). The
-  * stack-invariance ladder passed 50k-1M depth at `-Xss1m` under `-Xmx2g` with no stack ceiling for
-  * the tested fixed entry points. `runRecursive` and `interpret` bypass the trampoline and are not
-  * stack-safe.
+  * 50,000-deep wrapper/memo/trace/intern nesting and 50,000-deep null-`opTable` `Pratt` `getOp`
+  * nesting under forked `-Xss1m`). `Pratt` with a null `opTable` evaluates `getOp` on a
+  * continuation frame as well, so deep operator-lookup parsers do not recurse through `interpretI`.
+  * `TrampolineOpt` calls `interpretI` only for the leaf terminal parsers (`Succeed`, `Fail`,
+  * `FailWith`, `GetOffset`, `Satisfy`, `StringMatch`, `StringChoice`, `Eof`), each of which returns
+  * without evaluating a child. The stack-invariance ladder passed 50k-1M depth at `-Xss1m` under
+  * `-Xmx2g` with no stack ceiling for the tested fixed entry points, including the null-`opTable`
+  * `Pratt` `getOp` construction. `runRecursive` and `interpret` bypass the trampoline, are not
+  * stack-safe, and keep the recursive `interpretPrattI` path.
   *
   * @param parser
   *   The parser to execute
@@ -1545,8 +1546,9 @@ private def interpretChoiceI[E, Elem, A](
   *
   * Encapsulated mutation (`var` accumulators) matches the `interpretManyI` precedent and is
   * invisible outside this function. Not stack-safe for unbounded operator chains; `run` uses the
-  * `TrampolineOpt` Pratt frames (`PrattLoop`/`PrattCombine`, with the null-`opTable` `getOp`
-  * slow-path caveat), while this recursive helper is the `runRecursive`/`interpret` path.
+  * `TrampolineOpt` Pratt frames (`PrattLoop`/`PrattCombine`, plus `PrattGetOp` for the
+  * null-`opTable` `getOp` slow path), while this recursive helper is the `runRecursive`/`interpret`
+  * path.
   *
   * @param nud
   *   Null-denotation parser: atoms, prefix operators, parenthesized sub-expressions
