@@ -18,7 +18,7 @@
 - **Stack Safety** — heap-trampolined `run` path: sequential chains, deep repetition, structural recursion, the `Pratt` null-`opTable` `getOp` slow path, and the `Memo`/`Trace`/`Debug`/`InternedGreen` wrapper frames are depth-bounded by heap on the tested shapes (5,000,000-parser `~` chain, 100,000 `flatMap` chain, 1,000,000 `many` repetitions, 200,000 structural nesting, 50,000 wrapper/memo/trace/intern nesting, 50,000 null-`opTable` `Pratt` `getOp` nesting); the probe ladder passed 50k-1M depth at `-Xss1m` under `-Xmx2g` with no stack ceiling, including the null-`opTable` `Pratt` `getOp` construction; `runRecursive` and `interpret` use the recursive `interpretI` interpreter and are not stack-safe
 - **Type Safety** — minimal casts, all localized with safety proofs
 - **Property Tests** — monad law property tests (`MonadLaws.scala`) plus ScalaCheck parser tests
-- **801 Tests** — across core, parsers, and interop
+- **812 Tests** — across core, parsers, and interop
 
 ---
 
@@ -91,7 +91,7 @@ results live with the benchmark sources under `benchmarks/`.
 2. ⚠️ **Competitive Performance** — within 2–3x of cats-parse on common workloads
 3. ⚠️ **Documentation** — learn without reading source
 4. ✅ **Type Safety** — principled design, minimal escape hatches
-5. ✅ **Tested** — 801 tests across three modules, property-based verification
+5. ✅ **Tested** — 812 tests across three modules, property-based verification
 6. ⚠️ **API Stability** — breaking changes addressed before release
 
 ---
